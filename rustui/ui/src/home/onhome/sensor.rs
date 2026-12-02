@@ -122,25 +122,6 @@ impl SensorSheet {
         true
     }
 
-    /// A key: Left and Right walk the ranges (each is asked for), Back closes. OK does nothing: a sheet that only shows has nothing to press.
-    pub fn key(&mut self, name: &str) -> Done {
-        let step: i64 = match name {
-            "back" => return Done::Close,
-            "left" => -1,
-            "right" => 1,
-            _ => return Done::Nothing,
-        };
-        let to = (self.range as i64 + step).clamp(0, RANGES.len() as i64 - 1) as usize;
-        if to == self.range {
-            return Done::Nothing;
-        }
-        self.range = to;
-        self.load = Load::Asking;
-        self.doc = None;
-        self.rev += 1;
-        Done::Ask(self.range_id())
-    }
-
     /// A range chosen directly (the pointer's click on its chip).
     pub fn pick(&mut self, range: usize) -> Done {
         if range >= RANGES.len() || range == self.range {
@@ -184,27 +165,24 @@ mod tests {
     }
 
     #[test]
-    fn the_sheet_opens_on_a_day_and_the_arrows_walk_the_ranges_each_asked_for_once() {
+    fn the_sheet_opens_on_a_day_and_each_range_picked_is_asked_for_once() {
         let mut s = SensorSheet::new("sensor.t");
         assert_eq!((s.range_id(), s.load.clone()), ("24h", Load::Asking));
         assert_eq!(s.path(), "/v1/onhome/history?id=sensor.t&range=24h");
         assert!(s.arrived(200, &json!({"history": number()})));
         assert_eq!(s.load, Load::Ready);
-        assert_eq!(s.key("right"), Done::Ask("7d"));
+        assert_eq!(s.pick(3), Done::Ask("7d"));
         assert_eq!((s.load.clone(), s.doc.is_none()), (Load::Asking, true), "the old range is not shown under the new one's name");
-        assert_eq!(s.key("right"), Done::Ask("30d"));
-        assert_eq!(s.key("right"), Done::Nothing, "the end holds");
-        assert_eq!(s.key("left"), Done::Ask("7d"));
+        assert_eq!(s.pick(4), Done::Ask("30d"));
+        assert_eq!(s.pick(9), Done::Nothing, "past the end holds");
         assert_eq!(s.pick(0), Done::Ask("1h"));
         assert_eq!(s.pick(0), Done::Nothing);
-        assert_eq!((s.key("ok"), s.key("up"), s.key("down")), (Done::Nothing, Done::Nothing, Done::Nothing));
-        assert_eq!(s.key("back"), Done::Close);
     }
 
     #[test]
     fn an_answer_for_a_range_that_was_left_is_not_taken_and_a_refusal_comes_in_words() {
         let mut s = SensorSheet::new("sensor.t");
-        s.key("right");
+        s.pick(3);
         // the 24 h answer arrives after the person went to 7 d
         assert!(!s.arrived(200, &json!({"history": number()})), "stale");
         assert_eq!(s.load, Load::Asking);

@@ -20,6 +20,8 @@ pub mod radar_surface;
 pub mod radar_view;
 pub mod radar_zoom;
 pub mod popover;
+pub mod popup;
+pub mod popup_surface;
 pub mod search;
 pub mod strip;
 pub mod stills;

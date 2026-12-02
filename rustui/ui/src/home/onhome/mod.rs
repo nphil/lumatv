@@ -11,24 +11,25 @@
 //! history), a held OK opens a lamp's colour sheet, Back leaves. With no item
 //! the card says why in one plate and OK opens Settings at the page.
 //!
-//! **The sheet** ([`Sheet`], drawn by [`SheetSurface`]): the controls of one tile as rows (a switch, a slider, an action) with
-//! Left and Right changing the value of the row in front. A slider is sent once the key rests (a held key is one call, not forty), and
-//! what the person set is shown until Home Assistant's own answer is. A refusal comes back in words and is said for a few seconds.
+//! **The pop-up** ([`popup`], on the scaffold of [`crate::home::popup`]): a hold of OK on an item, or OK on one that has more to it than one
+//! thing (a sensor's history, a thermostat), opens it over Home: the controls of that kind of item, and under them the card's own footer
+//! (pin, move, hide and the card's size). The bodies are pure: [`Sheet`] (a switch, a fan, a cover, a lock, a scene), [`colour::ColourSheet`],
+//! [`thermostat::ThermostatSheet`] and [`sensor::SensorSheet`]. A slider is sent once the key rests (a held key is one call, not forty) and at
+//! most every quarter second while it is dragged, and what the person set is shown until Home Assistant's own answer is. A refusal comes back
+//! in words and is said for a few seconds.
 
 pub mod arrange;
 pub mod card;
 pub mod chart;
 pub mod colour;
-pub mod colour_surface;
 pub mod items;
 pub mod layout;
 pub mod sensor;
-pub mod sensor_surface;
 pub mod paint;
 pub mod parts;
+pub mod popup;
 pub mod smart;
 pub mod thermostat;
-pub mod thermostat_surface;
 
 /// The tile of one of the owner's own lamps or thermostats as the helper makes it of the attributes Home Assistant reported
 /// (`helper/app/tests/fixtures/owner_tiles.json`, which the helper's own test writes): what the sheets are tested with is what the helper says.
@@ -38,20 +39,8 @@ pub fn owner_tile(id: &str) -> Value {
     serde_json::from_str::<Vec<Value>>(TILES).expect("the helper's file").into_iter().find(|t| t["id"] == id).unwrap_or_else(|| panic!("{id} is not in the file"))
 }
 
-use super::surface::faded;
-use crate::kit::pane::glass_of;
-use super::widgets::{Canvas, Words};
-use crate::kit::Kit;
-use crate::kit::pane::PaneKind;
-use crate::kit::text::role_style;
-use compositor_protocol::{Props, Rgba};
-use lumatv_tokens::{Radius, TypeRole};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use ui::components::{Align, plate};
-use ui::geometry::Frame;
-use ui::scene::{GlassLayer, ImageLayer, ShapeLayer};
-use ui::text::Weight;
 
 pub const TOPIC: &str = "onhome";
 
@@ -271,14 +260,16 @@ fn value_text(row: &Row, v: f64) -> String {
 const REST_MS: u64 = 300;
 const HOLD_SHOWN_MS: u64 = 2500;
 const NOTICE_MS: u64 = 4000;
+/// A slider that is dragged is sent this often at the most, and its last value on release.
+const DRAG_EVERY_MS: u64 = 250;
 
 /// The sheet of one tile.
 #[derive(Clone, Debug)]
 pub struct Sheet {
     pub id: String,
-    /// The row in front (an index into the focusable rows).
-    pub index: usize,
     pending: Option<(Act, u64)>,
+    /// When the last slider call was made: a drag is sent at most every [`DRAG_EVERY_MS`].
+    last_sent: Option<u64>,
     /// What the person set, by row id: the text, the number, until when.
     shown: HashMap<&'static str, (String, f64, u64)>,
     pub notice: Option<(String, u64)>,
@@ -293,14 +284,13 @@ pub enum Done {
     Close,
     /// Send this now.
     Send(Act),
-    /// The person pressed Unlock in the question, with the remote: unlock this lock. Only [`Sheet::key`] makes this, from the key `ok` on that
-    /// answer, and the model sends it to the route only the shell may call; it is never an [`Act`].
+    /// The person pressed Unlock in the question, with the remote: unlock this lock. Only [`Sheet::press`] makes this, from that answer, and the model sends it to the route only the shell may call; it is never an [`Act`].
     Unlock(String),
 }
 
 impl Sheet {
     pub fn new(id: &str) -> Self {
-        Self { id: id.to_owned(), index: 0, pending: None, shown: HashMap::new(), notice: None, asking: false }
+        Self { id: id.to_owned(), pending: None, last_sent: None, shown: HashMap::new(), notice: None, asking: false }
     }
 
     /// A sheet that opens on the question "Unlock <name>?" (OK on a locked lock's tile).
@@ -311,10 +301,6 @@ impl Sheet {
     /// The question, while it is up.
     pub fn ask(&self, tile: &Value) -> Option<String> {
         self.asking.then(|| format!("Unlock {}?", tile.get("name").and_then(Value::as_str).unwrap_or("this lock")))
-    }
-
-    fn focusable(rows: &[Row]) -> Vec<usize> {
-        rows.iter().enumerate().filter(|(_, r)| r.kind != Kind::Info).map(|(i, _)| i).collect()
     }
 
     /// The rows with what the person set put over what the tile says, while it is shown.
@@ -339,86 +325,98 @@ impl Sheet {
         rows
     }
 
-    /// The index in `rows` of the row in front (`None` when nothing can be focused).
-    pub fn front(&self, rows: &[Row]) -> Option<usize> {
-        let f = Self::focusable(rows);
-        f.get(self.index.min(f.len().saturating_sub(1))).copied()
-    }
-
-    /// A key. `tile` is the tile as the topic has it now.
-    pub fn key(&mut self, name: &str, tile: &Value, now: u64) -> Done {
-        let rows = self.rows(tile, now);
-        let focusable = Self::focusable(&rows);
-        match name {
-            // Back takes the question away before it takes the sheet away
-            "back" if self.asking => {
+    /// OK on a switch or an action. Unlocking asks first (the question has Cancel and Unlock), and only the question's second answer unlocks.
+    pub fn press(&mut self, id: &str) -> Done {
+        let send = |me: &Self, verb: &'static str| Done::Send(Act { id: me.id.clone(), verb, value: Value::Null });
+        match id {
+            "power" => send(self, "toggle"),
+            "cancel" => {
                 self.asking = false;
-                self.index = 0;
-                return Done::Nothing;
-            }
-            "back" => return Done::Close,
-            "up" | "down" => {
-                let n = focusable.len();
-                if n > 0 {
-                    let i = self.index.min(n - 1);
-                    self.index = if name == "up" { i.saturating_sub(1) } else { (i + 1).min(n - 1) };
-                }
-                return Done::Nothing;
-            }
-            _ => {}
-        }
-        let Some(at) = self.front(&rows) else {
-            return if name == "ok" { Done::Close } else { Done::Nothing };
-        };
-        let row = &rows[at];
-        let act = |verb: &'static str, value: Value| Act { id: self.id.clone(), verb, value };
-        match (&row.kind, name) {
-            (Kind::Toggle, "ok" | "left" | "right") => Done::Send(act("toggle", Value::Null)),
-            (Kind::Action, "ok") if row.id == "cancel" => {
-                self.asking = false;
-                self.index = 0;
                 Done::Nothing
             }
-            (Kind::Action, "ok") if row.id == "unlock" => {
+            "unlock" => {
                 self.asking = true;
-                self.index = 0;
                 Done::Nothing
             }
-            (Kind::Action, "ok") if row.id == "unlock_yes" => {
+            "unlock_yes" => {
                 self.asking = false;
                 Done::Unlock(self.id.clone())
             }
-            (Kind::Action, "ok") => {
-                let verb = match row.id {
-                    "lock" => "lock",
-                    "open" => "open",
-                    "close" => "close",
-                    "stop" => "stop",
-                    _ => "run",
-                };
-                Done::Send(act(verb, Value::Null))
-            }
-            (Kind::Slider { .. }, "left" | "right") => {
-                let Some(v) = stepped(row, if name == "left" { -1 } else { 1 }) else { return Done::Nothing };
-                let (verb, value) = match row.id {
-                    "brightness" => ("brightness", json!(v)),
-                    "kelvin" => ("kelvin", json!(v)),
-                    "percentage" => ("percentage", json!(v)),
-                    "position" => ("position", json!(v)),
-                    _ => return Done::Nothing,
-                };
-                self.shown.insert(row.id, (value_text(row, v), v, now + HOLD_SHOWN_MS));
-                self.pending = Some((act(verb, value), now + REST_MS));
-                Done::Nothing
-            }
+            "lock" => send(self, "lock"),
+            "open" => send(self, "open"),
+            "close" => send(self, "close"),
+            "stop" => send(self, "stop"),
+            "run" => send(self, "run"),
             _ => Done::Nothing,
+        }
+    }
+
+    /// Back takes the question away before it takes the sheet away: whether it did.
+    pub fn back(&mut self) -> bool {
+        std::mem::replace(&mut self.asking, false)
+    }
+
+    fn slider<'a>(rows: &'a [Row], id: &str) -> Option<&'a Row> {
+        rows.iter().find(|r| r.id == id && matches!(r.kind, Kind::Slider { .. }))
+    }
+
+    /// A value of a slider, shown at once in place of the tile's until Home Assistant answers, and sent when it has rested (`drag`: when its
+    /// pace allows, which is the latest value then).
+    fn set(&mut self, row: &Row, v: f64, drag: bool, now: u64) {
+        let (verb, value) = match row.id {
+            "brightness" | "kelvin" | "percentage" | "position" => (row.id, json!(v)),
+            _ => return,
+        };
+        self.shown.insert(row.id, (value_text(row, v), v, now + HOLD_SHOWN_MS));
+        let act = Act { id: self.id.clone(), verb, value };
+        let at = if drag { self.pending.as_ref().map_or_else(|| self.last_sent.map_or(now, |l| (l + DRAG_EVERY_MS).max(now)), |p| p.1) } else { now + REST_MS };
+        self.pending = Some((act, at));
+    }
+
+    /// Left or Right on a slider: one step on the row's grid.
+    pub fn step(&mut self, id: &str, dir: i32, tile: &Value, now: u64) {
+        let rows = self.rows(tile, now);
+        if let Some(row) = Self::slider(&rows, id)
+            && let Some(v) = stepped(row, dir)
+        {
+            self.set(row, v, false, now);
+        }
+    }
+
+    /// The pointer is on a slider's track at the share `t` (0 to 1) of the way along it.
+    pub fn drag(&mut self, id: &str, t: f32, tile: &Value, now: u64) {
+        let rows = self.rows(tile, now);
+        let Some(row) = Self::slider(&rows, id) else { return };
+        let Kind::Slider { min, max, step, .. } = &row.kind else { return };
+        let v = (min + f64::from(t.clamp(0.0, 1.0)) * (max - min)) / step;
+        self.set(row, ((v.round() * step).clamp(*min, *max) * 100.0).round() / 100.0, true, now);
+    }
+
+    /// A value picked from a few (a fan's speeds): sent at once.
+    pub fn choose(&mut self, id: &str, v: f64, tile: &Value, now: u64) -> Done {
+        let rows = self.rows(tile, now);
+        let Some(row) = Self::slider(&rows, id) else { return Done::Nothing };
+        self.set(row, v, false, now);
+        self.pending.take().map_or(Done::Nothing, |(act, _)| {
+            self.last_sent = Some(now);
+            Done::Send(act)
+        })
+    }
+
+    /// The pointer let go: what a drag has set is sent now.
+    pub fn release(&mut self, now: u64) {
+        if let Some(p) = &mut self.pending {
+            p.1 = now;
         }
     }
 
     /// A slider that has rested long enough: the control to send.
     pub fn due(&mut self, now: u64) -> Option<Act> {
         match &self.pending {
-            Some((_, at)) if now >= *at => self.pending.take().map(|(a, _)| a),
+            Some((_, at)) if now >= *at => {
+                self.last_sent = Some(now);
+                self.pending.take().map(|(a, _)| a)
+            }
             _ => None,
         }
     }
@@ -440,157 +438,6 @@ impl Sheet {
         let before = self.shown.len();
         self.shown.retain(|_, (_, _, until)| now < *until);
         changed || self.shown.len() != before
-    }
-}
-
-// ---- where the sheet is
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Layout {
-    pub pane: Frame,
-    pub head: Frame,
-    pub sub: Frame,
-    pub rows: Vec<Frame>,
-}
-
-pub const PAD: f32 = 24.0;
-const ROW_GAP: f32 = 6.0;
-
-/// The sheet's frames for `n` rows at a text size: a pane in the middle of the screen, the name and its line above the rows.
-pub fn layout(n: usize, text_scale: f32) -> Layout {
-    let s = text_scale.max(1.0);
-    let line = (26.0 * 1.3 * s).ceil();
-    let row_h = 48.0f32.max(line + 12.0);
-    let head_h = line + 4.0;
-    let sub_h = (22.0 * 1.3 * s).ceil();
-    let width = (640.0 * s).round().min(1600.0);
-    let body = n as f32 * (row_h + ROW_GAP) - if n > 0 { ROW_GAP } else { 0.0 };
-    let height = (2.0 * PAD + head_h + sub_h + 12.0 + body).min(900.0);
-    let (x, y) = (((1920.0 - width) / 2.0).round(), (((1080.0 - height) / 2.0).round()).max(40.0));
-    let pane = Frame::new(x, y, width, height);
-    let head = Frame::new(x + PAD, y + PAD, width - 2.0 * PAD, head_h);
-    let sub = Frame::new(x + PAD, y + PAD + head_h, width - 2.0 * PAD, sub_h);
-    let top = y + PAD + head_h + sub_h + 12.0;
-    let rows = (0..n).map(|i| Frame::new(x + PAD, top + i as f32 * (row_h + ROW_GAP), width - 2.0 * PAD, row_h)).collect();
-    Layout { pane, head, sub, rows }
-}
-
-// ---- drawing the sheet
-
-pub struct SheetSurface {
-    _pane: GlassLayer,
-    _scrim: ShapeLayer,
-    art: ImageLayer,
-    words: Words,
-    layout: Layout,
-    /// The structure it was made for: the id and the rows' ids.
-    structure: String,
-    key: String,
-    scale: f32,
-}
-
-fn structure_of(id: &str, rows: &[Row]) -> String {
-    format!("{id}|{}", rows.iter().map(|r| r.id).collect::<Vec<_>>().join(","))
-}
-
-impl SheetSurface {
-    pub fn new(kit: &mut Kit, id: &str, rows: &[Row], z: i32) -> std::io::Result<Self> {
-        let lay = layout(rows.len(), kit.text_scale);
-        let c = kit.tokens.extra(kit.mode).scrim_hide;
-        let scrim = kit.ui.scene.shape(1920, 1080, z, plate::solid(c, 0.0), Props::at(0.0, 0.0));
-        let pane = kit.ui.scene.glass(lay.pane.w as u32, lay.pane.h as u32, z + 1, glass_of(kit, PaneKind::Card, lay.pane.h, false, false), Props::at(lay.pane.x, lay.pane.y));
-        let (ink, ink2) = (kit.ui.look.ink(), kit.ui.look.ink2());
-        let head = role_style(kit, TypeRole::Label, Some(Weight::SemiBold), ink, Align::Left);
-        let sub = role_style(kit, TypeRole::Caption, None, ink2, Align::Left);
-        let label = role_style(kit, TypeRole::Label, Some(Weight::SemiBold), ink2, Align::Left);
-        let value = role_style(kit, TypeRole::Label, None, ink, Align::Right);
-        let line = kit.line(TypeRole::Label);
-        let whole = lay.pane;
-        let rel = |f: Frame| Frame::new(f.x - whole.x, f.y - whole.y, f.w, f.h);
-        let mut lines = vec![(rel(lay.head), head, String::new()), (rel(lay.sub), sub, String::new())];
-        for f in &lay.rows {
-            let at = Frame::new(f.x - whole.x + 16.0, f.y - whole.y + ((f.h - line) / 2.0).round(), f.w - 32.0, line);
-            lines.push((at, label, String::new()));
-            lines.push((at, value, String::new()));
-        }
-        let words = Words::new(kit, Frame::new(whole.x, whole.y, whole.w, whole.h), z + 4, lines)?;
-        let mut art = kit.ui.scene.image(whole.w as u32, whole.h as u32, z + 3, Props::at(whole.x, whole.y))?;
-        art.clear();
-        art.damage(None);
-        let mut me = Self { _pane: pane, _scrim: scrim, art, words, layout: lay, structure: structure_of(id, rows), key: String::new(), scale: kit.text_scale.max(1.0) };
-        me.words.set_props(Props::at(whole.x, whole.y));
-        Ok(me)
-    }
-
-    pub fn is_for(&self, id: &str, rows: &[Row]) -> bool {
-        self.structure == structure_of(id, rows)
-    }
-
-    pub fn update(&mut self, kit: &mut Kit, tile: &Value, rows: &[Row], front: Option<usize>, notice: Option<&str>) {
-        let key = format!("{tile}|{rows:?}|{front:?}|{notice:?}");
-        if key == self.key {
-            return;
-        }
-        self.key = key;
-        let (ink, ink2) = (kit.ui.look.ink(), kit.ui.look.ink2());
-        let danger = kit.ui.look.colour(ui::lucent::palette::PaletteRole::Danger);
-        let text = |k: &str| tile.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
-        let mut changes: Vec<(usize, String, Rgba)> = vec![(0, text("name"), ink)];
-        let sub = match notice {
-            Some(n) => n.to_owned(),
-            None => [text("words")].into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" \u{b7} "),
-        };
-        changes.push((1, sub, if notice.is_some() { ink } else { ink2 }));
-        for (i, r) in rows.iter().enumerate() {
-            let on = front == Some(i);
-            let value = match (&r.kind, on) {
-                (Kind::Slider { .. }, true) => format!("\u{2039} {} \u{203a}", r.value),
-                (Kind::Action, _) => "\u{203a}".into(),
-                _ => r.value.clone(),
-            };
-            changes.push((2 + 2 * i, r.label.clone(), if r.danger { danger } else if on { ink } else { ink2 }));
-            changes.push((3 + 2 * i, value, ink));
-        }
-        let refs: Vec<(usize, &str, Rgba)> = changes.iter().map(|(i, s, c)| (*i, s.as_str(), *c)).collect();
-        self.words.set_many(kit, &refs);
-        let radius = kit.tokens.radius(Radius::Row);
-        let (w, h) = (self.art.width(), self.art.height());
-        let wash = faded(ink, kit.tokens.states.focus_wash[0]);
-        let track = faded(ink, 0.30);
-        let fill = kit.ui.look.accent();
-        self.art.clear();
-        {
-            let origin = self.layout.pane;
-            let mut canvas = Canvas { px: self.art.pixels_mut(), w, h };
-            for (i, r) in rows.iter().enumerate() {
-                let f = self.layout.rows[i];
-                let rel = Frame::new(f.x - origin.x, f.y - origin.y, f.w, f.h);
-                if front == Some(i) {
-                    canvas.rounded(rel, radius, wash);
-                }
-                if let (Kind::Slider { min, max, .. }, Some(n)) = (&r.kind, r.num) {
-                    // the track under the value, at the middle of the row's right half
-                    let (tw, th) = (rel.w * 0.28, (6.0 * self.scale).round());
-                    let x = rel.x + rel.w * 0.40;
-                    let y = rel.y + (rel.h - th) / 2.0;
-                    let share = ((n - min) / (max - min).max(1e-9)).clamp(0.0, 1.0) as f32;
-                    canvas.rounded(Frame::new(x, y, tw, th), th / 2.0, track);
-                    if share > 0.0 {
-                        canvas.rounded(Frame::new(x, y, (tw * share).max(th), th), th / 2.0, fill);
-                    }
-                }
-            }
-        }
-        self.art.damage(None);
-    }
-
-    pub fn layout(&self) -> &Layout {
-        &self.layout
-    }
-
-    pub fn lint(&self, kit: &mut Kit, lint: &mut crate::kit::lint::Lint, paint: Rgba) {
-        let panel = lint.panel("onhome sheet", self.layout.pane, paint, true);
-        self.words.lint(kit, lint, "onhome sheet", (0.0, 0.0), Some(panel));
     }
 }
 
@@ -626,9 +473,9 @@ mod tests {
     fn a_slider_steps_on_its_grid_and_is_sent_once_it_rests() {
         let tile = light(true, Some(50));
         let mut s = Sheet::new("light.lamp");
-        assert_eq!(s.key("down", &tile, 1000), Done::Nothing);
-        assert_eq!(s.key("right", &tile, 1000), Done::Nothing, "a slider is not sent at once");
-        assert_eq!(s.key("right", &tile, 1100), Done::Nothing);
+        s.step("brightness", 1, &tile, 1000);
+        assert_eq!(s.due(1000), None, "a slider is not sent at once");
+        s.step("brightness", 1, &tile, 1100);
         assert_eq!(s.due(1200), None, "a held key keeps it waiting");
         assert_eq!(s.due(1500), Some(Act { id: "light.lamp".into(), verb: "brightness", value: json!(70.0) }), "two presses, two steps of ten, one call");
         // what was set is shown until Home Assistant's answer, then the tile's own value
@@ -641,13 +488,35 @@ mod tests {
     }
 
     #[test]
-    fn the_power_row_toggles_on_ok_left_and_right_and_back_closes() {
+    fn a_drag_is_sent_at_the_pace_of_a_quarter_second_and_its_last_value_on_release() {
         let tile = light(true, Some(50));
         let mut s = Sheet::new("light.lamp");
-        for k in ["ok", "left", "right"] {
-            assert_eq!(s.key(k, &tile, 0), Done::Send(Act { id: "light.lamp".into(), verb: "toggle", value: Value::Null }), "{k}");
+        s.drag("brightness", 0.2, &tile, 1000);
+        assert_eq!(s.due(1000).map(|a| a.value), Some(json!(20.0)), "the first is sent at once");
+        for (t, share) in [(1050, 0.4), (1100, 0.6), (1200, 0.8)] {
+            s.drag("brightness", share, &tile, t);
+            assert_eq!(s.due(t), None, "{t}: too soon after the last call");
         }
-        assert_eq!(s.key("back", &tile, 0), Done::Close);
+        assert_eq!(s.due(1250).map(|a| a.value), Some(json!(80.0)), "the latest value when the pace allows");
+        s.drag("brightness", 1.0, &tile, 1300);
+        s.release(1310);
+        assert_eq!(s.due(1310).map(|a| a.value), Some(json!(100.0)), "the last value goes on release");
+    }
+
+    #[test]
+    fn a_choice_among_speeds_is_sent_at_once() {
+        let tile = owner_tile("fan.living_room_vent_fan");
+        let mut s = Sheet::new("fan.living_room_vent_fan");
+        let Done::Send(act) = s.choose("percentage", 66.0, &tile, 0) else { panic!("not sent") };
+        assert_eq!((act.verb, act.value), ("percentage", json!(66.0)));
+        assert_eq!(s.due(10_000), None);
+    }
+
+    #[test]
+    fn the_power_row_toggles_and_back_closes() {
+        let mut s = Sheet::new("light.lamp");
+        assert_eq!(s.press("power"), Done::Send(Act { id: "light.lamp".into(), verb: "toggle", value: Value::Null }));
+        assert!(!s.back(), "nothing to take away: Back leaves the sheet");
     }
 
     #[test]
@@ -655,25 +524,18 @@ mod tests {
         let tile = json!({"id": "cover.b", "name": "Blinds", "group": "covers", "can": ["sheet"], "available": true, "verbs": ["open_cover", "close_cover", "stop_cover", "set_cover_position"], "ctl": {"state": "open", "position": 60}});
         let rows = rows_of(&tile);
         assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), ["open", "close", "stop", "position"]);
-        let mut s = Sheet::new("cover.b");
-        s.key("down", &tile, 0);
-        assert_eq!(s.key("ok", &tile, 0), Done::Send(Act { id: "cover.b".into(), verb: "close", value: Value::Null }));
-        // a cover that is a garage door is made with no verbs: nothing to press, and OK closes the sheet
+        assert_eq!(Sheet::new("cover.b").press("close"), Done::Send(Act { id: "cover.b".into(), verb: "close", value: Value::Null }));
+        // a cover that is a garage door is made with no verbs: nothing to press
         let mut barred = tile.clone();
         barred["verbs"] = json!([]);
         barred["can"] = json!([]);
-        assert_eq!(Sheet::new("cover.b").key("ok", &barred, 0), Done::Close);
+        assert!(rows_of(&barred).is_empty());
     }
 
     #[test]
-    fn a_thing_that_is_only_shown_has_a_sheet_of_words_and_nothing_to_press() {
+    fn a_thing_that_is_only_shown_has_rows_of_words_and_nothing_to_press() {
         let lock = json!({"id": "lock.front", "name": "Front door", "area": "Hall", "group": "locks", "words": "Locked", "can": [], "verbs": [], "available": true, "ctl": {}});
-        let rows = rows_of(&lock);
-        assert_eq!(rows.iter().map(|r| r.kind.clone()).collect::<Vec<_>>(), [Kind::Info]);
-        let mut s = Sheet::new("lock.front");
-        assert_eq!(s.front(&rows), None);
-        assert_eq!(s.key("left", &lock, 0), Done::Nothing);
-        assert_eq!(s.key("ok", &lock, 0), Done::Close);
+        assert_eq!(rows_of(&lock).iter().map(|r| r.kind.clone()).collect::<Vec<_>>(), [Kind::Info]);
         let gone = json!({"id": "light.x", "name": "X", "group": "lights", "can": [], "available": false, "ctl": {}});
         assert!(rows_of(&gone).is_empty(), "an unavailable thing offers nothing");
     }
@@ -701,42 +563,32 @@ mod tests {
     fn the_unlock_question_has_cancel_in_front_and_only_the_second_answer_unlocks() {
         let tile = lock("locked", &["unlock"]);
         let mut s = Sheet::new("lock.front");
-        assert_eq!(s.key("ok", &tile, 0), Done::Nothing, "OK on the Unlock row asks, it does not unlock");
+        assert_eq!(s.press("unlock"), Done::Nothing, "Unlock asks, it does not unlock");
         assert_eq!(s.ask(&tile).as_deref(), Some("Unlock Front door?"));
         let rows = s.rows(&tile, 0);
-        assert_eq!(rows.iter().map(|r| (r.id, r.danger)).collect::<Vec<_>>(), [("cancel", false), ("unlock_yes", true)]);
-        assert_eq!(s.front(&rows), Some(0), "the safe answer is in front");
-        // left and right do nothing here, Back and Cancel take the question away and keep the sheet
-        for k in ["left", "right"] {
-            assert_eq!(s.key(k, &tile, 0), Done::Nothing);
-        }
-        assert_eq!(s.key("back", &tile, 0), Done::Nothing);
+        assert_eq!(rows.iter().map(|r| (r.id, r.danger)).collect::<Vec<_>>(), [("cancel", false), ("unlock_yes", true)], "the safe answer is first");
+        assert!(s.back() && !s.asking, "Back takes the question away and keeps the sheet");
+        s.press("unlock");
+        assert_eq!(s.press("cancel"), Done::Nothing);
         assert!(!s.asking);
-        s.key("ok", &tile, 0);
-        assert_eq!(s.key("ok", &tile, 0), Done::Nothing, "OK on Cancel");
-        assert!(!s.asking);
-        // down and OK: the one way to Unlock
-        s.key("ok", &tile, 0);
-        s.key("down", &tile, 0);
-        assert_eq!(s.key("ok", &tile, 0), Done::Unlock("lock.front".into()));
+        s.press("unlock");
+        assert_eq!(s.press("unlock_yes"), Done::Unlock("lock.front".into()));
         assert!(!s.asking, "asked once, answered once");
-        assert_eq!(s.key("back", &tile, 0), Done::Close);
         // a sheet that opens on the question (OK on a locked lock's tile)
-        let q = Sheet::asking("lock.front");
-        assert_eq!(q.rows(&tile, 0).len(), 2);
+        assert_eq!(Sheet::asking("lock.front").rows(&tile, 0).len(), 2);
     }
 
     #[test]
-    fn no_key_on_any_sheet_makes_an_act_that_unlocks_or_unlatches() {
+    fn nothing_on_any_sheet_makes_an_act_that_unlocks_or_unlatches() {
         let tiles = [lock("locked", &["unlock"]), lock("unlocked", &["unlock"]), lock("locked", &[]), light(true, Some(50)), owner_tile("fan.living_room_vent_fan")];
         for tile in tiles {
             let id = tile["id"].as_str().unwrap().to_owned();
             for asking in [false, true] {
                 let mut s = if asking { Sheet::asking(&id) } else { Sheet::new(&id) };
-                for step in 0..12 {
-                    let key = ["ok", "down", "left", "right", "ok", "up", "ok"][step % 7];
-                    if let Done::Send(act) = s.key(key, &tile, step as u64) {
-                        assert!(!matches!(act.verb, "unlock" | "open") || id.starts_with("cover"), "{id} {key}: {act:?}");
+                for row in s.rows(&tile, 0) {
+                    s.step(row.id, 1, &tile, 0);
+                    if let Done::Send(act) = s.press(row.id) {
+                        assert!(!matches!(act.verb, "unlock" | "open") || id.starts_with("cover"), "{id} {}: {act:?}", row.id);
                     }
                     if let Some(act) = s.due(10_000) {
                         assert!(!matches!(act.verb, "unlock" | "open"));
@@ -755,15 +607,5 @@ mod tests {
         assert_eq!(note_of(&json!({"state": "empty", "shared": 4})).0, "Nothing on Home");
         assert_eq!(note_of(&Value::Null).0, "Starting");
         assert_eq!(heading_words(&json!({"state": "connected", "words": "6 things"})), "6 things");
-    }
-
-    #[test]
-    fn the_sheet_is_in_the_middle_of_the_screen_and_its_rows_are_inside_its_pane() {
-        for scale in [1.0, 2.0] {
-            let l = layout(4, scale);
-            assert!(l.pane.x > 0.0 && l.pane.right() < 1920.0 && l.pane.y >= 40.0 && l.pane.bottom() <= 1080.0, "{scale}: {:?}", l.pane);
-            assert!(l.rows.iter().all(|r| r.x >= l.pane.x && r.right() <= l.pane.right() && r.bottom() <= l.pane.bottom()), "{scale}");
-        }
-        assert!(layout(4, 2.0).pane.w > layout(4, 1.0).pane.w);
     }
 }

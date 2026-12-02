@@ -127,13 +127,19 @@ pub enum Layer {
     OnHome,
 }
 
-/// What the pointer holds on a lamp's colour sheet while its button is down.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Held {
-    /// The ring of hues.
-    Ring,
-    /// A track.
-    Track(super::onhome::colour::Row),
+/// What a pop-up is made from, owned so that the pop-up can be called while the model is borrowed.
+struct PopupData {
+    item: super::onhome::items::Item,
+    tile: Value,
+    foot: Option<super::onhome::popup::Foot>,
+    hidden: Vec<super::onhome::smart::Hidden>,
+    twelve: bool,
+}
+
+impl PopupData {
+    fn ctx(&self) -> super::onhome::popup::Ctx<'_> {
+        super::onhome::popup::Ctx { item: &self.item, tile: &self.tile, foot: self.foot.as_ref(), hidden: &self.hidden, twelve: self.twelve }
+    }
 }
 
 /// A row of the tile menu.
@@ -245,16 +251,9 @@ pub struct Home {
     onhome_arrange: Value,
     /// What the last refused control said, and until when the card shows it.
     onhome_said: Option<(String, u64)>,
-    /// The controls of the tile that is open, while its sheet is.
-    pub sheet: Option<super::onhome::Sheet>,
-    /// A sensor's history, while its sheet is open.
-    pub history: Option<super::onhome::sensor::SensorSheet>,
-    /// A lamp's colours, while its sheet is open.
-    pub colour: Option<super::onhome::colour::ColourSheet>,
-    /// What the pointer holds on the colour sheet while its button is down: the ring or a track, which follows it wherever it goes.
-    colour_held: Option<Held>,
-    /// A thermostat's set point and modes, while its sheet is open.
-    pub thermostat: Option<super::onhome::thermostat::ThermostatSheet>,
+    /// The pop-up of a smart-home card, while it is open, and the card it belongs to.
+    pub popup: Option<super::onhome::popup::Popup>,
+    popup_wid: String,
     /// Where the pointer was last seen, for a turn of the wheel to find what it is over.
     pointer_at: (f32, f32),
     /// One state of the smart-home card for each card of the layout that is one: the items, which is in front, what the person asked for.
@@ -423,11 +422,8 @@ impl Home {
             onhome: Value::Null,
             onhome_arrange: Value::Null,
             onhome_said: None,
-            sheet: None,
-            history: None,
-            colour: None,
-            colour_held: None,
-            thermostat: None,
+            popup: None,
+            popup_wid: String::new(),
             pointer_at: (0.0, 0.0),
             smarts: Vec::new(),
             onhome_metrics: Metrics::nominal(1.0),
@@ -1351,17 +1347,7 @@ impl Home {
         if changed {
             self.redraw(out);
         }
-        if let Some(sheet) = self.sheet.as_mut() {
-            let due = sheet.due(now);
-            if sheet.tick(now) || due.is_some() {
-                self.redraw(out);
-            }
-            if let Some(act) = due {
-                self.send_act(&act, out);
-            }
-        }
-        self.send_colour(out);
-        self.send_thermostat(out);
+        self.popup_tick(out);
     }
 
     pub fn due_at(&self) -> Option<u64> {
@@ -1401,12 +1387,7 @@ impl Home {
             take(self.ticker.due_at(self.unread.titles.len()));
         }
         take(self.onhome_said.as_ref().map(|(_, until)| *until));
-        if let Some(sheet) = &self.sheet {
-            take(sheet.waiting());
-            take(sheet.notice.as_ref().map(|(_, until)| *until));
-        }
-        take(self.colour.as_ref().and_then(|c| c.due_at()));
-        take(self.thermostat.as_ref().and_then(|t| t.due_at()));
+        take(self.popup.as_ref().and_then(|p| p.due_at()));
         // the mark's time left, once a minute
         if self.active && self.screen_on {
             take(self.mark_due);
@@ -1579,11 +1560,8 @@ impl Home {
                         self.close_layer();
                     } else if let Some(tile) = self.sheet_tile() {
                         let now = self.now;
-                        if let Some(c) = self.colour.as_mut() {
-                            c.sync(&tile, now);
-                        }
-                        if let Some(t) = self.thermostat.as_mut() {
-                            t.sync(&tile, now);
+                        if let Some(p) = self.popup.as_mut() {
+                            p.sync(&tile, now);
                         }
                     }
                 }
@@ -1705,8 +1683,8 @@ impl Home {
                 }
             }
             HISTORY_TAG => {
-                if let Some(h) = self.history.as_mut()
-                    && h.arrived(status, data)
+                if let Some(p) = self.popup.as_mut()
+                    && p.arrived(status, data)
                 {
                     self.redraw(out);
                 }
@@ -1721,8 +1699,8 @@ impl Home {
             ONHOME_TAG if status != 200 => {
                 let words = data.pointer("/error/message").and_then(Value::as_str).filter(|w| !w.is_empty()).unwrap_or("Home Assistant did not do that").to_owned();
                 self.onhome_said = Some((words.clone(), self.now + 4000));
-                if let Some(sheet) = self.sheet.as_mut() {
-                    sheet.say(&words, self.now);
+                if let Some(p) = self.popup.as_mut() {
+                    p.say(&words, self.now);
                 }
                 self.redraw(out);
             }
@@ -2304,12 +2282,7 @@ impl Home {
 
     /// The id of the thing whose sheet is open, whatever kind of sheet it is.
     fn sheet_id(&self) -> Option<&str> {
-        self.sheet
-            .as_ref()
-            .map(|s| s.id.as_str())
-            .or_else(|| self.history.as_ref().map(|h| h.id.as_str()))
-            .or_else(|| self.colour.as_ref().map(|c| c.id.as_str()))
-            .or_else(|| self.thermostat.as_ref().map(|t| t.id.as_str()))
+        self.popup.as_ref().map(|p| p.id.as_str())
     }
 
     /// The tile the open sheet is for, as the topic has it now.
@@ -2499,68 +2472,166 @@ impl Home {
                 self.acts.push((tag, wid.to_owned(), seq));
                 out.push(Effect::Request { tag, method: "POST".into(), path: "/v1/onhome/act".into(), body: Some(json!({"id": act.id, "verb": act.verb, "value": act.value})) });
             }
-            SmartOut::Popup(id) => self.open_popup(wid, &id, out),
+            SmartOut::Popup(id) => self.open_popup(wid, &id, false, out),
             SmartOut::Said(words) => self.onhome_said = Some((words, self.now + 4000)),
-            SmartOut::Unlock(id) => self.open_controls(&id, true, out),
+            SmartOut::Unlock(id) => self.open_popup(wid, &id, true, out),
             SmartOut::Arrange(body) => out.push(Effect::Request { tag: ARRANGE_TAG, method: "POST".into(), path: "/v1/onhome/arrange".into(), body: Some(body) }),
         }
         self.redraw(out);
     }
 
-    /// The pop-up of a card: a camera's view, a sensor's history, a lamp's colours, the controls of the rest; for the entry "Hidden" the
-    /// names of what the profile hid.
-    fn open_popup(&mut self, wid: &str, id: &str, out: &mut Vec<Effect>) {
-        let Some(smart) = self.smart_of(wid) else { return };
-        let Some(item) = smart.item(id).cloned() else { return };
-        match item.kind {
-            super::onhome::items::Kind::Camera => {
-                if let Some(cam) = super::onhome::items::camera_of(&item.id) {
-                    self.requests.push(Request::CameraFull(cam.to_owned()));
+    /// The pop-up of the card `id` of the card widget `wid`, or with `asking` the question "Unlock <name>?" of a lock.
+    fn open_popup(&mut self, wid: &str, id: &str, asking: bool, out: &mut Vec<Effect>) {
+        let Some(data) = self.popup_data_of(wid, id) else { return };
+        let p = super::onhome::popup::open(&data.ctx(), asking);
+        if let Some(path) = p.history_path() {
+            out.push(Effect::Request { tag: HISTORY_TAG, method: "GET".into(), path, body: None });
+        }
+        self.popup_wid = wid.to_owned();
+        self.popup = Some(p);
+        self.open_layer(Layer::OnHome, SCOPE_ONHOME);
+        self.redraw(out);
+    }
+
+    /// What the pop-up of the item `id` is made from, as Smart and the topic have it now.
+    fn popup_data_of(&self, wid: &str, id: &str) -> Option<PopupData> {
+        let smart = self.smart_of(wid)?;
+        let item = smart.item(id)?.clone();
+        let tile = self.onhome_tiles().into_iter().find(|t| t.get("id").and_then(Value::as_str) == Some(id)).unwrap_or(Value::Null);
+        let needs_tile = !matches!(item.kind, super::onhome::items::Kind::Camera | super::onhome::items::Kind::Hidden);
+        if needs_tile && tile.is_null() {
+            return None;
+        }
+        Some(PopupData {
+            foot: super::onhome::popup::foot_of(smart, id),
+            hidden: if item.kind == super::onhome::items::Kind::Hidden { smart.hidden_list() } else { Vec::new() },
+            twelve: self.theme.pointer("/clock/twelveHour").and_then(Value::as_bool) != Some(false),
+            item,
+            tile,
+        })
+    }
+
+    fn popup_data(&self) -> Option<PopupData> {
+        let id = self.popup.as_ref()?.id.clone();
+        self.popup_data_of(&self.popup_wid, &id)
+    }
+
+    /// The pop-up and what it is made from to a call: `None` when it is not open (or its thing has left Home).
+    fn popup_do<R>(&mut self, f: impl FnOnce(&mut super::onhome::popup::Popup, &super::onhome::popup::Ctx, u64) -> R) -> Option<R> {
+        let data = self.popup_data()?;
+        let now = self.now;
+        let mut p = self.popup.take()?;
+        let r = f(&mut p, &data.ctx(), now);
+        self.popup = Some(p);
+        Some(r)
+    }
+
+    /// What the open pop-up (and the layout the pointer is hit against) is made of, for the drawing.
+    pub fn popup_view(&self) -> Option<(super::popup::Spec, &super::popup::State)> {
+        let data = self.popup_data()?;
+        let p = self.popup.as_ref()?;
+        Some((p.spec(&data.ctx(), self.now), &p.state))
+    }
+
+    /// Whether the thing the open pop-up is for has left Home.
+    fn onhome_sheet_gone(&self) -> bool {
+        self.popup.is_some() && self.popup_data().is_none()
+    }
+
+    /// The calls of the pop-up that have rested long enough.
+    fn popup_tick(&mut self, out: &mut Vec<Effect>) {
+        let now = self.now;
+        let Some(p) = self.popup.as_mut() else { return };
+        let acts = p.tick(now);
+        for act in &acts {
+            self.send_act(act, out);
+        }
+        self.redraw(out);
+    }
+
+    fn sheet_key(&mut self, name: &str, out: &mut Vec<Effect>) {
+        match self.popup_do(|p, c, now| p.key(c, name, now)) {
+            Some(next) => self.popup_next(next, out),
+            None => self.close_layer(),
+        }
+        self.popup_tick(out);
+    }
+
+    /// A click on the open pop-up: a control does its one thing, a click beside it puts it away.
+    fn popup_pressed(&mut self, x: f32, y: f32, out: &mut Vec<Effect>) {
+        let m = self.onhome_metrics;
+        match self.popup_do(|p, c, now| {
+            let lay = p.layout(c, &m, now);
+            p.press(c, &lay, x, y, now)
+        }) {
+            Some(next) => self.popup_next(next, out),
+            None => self.close_layer(),
+        }
+        self.popup_tick(out);
+    }
+
+    /// The pointer moves over the pop-up: a track that is held follows it, else the hover moves.
+    fn popup_moved(&mut self, x: f32, y: f32, out: &mut Vec<Effect>) {
+        let (m, down) = (self.onhome_metrics, self.pointer_down);
+        let next = self.popup_do(|p, c, now| {
+            let lay = p.layout(c, &m, now);
+            if down && p.state.holding() { Some(p.drag(c, &lay, x, y, now)) } else { p.hover(c, &lay, x, y, now).then_some(super::onhome::popup::Next::Nothing) }
+        });
+        if let Some(Some(next)) = next {
+            self.popup_next(next, out);
+            self.popup_tick(out);
+        }
+    }
+
+    /// What an ask of the pop-up comes to in the card and on the wire.
+    fn popup_next(&mut self, next: super::onhome::popup::Next, out: &mut Vec<Effect>) {
+        use super::onhome::popup::Next;
+        let (wid, now) = (self.popup_wid.clone(), self.now);
+        let index = self.popup_data().and_then(|d| d.foot).map_or(0, |f| f.index);
+        let card = |me: &mut Self, f: &dyn Fn(&mut Smart) -> SmartOut, out: &mut Vec<Effect>| {
+            let done = me.smart_mut(&wid).map_or(SmartOut::Nothing, f);
+            me.smart_out(&wid, done, out);
+        };
+        match next {
+            Next::Nothing => {}
+            Next::Close => self.close_layer(),
+            Next::Send(act) => self.send_act(&act, out),
+            Next::Unlock(id) => {
+                // the key was the person's OK on the answer; the token is read now and only then is the unlock asked
+                self.unlock_of = Some(id);
+                out.push(Effect::Read { tag: UNLOCK_TAG, path: "onhome/shell.json".into() });
+                self.close_layer();
+            }
+            Next::Range => {
+                if let Some(path) = self.popup.as_ref().and_then(|p| p.history_path()) {
+                    out.push(Effect::Request { tag: HISTORY_TAG, method: "GET".into(), path, body: None });
                 }
             }
-            super::onhome::items::Kind::Sensor | super::onhome::items::Kind::Binary => self.open_history(id, out),
-            super::onhome::items::Kind::Light => self.open_colour(id, out),
-            super::onhome::items::Kind::Hidden => {
-                let names: Vec<String> = smart.hidden_list().into_iter().map(|h| h.name).collect();
-                self.onhome_said = Some((format!("Hidden: {}", names.join(", ")), self.now + 4000));
+            Next::Pin => card(self, &|s| s.pin(index, now), out),
+            Next::Unpin => card(self, &|s| s.unpin(index, now), out),
+            Next::Hide => {
+                self.close_layer();
+                card(self, &|s| s.hide(index, now), out);
             }
-            _ => self.open_controls(id, false, out),
-        }
-    }
-
-    /// The controls of the tile `id` over Home; with `asking` the question "Unlock <name>?" with Cancel in front.
-    fn open_controls(&mut self, id: &str, asking: bool, out: &mut Vec<Effect>) {
-        // a thermostat has a sheet of its own: its room, its set point and its modes
-        let tile = self.onhome_tiles().into_iter().find(|t| t.get("id").and_then(Value::as_str) == Some(id));
-        if !asking && let Some(t) = tile.filter(|t| t.get("group").and_then(Value::as_str) == Some("climate") && t.get("available").and_then(Value::as_bool) != Some(false)) {
-            self.thermostat = Some(super::onhome::thermostat::ThermostatSheet::new(id, &t));
-        } else {
-            self.sheet = Some(if asking { super::onhome::Sheet::asking(id) } else { super::onhome::Sheet::new(id) });
-        }
-        self.open_layer(Layer::OnHome, SCOPE_ONHOME);
-        self.redraw(out);
-    }
-
-    /// The history of the sensor `id` over Home: the sheet opens at once and says it is loading, and the helper's answer fills it.
-    fn open_history(&mut self, id: &str, out: &mut Vec<Effect>) {
-        let sheet = super::onhome::sensor::SensorSheet::new(id);
-        out.push(Effect::Request { tag: HISTORY_TAG, method: "GET".into(), path: sheet.path(), body: None });
-        self.history = Some(sheet);
-        self.open_layer(Layer::OnHome, SCOPE_ONHOME);
-        self.redraw(out);
-    }
-
-    /// The colours of the lamp `id` over Home, from the tile as the topic has it; a lamp with nothing to set but on and off has its controls.
-    fn open_colour(&mut self, id: &str, out: &mut Vec<Effect>) {
-        let tile = self.onhome_tiles().into_iter().find(|t| t.get("id").and_then(Value::as_str) == Some(id));
-        match tile.map(|t| super::onhome::colour::ColourSheet::new(id, &t)).filter(|s| !s.rows.is_empty()) {
-            Some(sheet) => {
-                self.colour = Some(sheet);
-                self.open_layer(Layer::OnHome, SCOPE_ONHOME);
-                self.redraw(out);
+            Next::Size(size) => card(self, &|s| s.resize(index, size, now), out),
+            Next::Move => {
+                self.close_layer();
+                if let Some(s) = self.smart_mut(&wid) {
+                    s.begin_move(index);
+                }
             }
-            None => self.open_controls(id, false, out),
+            Next::Show(id) => {
+                card(self, &|s| s.show(&id, now), out);
+                if self.smart_of(&wid).is_some_and(|s| s.hidden_list().is_empty()) {
+                    self.close_layer();
+                }
+            }
+            Next::Full(cam) => {
+                self.requests.push(Request::CameraFull(cam));
+                self.close_layer();
+            }
         }
+        self.redraw(out);
     }
 
     /// The answer to a control an item sent: it was done, or it was refused or failed and the item goes back to what the topic says, in words.
@@ -2576,185 +2647,6 @@ impl Home {
             self.onhome_said = Some((w, now + 4000));
         }
         self.redraw(out);
-    }
-
-    /// Whether the thing the open sheet is for has left Home.
-    fn onhome_sheet_gone(&self) -> bool {
-        self.sheet_id().is_some() && self.sheet_tile().is_none()
-    }
-
-    fn history_key(&mut self, name: &str, out: &mut Vec<Effect>) {
-        let Some(h) = self.history.as_mut() else { return };
-        match h.key(name) {
-            super::onhome::sensor::Done::Close => self.close_layer(),
-            super::onhome::sensor::Done::Ask(_) => {
-                let path = h.path();
-                out.push(Effect::Request { tag: HISTORY_TAG, method: "GET".into(), path, body: None });
-            }
-            super::onhome::sensor::Done::Nothing => {}
-        }
-    }
-
-    fn colour_key(&mut self, name: &str, out: &mut Vec<Effect>) {
-        let now = self.now;
-        let Some(c) = self.colour.as_mut() else { return };
-        if c.key(name, now) == super::onhome::colour::Done::Close {
-            self.close_layer();
-            return;
-        }
-        self.send_colour(out);
-    }
-
-    /// The calls of the colour sheet that are due: what was changed since the last, a quarter of a second apart at most.
-    fn send_colour(&mut self, out: &mut Vec<Effect>) {
-        let now = self.now;
-        let due = self.colour.as_mut().map(|c| c.tick(now)).unwrap_or_default();
-        for act in due {
-            self.send_act(&act, out);
-        }
-    }
-
-    fn thermostat_key(&mut self, name: &str, out: &mut Vec<Effect>) {
-        use super::onhome::thermostat::Done;
-        let now = self.now;
-        let Some(t) = self.thermostat.as_mut() else { return };
-        match t.key(name, now) {
-            Done::Close => self.close_layer(),
-            Done::Send(act) => self.send_act(&act, out),
-            Done::Nothing => {}
-        }
-    }
-
-    /// The call of the thermostat sheet that is due: a set point that has rested.
-    fn send_thermostat(&mut self, out: &mut Vec<Effect>) {
-        let now = self.now;
-        if let Some(act) = self.thermostat.as_mut().and_then(|t| t.due(now)) {
-            self.send_act(&act, out);
-        }
-    }
-
-    /// A click on an open thermostat sheet: a step of a set point, or a mode; a click beside the sheet puts it away.
-    fn thermostat_pressed(&mut self, x: f32, y: f32, out: &mut Vec<Effect>) {
-        use super::onhome::thermostat::{Done, Row, ThermostatSheet};
-        use super::onhome::thermostat_surface::{Hit, hit, layout};
-        let now = self.now;
-        let m = self.onhome_metrics;
-        let Some(t) = self.thermostat.as_mut() else { return };
-        let chars = t.modes.iter().map(|m| ThermostatSheet::mode_word(m).chars().count()).max().unwrap_or(0);
-        let lay = layout(&m, &t.shown(), t.modes.len(), chars);
-        match hit(&lay, t, x, y) {
-            Some(Hit::Minus(row)) | Some(Hit::Plus(row)) if row != Row::Mode => {
-                let plus = matches!(hit(&lay, t, x, y), Some(Hit::Plus(_)));
-                // the row is in front, and one step is taken as a key would take it
-                if let Some(i) = t.rows.iter().position(|r| *r == row) {
-                    t.at = i;
-                }
-                t.key(if plus { "right" } else { "left" }, now);
-            }
-            Some(Hit::Chip(i)) => {
-                if let Done::Send(act) = t.choose(i, now) {
-                    self.send_act(&act, out);
-                }
-            }
-            None if !lay.pane.contains(x, y) => self.close_layer(),
-            _ => {}
-        }
-    }
-
-    /// A click on an open history or colour sheet: a chip of the range, the ring, a track, a swatch or a chip of the effects; a click beside the
-    /// sheet puts it away.
-    fn sheet_pressed(&mut self, x: f32, y: f32, out: &mut Vec<Effect>) {
-        if self.thermostat.is_some() {
-            return self.thermostat_pressed(x, y, out);
-        }
-        use super::onhome::{colour, colour_surface, sensor_surface};
-        let (m, now) = (self.onhome_metrics, self.now);
-        if self.history.is_some() {
-            let shape = self.sheet_tile().map_or(sensor_surface::Shape::Number, |t| sensor_surface::shape_of(&t));
-            let lay = sensor_surface::layout(&m, shape);
-            let chip = lay.chips.iter().position(|c| ui::geometry::Frame::new(lay.pane.x + c.x, lay.pane.y + c.y, c.w, c.h).contains(x, y));
-            match chip {
-                Some(i) => {
-                    if let Some(h) = self.history.as_mut()
-                        && let super::onhome::sensor::Done::Ask(_) = h.pick(i)
-                    {
-                        out.push(Effect::Request { tag: HISTORY_TAG, method: "GET".into(), path: h.path(), body: None });
-                    }
-                }
-                None if !lay.pane.contains(x, y) => self.close_layer(),
-                None => {}
-            }
-            return;
-        }
-        let Some(c) = self.colour.as_mut() else { return };
-        let lay = colour_surface::layout(&m, &c.rows, c.effects.len());
-        let shown = lay.rows.iter().find(|r| r.row == colour::Row::Effect).map_or(0, |r| r.cells.len());
-        let window = colour_surface::chip_window(c.effect, c.effects.len(), shown);
-        match colour_surface::hit(&lay, window, x, y) {
-            Some(colour_surface::Hit::Ring(hue)) => {
-                c.set_row(colour::Row::Hue, hue / 360.0, now);
-                self.colour_held = Some(Held::Ring);
-            }
-            Some(colour_surface::Hit::Track(row, t)) => {
-                c.set_row(row, t, now);
-                self.colour_held = Some(Held::Track(row));
-            }
-            Some(colour_surface::Hit::Swatch(i)) => c.pick(colour::Row::Preset, i, now),
-            Some(colour_surface::Hit::Chip(i)) => c.pick(colour::Row::Effect, i, now),
-            None if !lay.pane.contains(x, y) => {
-                self.close_layer();
-                return;
-            }
-            None => {}
-        }
-        self.send_colour(out);
-    }
-
-    /// The pointer moves with its button down on the ring or a track: the thumb follows it, wherever it goes.
-    fn colour_dragged(&mut self, x: f32, y: f32, out: &mut Vec<Effect>) {
-        use super::onhome::{colour, colour_surface};
-        let (m, now) = (self.onhome_metrics, self.now);
-        let (Some(held), Some(c)) = (self.colour_held, self.colour.as_mut()) else { return };
-        let lay = colour_surface::layout(&m, &c.rows, c.effects.len());
-        match held {
-            Held::Ring => {
-                if let Some(hue) = colour_surface::round(&lay, x, y) {
-                    c.set_row(colour::Row::Hue, hue / 360.0, now);
-                }
-            }
-            Held::Track(row) => c.set_row(row, colour_surface::along(&lay, row, x), now),
-        }
-        self.send_colour(out);
-        self.redraw(out);
-    }
-
-    fn sheet_key(&mut self, name: &str, out: &mut Vec<Effect>) {
-        if self.thermostat.is_some() {
-            return self.thermostat_key(name, out);
-        }
-        if self.history.is_some() {
-            return self.history_key(name, out);
-        }
-        if self.colour.is_some() {
-            return self.colour_key(name, out);
-        }
-        let Some(tile) = self.sheet_tile() else {
-            self.close_layer();
-            return;
-        };
-        let now = self.now;
-        let done = self.sheet.as_mut().map_or(super::onhome::Done::Close, |s| s.key(name, &tile, now));
-        match done {
-            super::onhome::Done::Close => self.close_layer(),
-            super::onhome::Done::Send(act) => self.send_act(&act, out),
-            super::onhome::Done::Unlock(id) => {
-                // the key was the person's OK on the answer; the token is read now and only then is the unlock asked
-                self.unlock_of = Some(id);
-                out.push(Effect::Read { tag: UNLOCK_TAG, path: "onhome/shell.json".into() });
-                self.close_layer();
-            }
-            super::onhome::Done::Nothing => {}
-        }
     }
 
     /// A key inside a card: the content's rows. Returns false when the content gives the keys back.
@@ -2869,11 +2761,7 @@ impl Home {
             self.picker.close();
         }
         if self.layer == Layer::OnHome {
-            self.sheet = None;
-            self.history = None;
-            self.colour = None;
-            self.colour_held = None;
-            self.thermostat = None;
+            self.popup = None;
         }
         if self.layer == Layer::Popover
             && let Some(p) = self.popover.take()
@@ -3591,8 +3479,8 @@ impl Home {
                 return;
             }
             // a history or a colour sheet: a click is on a chip, the ring, a track or a swatch, and a click beside the sheet puts it away
-            if self.layer == Layer::OnHome && (self.history.is_some() || self.colour.is_some() || self.thermostat.is_some()) {
-                self.sheet_pressed(x, y, out);
+            if self.layer == Layer::OnHome && self.popup.is_some() {
+                self.popup_pressed(x, y, out);
                 self.redraw(out);
                 return;
             }
@@ -3688,7 +3576,13 @@ impl Home {
                 self.redraw(out);
                 return;
             }
-            self.colour_held = None;
+            if self.layer == Layer::OnHome {
+                let now = self.now;
+                if let Some(p) = self.popup.as_mut() {
+                    p.release(now);
+                }
+                self.popup_tick(out);
+            }
             let landed = self.click_press.take().map(|(id, _)| id);
             if let Some((wid, i, _, held)) = self.item_press.take() {
                 let over = self.smart_of(&wid).and_then(|s| s.hit(x, y)) == Some(i);
@@ -3765,8 +3659,8 @@ impl Home {
         {
             self.redraw(out);
         }
-        if self.pointer_down && self.layer == Layer::OnHome && self.colour_held.is_some() {
-            self.colour_dragged(x, y, out);
+        if self.layer == Layer::OnHome && self.popup.is_some() {
+            self.popup_moved(x, y, out);
             return;
         }
         if self.pointer_down && self.dock_drag.is_some() {
@@ -3922,7 +3816,7 @@ impl Home {
                 "focus": self.smarts.first().and_then(|(_, s)| s.focus_id()),
                 "offset": self.smarts.first().map(|(_, s)| s.offset()),
                 "sheet": self.sheet_id(),
-                "sheetKind": if self.sheet.is_some() { "controls" } else if self.history.is_some() { "history" } else if self.colour.is_some() { "colour" } else if self.thermostat.is_some() { "thermostat" } else { "" },
+                "sheetKind": self.popup.as_ref().map_or("", |p| p.kind()),
                 "notice": self.onhome_notice(),
             }),
             "apps": self.apps.state(),
@@ -4499,7 +4393,10 @@ mod tests {
         assert_eq!(h.smart_of("smart").map(|s| s.items()[0].id.clone()), Some("camera:front".to_owned()), "a camera comes first");
         let out = press(&mut h, "ok", 2100);
         assert!(act_of(&out).is_none(), "a camera is not operated");
-        assert_eq!(h.take_requests(), vec![Request::CameraFull("front".to_owned())]);
+        assert_eq!((h.layer, h.state()["onhome"]["sheetKind"].clone()), (Layer::OnHome, json!("camera")), "its pop-up first");
+        assert!(h.take_requests().is_empty());
+        press(&mut h, "ok", 2150);
+        assert_eq!(h.take_requests(), vec![Request::CameraFull("front".to_owned())], "Full screen opens the viewer");
         // the lamp: held, OK opens what is under a hold and sends nothing; its release is not a press
         go_to_item(&mut h, "light.lamp", 2200);
         h.update(&Input::Key { name: "ok".into(), down: true, repeat: false }, 3000);
@@ -4530,85 +4427,69 @@ mod tests {
 
     #[test]
     fn ok_on_a_sensor_opens_its_history_the_helpers_answer_fills_it_left_and_right_walk_the_ranges_and_back_closes_it() {
-        use super::super::onhome::sensor::Load;
+        let rows = |h: &Home| h.popup_view().map(|(s, _)| s.rows.iter().filter_map(|r| r.id().map(str::to_owned)).collect::<Vec<_>>()).unwrap_or_default();
         let mut h = smart_home(json!([lamp(), number_sensor()]));
         into_smart_card(&mut h);
         go_to_item(&mut h, "sensor.t", 2100);
         let out = press(&mut h, "ok", 2500);
-        assert_eq!(history_request(&out).as_deref(), Some("/v1/onhome/history?id=sensor.t&range=24h"), "the history is asked for as the sheet opens");
-        assert_eq!((h.layer, h.sheet.is_none(), h.history.as_ref().map(|s| s.load.clone())), (Layer::OnHome, true, Some(Load::Asking)), "it is not the controls sheet");
-        assert_eq!(h.state()["onhome"]["sheetKind"], "history");
+        assert_eq!(history_request(&out).as_deref(), Some("/v1/onhome/history?id=sensor.t&range=24h"), "the history is asked for as the pop-up opens");
+        assert_eq!((h.layer, h.state()["onhome"]["sheetKind"].clone(), rows(&h)), (Layer::OnHome, json!("history"), vec!["range".to_owned(), "foot".to_owned()]), "loading: the ranges only");
         h.update(&Input::Fetched { tag: HISTORY_TAG, status: 200, data: history_doc("24h") }, 2600);
-        assert_eq!(h.history.as_ref().map(|s| s.load.clone()), Some(Load::Ready));
-        // Right is the next range, asked for; the answer for the one that was left is not taken
+        assert_eq!(rows(&h), ["chart", "range", "foot"]);
+        // the range is still in front: Right is the next range, asked for; the answer for the one that was left is not taken
         let out = press(&mut h, "right", 2700);
         assert_eq!(history_request(&out).as_deref(), Some("/v1/onhome/history?id=sensor.t&range=7d"));
         h.update(&Input::Fetched { tag: HISTORY_TAG, status: 200, data: history_doc("24h") }, 2800);
-        assert_eq!(h.history.as_ref().map(|s| s.load.clone()), Some(Load::Asking));
+        assert_eq!(rows(&h), ["range", "foot"], "still loading");
         // a refusal says why, in the helper's words
         h.update(&Input::Fetched { tag: HISTORY_TAG, status: 503, data: json!({"error": {"message": "Home Assistant is not linked"}}) }, 2900);
-        assert_eq!(h.history.as_ref().map(|s| s.load.clone()), Some(Load::Failed("Home Assistant is not linked".into())));
-        let out = press(&mut h, "ok", 2950);
-        assert!(history_request(&out).is_none() && act_of(&out).is_none(), "OK on a sheet that only shows does nothing");
+        assert!(matches!(h.popup_view(), Some((s, _)) if s.rows.iter().any(|r| matches!(r, super::super::popup::Row::Note(w) if w == "Home Assistant is not linked"))));
         press(&mut h, "back", 3000);
-        assert_eq!((h.layer, h.history.is_none()), (Layer::None, true), "Back closes it");
-        // opened again, and the sensor leaves Home: the sheet goes with it
+        assert_eq!((h.layer, h.popup.is_none()), (Layer::None, true), "Back closes it");
+        // opened again, and the sensor leaves Home: the pop-up goes with it
         press(&mut h, "ok", 3100);
-        assert!(h.history.is_some());
+        assert!(h.popup.is_some());
         h.update(&Input::Helper { topic: "onhome".into(), data: json!({"state": "connected", "tiles": [lamp()]}) }, 3200);
-        assert_eq!((h.layer, h.history.is_none()), (Layer::None, true));
+        assert_eq!((h.layer, h.popup.is_none()), (Layer::None, true));
     }
 
     #[test]
-    fn a_held_ok_on_a_colour_lamp_opens_its_colour_sheet_and_what_is_changed_is_sent_a_quarter_of_a_second_apart() {
+    fn a_held_ok_on_a_colour_lamp_opens_its_pop_up_and_what_is_changed_is_sent_a_quarter_of_a_second_apart() {
         let mut h = smart_home(json!([colour_lamp()]));
         into_smart_card(&mut h);
         go_to_item(&mut h, "light.strip", 2100);
         h.update(&Input::Key { name: "ok".into(), down: true, repeat: false }, 3000);
         h.update(&Input::Tick, 3800);
         h.update(&Input::Key { name: "ok".into(), down: false, repeat: false }, 3850);
-        assert_eq!((h.layer, h.sheet.is_none(), h.colour.as_ref().map(|c| c.id.clone())), (Layer::OnHome, true, Some("light.strip".to_owned())), "the colour sheet, not the controls");
-        assert_eq!(h.state()["onhome"]["sheetKind"], "colour");
-        // the row in front is the hue: Right turns it and the call goes at once, with the colour
-        let out = press(&mut h, "right", 4000);
+        assert_eq!((h.layer, h.state()["onhome"]["sheetKind"].clone()), (Layer::OnHome, json!("colour")), "the colour pop-up, not the controls");
+        // the brightness is in front: Left turns it down and the call goes at once
+        let out = press(&mut h, "left", 4000);
         let body = act_of(&out).expect("a call");
-        assert_eq!((body["id"].as_str(), body["verb"].as_str()), (Some("light.strip"), Some("colour")));
-        assert_eq!(body["value"]["rgb"].as_array().map(Vec::len), Some(3));
+        assert_eq!((body["id"].as_str(), body["verb"].as_str()), (Some("light.strip"), Some("brightness")));
         // a held key: more changes within the quarter of a second wait, and the last one is sent when it is up
-        assert!(act_of(&press(&mut h, "right", 4050)).is_none());
-        assert!(act_of(&press(&mut h, "right", 4100)).is_none());
+        assert!(act_of(&press(&mut h, "left", 4050)).is_none());
+        assert!(act_of(&press(&mut h, "left", 4100)).is_none());
         assert!(h.due_at().is_some_and(|d| d <= 4250), "the call that waits is due");
         let out = h.update(&Input::Tick, 4260);
         assert!(act_of(&out).is_some(), "sent");
-        // the next row, brightness, has its own verb
-        press(&mut h, "down", 4300);
-        press(&mut h, "down", 4310);
-        let out = press(&mut h, "left", 4600);
-        assert_eq!(act_of(&out).map(|b| b["verb"].clone()), Some(json!("brightness")));
-        // Back closes it, and the lamp's own state is the card's again
+        // Back closes it
         press(&mut h, "back", 5000);
-        assert_eq!((h.layer, h.colour.is_none()), (Layer::None, true));
-    }
-
-    fn colour_lamp() -> Value {
-        json!({"id": "light.strip", "name": "Strip", "group": "lights", "words": "On \u{b7} 60%", "tone": "on", "icon": "lightbulb", "available": true, "can": ["toggle"],
-               "verbs": ["turn_on", "turn_off", "toggle", "colour", "brightness", "effect"],
-               "ctl": {"on": true, "dimmable": true, "brightness": 60, "colour": true, "rgb": [255, 0, 128], "kelvin": null, "effect": "Rainbow", "effects": ["None", "Rainbow", "Pulse"]}})
+        assert_eq!((h.layer, h.popup.is_none()), (Layer::None, true));
     }
 
     #[test]
-    fn the_pointer_picks_on_the_colour_sheet_and_a_click_beside_it_puts_it_away() {
-        use super::super::onhome::{colour, colour_surface};
+    fn the_pointer_drags_the_brightness_on_the_colour_pop_up_and_a_click_beside_it_puts_it_away() {
         let mut h = smart_home(json!([colour_lamp()]));
         into_smart_card(&mut h);
         go_to_item(&mut h, "light.strip", 2100);
         h.update(&Input::Key { name: "ok".into(), down: true, repeat: false }, 3000);
         h.update(&Input::Tick, 3800);
         h.update(&Input::Key { name: "ok".into(), down: false, repeat: false }, 3850);
-        let (rows, effects) = h.colour.as_ref().map(|c| (c.rows.clone(), c.effects.len())).expect("the sheet");
-        let lay = colour_surface::layout(&h.onhome_metrics, &rows, effects);
-        let sat = lay.rows.iter().find(|r| r.row == colour::Row::Saturation).expect("a saturation track");
-        let at = |t: f32| (lay.pane.x + sat.track.x + sat.track.w * t, lay.pane.y + sat.track.y + sat.track.h / 2.0);
+        let (spec, _) = h.popup_view().expect("the pop-up");
+        let lay = super::super::popup::layout(&h.onhome_metrics, &spec);
+        let i = spec.rows.iter().position(|r| r.id() == Some("brightness")).expect("a brightness track");
+        let track = lay.rows[i].parts[0];
+        let at = |t: f32| (track.x + track.w * t, track.y + track.h / 2.0);
         let click = |h: &mut Home, (x, y): (f32, f32), now: u64| {
             h.update(&Input::Pointer { x, y, buttons: 0, visible: true }, now);
             let out = h.update(&Input::Pointer { x, y, buttons: 1, visible: true }, now + 10);
@@ -4617,17 +4498,24 @@ mod tests {
             up
         };
         let out = click(&mut h, at(0.25), 4000);
-        assert!((h.colour.as_ref().unwrap().sat - 0.25).abs() < 0.01, "a press on the track sets the row to where it is");
-        assert_eq!(act_of(&out).map(|b| b["verb"].clone()), Some(json!("colour")));
+        let body = act_of(&out).expect("a press on the track sets the row to where it is");
+        assert_eq!(body["verb"], "brightness");
+        assert!((body["value"].as_f64().unwrap() - 25.0).abs() <= 1.0, "{body}");
         // held, the thumb follows the pointer along the track, and past its end
         let (x, y) = at(0.5);
-        h.update(&Input::Pointer { x, y, buttons: 1, visible: true }, 4400);
-        h.update(&Input::Pointer { x: x + 900.0, y: y + 30.0, buttons: 1, visible: true }, 4450);
-        assert_eq!(h.colour.as_ref().unwrap().sat, 1.0);
-        h.update(&Input::Pointer { x: x + 900.0, y: y + 30.0, buttons: 0, visible: true }, 4500);
-        // a click beside the sheet is Back
-        click(&mut h, (5.0, 5.0), 5000);
-        assert_eq!((h.layer, h.colour.is_none()), (Layer::None, true));
+        h.update(&Input::Pointer { x, y, buttons: 1, visible: true }, 5000);
+        h.update(&Input::Pointer { x: x + 900.0, y: y + 30.0, buttons: 1, visible: true }, 5050);
+        let out = h.update(&Input::Pointer { x: x + 900.0, y: y + 30.0, buttons: 0, visible: true }, 6000);
+        assert_eq!(act_of(&out).map(|b| b["value"].clone()), Some(json!(100)), "its last value goes when the pointer is up");
+        // a click beside the pop-up is Back
+        click(&mut h, (5.0, 5.0), 7000);
+        assert_eq!((h.layer, h.popup.is_none()), (Layer::None, true));
+    }
+
+    fn colour_lamp() -> Value {
+        json!({"id": "light.strip", "name": "Strip", "group": "lights", "words": "On \u{b7} 60%", "tone": "on", "icon": "lightbulb", "available": true, "can": ["toggle"],
+               "verbs": ["turn_on", "turn_off", "toggle", "colour", "brightness", "effect"],
+               "ctl": {"on": true, "dimmable": true, "brightness": 60, "colour": true, "rgb": [255, 0, 128], "kelvin": null, "effect": "Rainbow", "effects": ["None", "Rainbow", "Pulse"]}})
     }
 
     /// The owner's own tiles (the helper's own words for his real lamps, fans and thermostats: `onhome::owner_tile`) as a card's topic.
@@ -4657,34 +4545,31 @@ mod tests {
             let out = press(&mut h, "ok", at);
             assert_eq!(act_of(&out), Some(json!({"id": id, "verb": "toggle", "value": null})), "{id}: one control, sent in the step of the key");
             assert_eq!(item_on(&h, id), Some(!was), "{id}: shown switched before Home Assistant has said anything");
-            assert!(h.layer == Layer::None && h.sheet.is_none() && h.history.is_none() && h.colour.is_none() && h.thermostat.is_none(), "{id}: no sheet, no other screen");
+            assert!(h.layer == Layer::None && h.popup.is_none(), "{id}: no sheet, no other screen");
             at += 100;
         }
     }
 
     #[test]
-    fn a_held_ok_on_a_colour_bulb_opens_its_colour_sheet_with_the_wheel_the_white_range_and_the_effects_and_switches_nothing() {
-        use super::super::onhome::colour::{Mode as Lit, Row};
+    fn a_held_ok_on_a_colour_bulb_opens_its_colour_pop_up_and_switches_nothing() {
+        let ids = |h: &Home| h.popup_view().map(|(s, _)| s.rows.iter().filter_map(|r| r.id().map(str::to_owned)).collect::<Vec<_>>()).unwrap_or_default();
         let mut h = smart_home(owner(&["light.master_bedroom_corner_light", "light.living_room_floor_lamp", "light.kitchen_lights"]));
         into_smart_card(&mut h);
         let at = go_to_item(&mut h, "light.master_bedroom_corner_light", 2100) + 100;
         let out = hold_ok(&mut h, at);
         assert!(act_of(&out).is_none() && item_on(&h, "light.master_bedroom_corner_light") == Some(true), "a hold is not an OK");
-        assert_eq!((h.layer, h.sheet.is_none(), h.state()["onhome"]["sheetKind"].clone()), (Layer::OnHome, true, json!("colour")), "the colour sheet, not the controls");
-        let c = h.colour.as_ref().expect("the colours");
-        assert_eq!(c.rows, [Row::Hue, Row::Saturation, Row::Brightness, Row::Temperature, Row::Preset, Row::Effect]);
-        assert_eq!((c.kelvin_range, c.effects.len(), c.mode), ((2000.0, 6535.0), 20, Lit::White), "the bulb's own white range and effects, and a white that is showing");
-        assert!((c.hue - 30.601).abs() < 0.01);
-        // Back, and the floor lamp that is off: held, it opens its sheet too, with the hundred and eleven effects
+        assert_eq!((h.layer, h.state()["onhome"]["sheetKind"].clone()), (Layer::OnHome, json!("colour")), "the colour pop-up, not the controls");
+        assert_eq!(ids(&h), ["power", "brightness", "colour", "foot"], "the wheel is behind the last swatch");
         press(&mut h, "back", at + 1000);
+        // the floor lamp that is off: held, it opens its pop-up too
         let at = go_to_item(&mut h, "light.living_room_floor_lamp", at + 1100) + 100;
         hold_ok(&mut h, at);
-        assert_eq!(h.colour.as_ref().map(|c| (c.effects.len(), c.kelvin_range)), Some((111, (2700.0, 6500.0))));
+        assert_eq!(ids(&h), ["power", "brightness", "colour", "foot"]);
         press(&mut h, "back", at + 1000);
-        // a lamp that only dims: the sheet has the one row
+        // a lamp that only dims: the one slider
         let at = go_to_item(&mut h, "light.kitchen_lights", at + 1100) + 100;
         hold_ok(&mut h, at);
-        assert_eq!(h.colour.as_ref().map(|c| c.rows.clone()), Some(vec![Row::Brightness]));
+        assert_eq!(ids(&h), ["power", "brightness", "foot"]);
     }
 
     #[test]
@@ -4699,16 +4584,15 @@ mod tests {
         let out = press(&mut h, "ok", 2100);
         assert!(act_of(&out).is_none(), "nothing to send");
         assert_eq!(h.onhome_notice(), Some("Home Assistant does not let the TV control this"));
-        assert!(h.layer == Layer::None && h.sheet.is_none() && h.colour.is_none(), "and no screen with nothing on it");
+        assert!(h.layer == Layer::None && h.popup.is_none(), "and no screen with nothing on it");
         hold_ok(&mut h, 2300);
-        assert!(h.layer == Layer::None && h.colour.is_none(), "a hold has nothing under it either");
+        assert!(h.layer == Layer::None && h.popup.is_none(), "a hold has nothing under it either");
         h.update(&Input::Tick, 8000);
         assert_eq!(h.onhome_notice(), None, "the words go by themselves");
     }
 
     #[test]
-    fn ok_on_a_thermostat_opens_its_own_sheet_and_a_step_asks_for_set_temperature_when_it_has_rested_and_a_mode_when_chosen() {
-        use super::super::onhome::thermostat::Row as ThermostatRow;
+    fn ok_on_a_thermostat_opens_its_pop_up_and_a_step_asks_for_set_temperature_when_it_has_rested_and_a_mode_when_chosen() {
         let mut bedjet = super::super::onhome::owner_tile("climate.master_bedroom_bedjet");
         bedjet["ctl"]["mode"] = json!("heat");
         let mut h = smart_home(json!([super::super::onhome::owner_tile("climate.living_room_thermostat"), bedjet]));
@@ -4716,7 +4600,7 @@ mod tests {
         let at = go_to_item(&mut h, "climate.master_bedroom_bedjet", 2100) + 100;
         let out = press(&mut h, "ok", at);
         assert!(act_of(&out).is_none(), "opening it asks nothing");
-        assert_eq!((h.layer, h.sheet.is_none(), h.state()["onhome"]["sheetKind"].clone()), (Layer::OnHome, true, json!("thermostat")), "its own sheet, not the rows of the controls");
+        assert_eq!((h.layer, h.state()["onhome"]["sheetKind"].clone()), (Layer::OnHome, json!("thermostat")), "its own pop-up, not the rows of the controls");
         // Right is a step up: nothing goes while it is turned, and one call goes when it has rested (the helper makes it `climate.set_temperature`)
         assert!(act_of(&press(&mut h, "right", at + 100)).is_none());
         assert!(act_of(&press(&mut h, "right", at + 150)).is_none());
@@ -4729,33 +4613,35 @@ mod tests {
         assert!(act_of(&press(&mut h, "right", at + 1100)).is_none());
         let out = press(&mut h, "ok", at + 1200);
         assert_eq!(act_of(&out), Some(json!({"id": "climate.master_bedroom_bedjet", "verb": "hvac_mode", "value": "cool"})));
-        // Back, and the arrows take the card to the living room's, which holds a range (one end moves, and both go in the call). The OK that chose
-        // the mode pressed nothing under the sheet: this OK opens the item in front now, not the one the sheet was opened on
+        // Back, and the arrows take the card to the living room's, which holds a range (one end moves, and both go in the call)
         press(&mut h, "back", at + 1300);
-        assert_eq!((h.layer, h.thermostat.is_none()), (Layer::None, true));
+        assert_eq!((h.layer, h.popup.is_none()), (Layer::None, true));
         let at = go_to_item(&mut h, "climate.living_room_thermostat", at + 1400) + 100;
         press(&mut h, "ok", at);
-        assert_eq!(h.thermostat.as_ref().map(|t| (t.id.as_str(), t.rows.clone())), Some(("climate.living_room_thermostat", vec![ThermostatRow::Low, ThermostatRow::High, ThermostatRow::Mode])), "a low, a high and the modes");
+        let ids = h.popup_view().map(|(s, _)| s.rows.iter().filter_map(|r| r.id().map(str::to_owned)).collect::<Vec<_>>());
+        assert_eq!(ids, Some(vec!["low".to_owned(), "high".to_owned(), "mode".to_owned(), "foot".to_owned()]), "a low, a high and the modes");
         press(&mut h, "left", at + 100);
         let out = h.update(&Input::Tick, at + 500);
         assert_eq!(act_of(&out), Some(json!({"id": "climate.living_room_thermostat", "verb": "range", "value": {"low": 66.0, "high": 76.0}})));
-        // Home Assistant said no: the card says so in its words, over the sheet
+        // Home Assistant said no: the card says so in its words, over the pop-up
         h.update(&Input::Fetched { tag: ONHOME_TAG, status: 409, data: json!({"ok": false, "error": {"code": "refused", "message": "Home Assistant does not let the TV do that"}}) }, at + 600);
         assert_eq!(h.onhome_notice(), Some("Home Assistant does not let the TV do that"));
+        assert_eq!(h.popup_view().and_then(|(s, _)| s.notice).as_deref(), Some("Home Assistant does not let the TV do that"));
     }
 
     #[test]
-    fn the_pointer_steps_a_set_point_and_picks_a_mode_on_the_thermostat_sheet_and_a_click_beside_it_puts_it_away() {
-        use super::super::onhome::thermostat_surface::{hit, layout};
+    fn the_pointer_steps_a_set_point_and_picks_a_mode_on_the_thermostat_pop_up_and_a_click_beside_it_puts_it_away() {
+        use super::super::popup::Row;
         let mut bedjet = super::super::onhome::owner_tile("climate.master_bedroom_bedjet");
         bedjet["ctl"]["mode"] = json!("heat");
         let mut h = smart_home(json!([bedjet]));
         into_smart_card(&mut h);
         press(&mut h, "ok", 2100);
-        let t = h.thermostat.as_ref().expect("the sheet").clone();
-        let chars = t.modes.iter().map(|m| super::super::onhome::thermostat::ThermostatSheet::mode_word(m).chars().count()).max().unwrap_or(0);
-        let lay = layout(&h.onhome_metrics, &t.shown(), t.modes.len(), chars);
-        let centre = |f: ui::geometry::Frame| (lay.pane.x + f.x + f.w / 2.0, lay.pane.y + f.y + f.h / 2.0);
+        let (spec, _) = h.popup_view().expect("the pop-up");
+        let lay = super::super::popup::layout(&h.onhome_metrics, &spec);
+        let centre = |f: ui::geometry::Frame| (f.x + f.w / 2.0, f.y + f.h / 2.0);
+        let set = spec.rows.iter().position(|r| matches!(r, Row::Stepper { .. })).expect("a stepper");
+        let mode = spec.rows.iter().position(|r| matches!(r, Row::Segments { id, .. } if id == "mode")).expect("the modes");
         let click = |h: &mut Home, (x, y): (f32, f32), now: u64| {
             h.update(&Input::Pointer { x, y, buttons: 0, visible: true }, now);
             let out = h.update(&Input::Pointer { x, y, buttons: 1, visible: true }, now + 10);
@@ -4763,14 +4649,13 @@ mod tests {
             up.extend(out);
             up
         };
-        assert!(hit(&lay, &t, centre(lay.sets[0].plus).0, centre(lay.sets[0].plus).1).is_some());
-        click(&mut h, centre(lay.sets[0].plus), 3000);
+        click(&mut h, centre(lay.rows[set].parts[1]), 3000);
         let out = h.update(&Input::Tick, 3400);
         assert_eq!(act_of(&out).map(|b| (b["verb"].clone(), b["value"].clone())), Some((json!("temperature"), json!(73.0))), "a click on the plus is a step up");
-        let out = click(&mut h, centre(lay.chips[2]), 4000);
-        assert_eq!(act_of(&out).map(|b| (b["verb"].clone(), b["value"].clone())), Some((json!("hvac_mode"), json!("cool"))), "a click on a chip chooses the mode");
+        let out = click(&mut h, centre(lay.rows[mode].parts[2]), 4000);
+        assert_eq!(act_of(&out).map(|b| (b["verb"].clone(), b["value"].clone())), Some((json!("hvac_mode"), json!("cool"))), "a click on a mode chooses it");
         click(&mut h, (5.0, 5.0), 5000);
-        assert_eq!((h.layer, h.thermostat.is_none()), (Layer::None, true), "a click beside the sheet is Back");
+        assert_eq!((h.layer, h.popup.is_none()), (Layer::None, true), "a click beside the pop-up is Back");
     }
 
     #[test]
@@ -4845,16 +4730,16 @@ mod tests {
         into_smart_card(&mut h);
         let out = press(&mut h, "ok", 2100);
         assert!(act_of(&out).is_none() && requests_to(&out, "/v1/onhome/unlock").is_empty());
-        assert_eq!((h.layer, h.sheet.as_ref().map(|s| s.asking)), (Layer::OnHome, Some(true)));
+        assert_eq!((h.layer, h.popup.as_ref().map(|p| p.asking())), (Layer::OnHome, Some(true)));
         // Cancel in front: OK on it does nothing and shows the sheet's rows; the question can be asked again
         let out = press(&mut h, "ok", 2200);
         assert!(out.iter().all(|e| !matches!(e, Effect::Read { .. } | Effect::Request { .. })));
-        assert_eq!(h.sheet.as_ref().map(|s| s.asking), Some(false));
+        assert_eq!(h.popup.as_ref().map(|p| p.asking()), Some(false));
         press(&mut h, "ok", 2300);
-        assert_eq!(h.sheet.as_ref().map(|s| s.asking), Some(true));
+        assert_eq!(h.popup.as_ref().map(|p| p.asking()), Some(true));
         // Back leaves the question, and the sheet
         press(&mut h, "back", 2400);
-        assert_eq!((h.layer, h.sheet.as_ref().map(|s| s.asking)), (Layer::OnHome, Some(false)));
+        assert_eq!((h.layer, h.popup.as_ref().map(|p| p.asking())), (Layer::OnHome, Some(false)));
         press(&mut h, "ok", 2500);
         // down to Unlock, OK: the token is read, and only then is the unlock asked, once, with that token
         press(&mut h, "down", 2600);

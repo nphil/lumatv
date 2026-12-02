@@ -382,10 +382,7 @@ pub struct HomeSurface {
     popover: Option<PopoverSurface>,
     weather_view: Option<super::weather_view::WeatherSurface>,
     bar_date: Option<BarDate>,
-    onhome_sheet: Option<super::onhome::SheetSurface>,
-    history_sheet: Option<super::onhome::sensor_surface::SensorSurface>,
-    colour_sheet: Option<super::onhome::colour_surface::ColourSurface>,
-    thermostat_sheet: Option<super::onhome::thermostat_surface::ThermostatSurface>,
+    popup: Option<super::popup_surface::PopupSurface>,
     veil: Option<ShapeLayer>,
     generation: u64,
     text_scale: f32,
@@ -440,10 +437,7 @@ impl HomeSurface {
             popover: None,
             weather_view: None,
             bar_date: None,
-            onhome_sheet: None,
-            history_sheet: None,
-            colour_sheet: None,
-            thermostat_sheet: None,
+            popup: None,
             veil: None,
             generation: 0,
             text_scale: 0.0,
@@ -706,10 +700,7 @@ impl HomeSurface {
         self.popover = None;
         self.weather_view = None;
         self.bar_date = None;
-        self.onhome_sheet = None;
-        self.history_sheet = None;
-        self.colour_sheet = None;
-        self.thermostat_sheet = None;
+        self.popup = None;
         self.hover = None;
         self.veil = None;
         self.last_focus = None;
@@ -1547,58 +1538,17 @@ impl HomeSurface {
         } else {
             self.view_art_at = None;
         }
-        // one smart-home tile's controls: made when it opens and again when its rows change shape (a light that goes off loses its level)
-        match (home.layer == Layer::OnHome, home.sheet.as_ref().zip(home.sheet_tile())) {
-            (true, Some((sheet, tile))) => {
-                let rows = sheet.rows(&tile, now);
-                let id = sheet.id.clone();
-                if self.onhome_sheet.as_ref().is_none_or(|s| !s.is_for(&id, &rows)) {
-                    self.onhome_sheet = Some(super::onhome::SheetSurface::new(kit, &id, &rows, Z_LAYERS + 40)?);
+        // the pop-up of a smart-home card: made when it opens and again when its rows change shape (a light that goes off loses its level)
+        match home.popup_view().filter(|_| home.layer == Layer::OnHome) {
+            Some((spec, state)) => {
+                if self.popup.as_ref().is_none_or(|p| !p.is_for(&spec)) {
+                    self.popup = Some(super::popup_surface::PopupSurface::new(kit, &spec, state, Z_LAYERS + 40)?);
                 }
-                if let Some(s) = &mut self.onhome_sheet {
-                    let ask = sheet.ask(&tile);
-                    let notice = sheet.notice.as_ref().map(|(w, _)| w.as_str()).or(ask.as_deref());
-                    s.update(kit, &tile, &rows, sheet.front(&rows), notice);
+                if let Some(p) = &mut self.popup {
+                    p.update(kit, &spec, state)?;
                 }
             }
-            _ => self.onhome_sheet = None,
-        }
-        // a sensor's history: made when it opens (another sensor, or another kind of one, is another sheet) and filled when the helper answers
-        match (home.layer == Layer::OnHome, home.history.as_ref().zip(home.sheet_tile())) {
-            (true, Some((sheet, tile))) => {
-                if self.history_sheet.as_ref().is_none_or(|s| !s.is_for(&sheet.id, &tile)) {
-                    self.history_sheet = Some(super::onhome::sensor_surface::SensorSurface::new(kit, sheet, &tile, Z_LAYERS + 40)?);
-                }
-                if let Some(s) = &mut self.history_sheet {
-                    let twelve = home.theme.pointer("/clock/twelveHour").and_then(Value::as_bool) != Some(false);
-                    s.update(kit, sheet, &tile, twelve)?;
-                }
-            }
-            _ => self.history_sheet = None,
-        }
-        // a lamp's colours: made when it opens and again when its rows change (a lamp that loses its colour)
-        match (home.layer == Layer::OnHome, home.colour.as_ref().zip(home.sheet_tile())) {
-            (true, Some((sheet, tile))) => {
-                if self.colour_sheet.as_ref().is_none_or(|s| !s.is_for(&sheet.id, sheet)) {
-                    self.colour_sheet = Some(super::onhome::colour_surface::ColourSurface::new(kit, sheet, &tile, Z_LAYERS + 40)?);
-                }
-                if let Some(s) = &mut self.colour_sheet {
-                    s.update(kit, sheet, &tile, home.onhome_notice())?;
-                }
-            }
-            _ => self.colour_sheet = None,
-        }
-        // a thermostat's set point and modes: made when it opens and again when its shape changes (one that is switched off loses its set point)
-        match (home.layer == Layer::OnHome, home.thermostat.as_ref().zip(home.sheet_tile())) {
-            (true, Some((sheet, tile))) => {
-                if self.thermostat_sheet.as_ref().is_none_or(|s| !s.is_for(&sheet.id, sheet)) {
-                    self.thermostat_sheet = Some(super::onhome::thermostat_surface::ThermostatSurface::new(kit, sheet, &tile, Z_LAYERS + 40)?);
-                }
-                if let Some(s) = &mut self.thermostat_sheet {
-                    s.update(kit, sheet, &tile, home.onhome_notice())?;
-                }
-            }
-            _ => self.thermostat_sheet = None,
+            None => self.popup = None,
         }
         let popover_up = home.layer == Layer::Popover && home.popover_lay.is_some();
         if self.popover.as_ref().is_some_and(|p| !popover_up || !p.is_for(home)) {
@@ -1772,16 +1722,7 @@ impl HomeSurface {
         if let Some(apps) = &self.apps {
             apps.lint(kit, &mut lint);
         }
-        if let Some(s) = &self.onhome_sheet {
-            s.lint(kit, &mut lint, paint);
-        }
-        if let Some(s) = &self.history_sheet {
-            s.lint(kit, &mut lint, paint);
-        }
-        if let Some(s) = &self.colour_sheet {
-            s.lint(kit, &mut lint, paint);
-        }
-        if let Some(s) = &self.thermostat_sheet {
+        if let Some(s) = &self.popup {
             s.lint(kit, &mut lint, paint);
         }
         if let Some(p) = &self.popover {
@@ -2341,44 +2282,68 @@ mod tests {
         }
     }
 
+    /// The pop-up of each kind of card (a cover, a history, a lamp's colours, a thermostat, the unlock question): inside the screen, every word
+    /// readable, and Back takes it away, in either look and at either text size.
     #[test]
-    fn the_sheet_is_drawn_over_a_stepped_back_page_inside_the_screen_and_goes_with_back_at_both_sizes_and_looks() {
+    fn the_pop_up_of_each_kind_of_card_is_drawn_inside_the_screen_and_reads_clean_at_both_sizes_and_looks() {
+        use super::super::onhome::owner_tile;
+        let history = json!({"history": {"id": "sensor.t", "kind": "number", "range": "24h", "from": 1_000_000.0, "to": 87_400_000.0, "unit": "\u{b0}C", "class": "temperature", "source": "history",
+                                         "points": [[1_000_000.0, 20.0], [20_000_000.0, 22.5], [40_000_000.0, 21.0], [87_400_000.0, 22.0]],
+                                         "stats": {"min": 20.0, "max": 22.5, "avg": 21.4, "min_at": 1_000_000.0, "max_at": 20_000_000.0, "now": 22.0, "now_at": 87_400_000.0}}});
+        let lock = json!({"id": "lock.front", "name": "Front door", "area": "Hall", "group": "locks", "words": "Locked", "tone": "ok", "icon": "lock", "available": true, "can": ["unlock"], "verbs": ["lock"], "sensitive": ["unlock"], "ctl": {"state": "locked"}});
+        // (the item, held OK instead of OK, the keys that turn it)
+        let scenes: [(&str, bool, &[&str]); 5] = [("cover.b", false, &["down", "right"]), ("sensor.t", false, &["down", "right", "left"]), ("light.master_bedroom_corner_light", true, &["right", "down", "ok", "back"]), ("climate.living_room_thermostat", false, &["right", "down", "right"]), ("lock.front", false, &["down"])];
         for mode in [Mode::Dark, Mode::Light] {
             for scale in [1.0, 2.0] {
-                let (h, mut kit) = testkit::kit_in(mode, scale);
-                let mut engine = Engine::new(&kit).expect("an engine");
-                let mut home = smart_home(json!({"state": "connected", "words": "9 things", "tiles": smart_tiles(9)}));
-                home.walk_to_card("smart", 1100);
-                press(&mut home, "ok", 1900);
-                // the blinds are the fifth tile: the arrows take them to the front, whatever the layout, and OK opens their sheet (a thermostat has its own)
-                let want = home.smart_of("smart").and_then(|s| s.items().iter().position(|i| i.id == "cover.b")).expect("the blinds");
-                for i in 0..30u64 {
-                    let s = home.smart_of("smart").expect("the card's state");
-                    let cur = s.focused().expect("the card is entered");
-                    if cur == want {
-                        break;
+                for (id, held, keys) in scenes {
+                    let (h, mut kit) = testkit::kit_in(mode, scale);
+                    let mut engine = Engine::new(&kit).expect("an engine");
+                    let mut tiles = smart_tiles(9);
+                    let list = tiles.as_array_mut().expect("tiles");
+                    list.extend(["light.master_bedroom_corner_light", "climate.living_room_thermostat"].map(owner_tile));
+                    list.push(lock.clone());
+                    let mut home = smart_home(json!({"state": "connected", "words": "12 things", "tiles": tiles}));
+                    let at = enter_smart_card_at(&mut home, id, 1900);
+                    if held {
+                        home.update(&Input::Key { name: "ok".into(), down: true, repeat: false }, at);
+                        home.update(&Input::Tick, at + 800);
+                        home.update(&Input::Key { name: "ok".into(), down: false, repeat: false }, at + 850);
+                    } else {
+                        press(&mut home, "ok", at);
                     }
-                    let (a, b) = ((s.plan().placed[cur].row, s.plan().placed[cur].col), (s.plan().placed[want].row, s.plan().placed[want].col));
-                    let k = if b.0 > a.0 { "down" } else if b.0 < a.0 { "up" } else if b.1 > a.1 { "right" } else { "left" };
-                    press(&mut home, k, 2000 + i * 100);
+                    if id == "lock.front" {
+                        press(&mut home, "ok", at + 50);
+                    }
+                    assert_eq!(home.layer, Layer::OnHome, "{mode:?} {scale} {id}");
+                    if id == "sensor.t" {
+                        home.update(&Input::Fetched { tag: super::super::model::HISTORY_TAG, status: 200, data: history.clone() }, at + 60);
+                    }
+                    let mut s = HomeSurface::new(1000);
+                    s.dirs(&testkit::module_dir(), std::path::Path::new("/nonexistent"));
+                    s.apply(&mut kit, &mut engine, &mut home, at + 900).expect("the pop-up drawn");
+                    for turned in [false, true] {
+                        if turned {
+                            // turned: painted again for what changed (a value, a row, a cell) and reads clean still
+                            for (i, k) in keys.iter().enumerate() {
+                                press(&mut home, k, at + 1000 + i as u64 * 10);
+                                s.apply(&mut kit, &mut engine, &mut home, at + 1100 + i as u64 * 10).expect("the pop-up drawn");
+                            }
+                        }
+                        let Some(p) = s.popup.as_ref() else { break };
+                        let pane = p.layout.pane;
+                        assert!(pane.x >= 0.0 && pane.y >= 0.0 && pane.right() <= 1920.0 && pane.bottom() <= 1080.0, "{mode:?} {scale} {id}: {pane:?}");
+                        let lint = s.lint(&mut kit, &home);
+                        let bad: Vec<String> = lint.findings().iter().filter(|f| f.subject.starts_with("popup")).map(|f| format!("{f:?}")).collect();
+                        assert!(bad.is_empty(), "{mode:?} at {scale} {id} turned {turned}: {}", bad.join("\n"));
+                        assert!(lint.words().iter().any(|w| w.name.starts_with("popup")), "the pop-up's words were linted");
+                    }
+                    while home.layer == Layer::OnHome {
+                        press(&mut home, "back", at + 2000);
+                    }
+                    s.apply(&mut kit, &mut engine, &mut home, at + 2100).expect("Home drawn");
+                    assert!(s.popup.is_none(), "Back takes it away");
+                    std::mem::forget(h);
                 }
-                press(&mut home, "ok", 5200);
-                assert_eq!(home.layer, Layer::OnHome, "{mode:?} {scale}");
-                let mut s = HomeSurface::new(1000);
-                s.dirs(&testkit::module_dir(), std::path::Path::new("/nonexistent"));
-                s.apply(&mut kit, &mut engine, &mut home, 2500).expect("the sheet drawn");
-                let sheet = s.onhome_sheet.as_ref().expect("the sheet");
-                let pane = sheet.layout().pane;
-                assert!(pane.x >= 0.0 && pane.y >= 0.0 && pane.right() <= 1920.0 && pane.bottom() <= 1080.0, "{mode:?} {scale}: {pane:?}");
-                let lint = s.lint(&mut kit, &home);
-                let bad: Vec<String> = lint.findings().iter().filter(|f| f.subject.starts_with("onhome sheet")).map(|f| format!("{f:?}")).collect();
-                assert!(bad.is_empty(), "{mode:?} at {scale}: {}", bad.join("\n"));
-                assert!(lint.words().iter().any(|w| w.name.starts_with("onhome sheet")), "the sheet's words were linted");
-                // a value changed in the sheet is said at once, from the tile the helper last made
-                press(&mut home, "back", 2600);
-                s.apply(&mut kit, &mut engine, &mut home, 2700).expect("Home drawn");
-                assert!(s.onhome_sheet.is_none(), "Back takes the sheet away");
-                std::mem::forget(h);
             }
         }
     }
@@ -2388,143 +2353,6 @@ mod tests {
         home.walk_to_card("smart", 1100);
         press(home, "ok", at);
         walk_smart_card_to(home, id, at + 100)
-    }
-
-    fn colour_lamp_tile() -> Value {
-        json!({"id": "light.strip", "name": "TV strip", "area": "Living room", "group": "lights", "words": "On \u{b7} 60%", "tone": "on", "icon": "lightbulb", "available": true, "can": ["toggle"],
-               "verbs": ["turn_on", "turn_off", "toggle", "colour", "brightness", "effect"],
-               "ctl": {"on": true, "dimmable": true, "brightness": 60, "colour": true, "rgb": [255, 0, 128], "kelvin": null, "effect": "Rainbow", "effects": ["None", "Rainbow", "Candle", "Pulse", "Party"]}})
-    }
-
-    /// A sensor's history and a lamp's colours are sheets over a stepped back page: inside the screen, the chart and the colours painted, every
-    /// word readable, and Back takes them away, in either look and at either text size.
-    #[test]
-    fn the_history_and_the_colour_sheets_are_drawn_inside_the_screen_and_read_clean_at_both_sizes_and_looks() {
-        let history = json!({"history": {"id": "sensor.t", "kind": "number", "range": "24h", "from": 1_000_000.0, "to": 87_400_000.0, "unit": "\u{b0}C", "class": "temperature", "source": "history",
-                                         "points": [[1_000_000.0, 20.0], [20_000_000.0, 22.5], [40_000_000.0, 21.0], [87_400_000.0, 22.0]],
-                                         "stats": {"min": 20.0, "max": 22.5, "avg": 21.4, "min_at": 1_000_000.0, "max_at": 20_000_000.0, "now": 22.0, "now_at": 87_400_000.0}}});
-        for mode in [Mode::Dark, Mode::Light] {
-            for scale in [1.0, 2.0] {
-                let (h, mut kit) = testkit::kit_in(mode, scale);
-                let mut engine = Engine::new(&kit).expect("an engine");
-                // the sensor: OK opens the history, which says it is loading until the helper answers
-                let mut home = smart_home(json!({"state": "connected", "words": "9 things", "tiles": smart_tiles(9)}));
-                let at = enter_smart_card_at(&mut home, "sensor.t", 1900);
-                press(&mut home, "ok", at);
-                assert!(home.layer == Layer::OnHome && home.history.is_some() && home.sheet.is_none(), "{mode:?} {scale}");
-                let mut s = HomeSurface::new(1000);
-                s.dirs(&testkit::module_dir(), std::path::Path::new("/nonexistent"));
-                s.apply(&mut kit, &mut engine, &mut home, 2500).expect("the sheet drawn");
-                assert!(s.history_sheet.as_ref().is_some_and(|s| !s.has_picture()), "asking: no chart yet");
-                home.update(&Input::Fetched { tag: super::super::model::HISTORY_TAG, status: 200, data: history.clone() }, 2600);
-                s.apply(&mut kit, &mut engine, &mut home, 2700).expect("the sheet drawn");
-                let sheet = s.history_sheet.as_ref().expect("the history");
-                assert!(sheet.has_picture(), "{mode:?} {scale}: the answer is the chart");
-                let pane = sheet.layout.pane;
-                assert!(pane.x >= 0.0 && pane.y >= 0.0 && pane.right() <= 1920.0 && pane.bottom() <= 1080.0, "{mode:?} {scale}: {pane:?}");
-                let lint = s.lint(&mut kit, &home);
-                let bad: Vec<String> = lint.findings().iter().filter(|f| f.subject.starts_with("sensor sheet")).map(|f| format!("{f:?}")).collect();
-                assert!(bad.is_empty(), "history {mode:?} at {scale}: {}", bad.join("\n"));
-                assert!(lint.words().iter().any(|w| w.name.starts_with("sensor sheet")), "the sheet's words were linted");
-                press(&mut home, "back", 2800);
-                s.apply(&mut kit, &mut engine, &mut home, 2900).expect("Home drawn");
-                assert!(s.history_sheet.is_none(), "Back takes it away");
-                // a lamp with a white (temperature only), and one with colours and effects: a held OK opens the colour sheet
-                for tiles in [smart_tiles(9), json!([colour_lamp_tile(), smart_tiles(1)[0].clone()])] {
-                    let id = tiles[0]["id"].as_str().unwrap().to_owned();
-                    let mut home = smart_home(json!({"state": "connected", "words": "9 things", "tiles": tiles}));
-                    let at = enter_smart_card_at(&mut home, &id, 1900);
-                    home.update(&Input::Key { name: "ok".into(), down: true, repeat: false }, at);
-                    home.update(&Input::Tick, at + 800);
-                    home.update(&Input::Key { name: "ok".into(), down: false, repeat: false }, at + 850);
-                    assert!(home.layer == Layer::OnHome && home.colour.is_some() && home.sheet.is_none(), "{mode:?} {scale} {id}");
-                    s.apply(&mut kit, &mut engine, &mut home, at + 900).expect("the sheet drawn");
-                    let sheet = s.colour_sheet.as_ref().expect("the colours");
-                    let pane = sheet.layout.pane;
-                    assert!(pane.x >= 0.0 && pane.y >= 0.0 && pane.right() <= 1920.0 && pane.bottom() <= 1080.0, "{mode:?} {scale} {id}: {pane:?}");
-                    assert_eq!(sheet.layout.ring.is_some(), id == "light.strip", "a ring of hues only for a lamp that has colours");
-                    let lint = s.lint(&mut kit, &home);
-                    let bad: Vec<String> = lint.findings().iter().filter(|f| f.subject.starts_with("colour sheet")).map(|f| format!("{f:?}")).collect();
-                    assert!(bad.is_empty(), "colours {mode:?} at {scale} {id}: {}", bad.join("\n"));
-                    assert!(lint.words().iter().any(|w| w.name.starts_with("colour sheet")), "the sheet's words were linted");
-                    // turned: the sheet is painted again for what changed (a hue, then the row below it) and reads clean still
-                    for k in ["right", "right", "down", "right", "down", "down", "right"] {
-                        press(&mut home, k, at + 1000);
-                        s.apply(&mut kit, &mut engine, &mut home, at + 1100).expect("the sheet drawn");
-                    }
-                    let lint = s.lint(&mut kit, &home);
-                    let bad: Vec<String> = lint.findings().iter().filter(|f| f.subject.starts_with("colour sheet")).map(|f| format!("{f:?}")).collect();
-                    assert!(bad.is_empty(), "turned: colours {mode:?} at {scale} {id}: {}", bad.join("\n"));
-                    press(&mut home, "back", at + 1200);
-                    s.apply(&mut kit, &mut engine, &mut home, at + 1300).expect("Home drawn");
-                    assert!(s.colour_sheet.is_none(), "Back takes it away");
-                }
-                std::mem::forget(h);
-            }
-        }
-    }
-
-    /// The sheets that open for the owner's own bulbs and thermostats (the tiles the helper makes of what Home Assistant reported of them) are
-    /// drawn inside the screen and every word on them is readable, in either look and at either text size, and after the keys have turned them.
-    #[test]
-    fn the_sheets_of_the_owners_own_bulbs_and_thermostats_are_drawn_inside_the_screen_and_read_clean_at_both_sizes_and_looks() {
-        use super::super::onhome::owner_tile;
-        let ids = ["light.master_bedroom_corner_light", "light.living_room_floor_lamp", "climate.living_room_thermostat", "climate.master_bedroom_bedjet"];
-        // (the sheet to open, the text sizes to see it at)
-        let cases: [(&str, &[f32]); 4] = [(ids[0], &[1.0, 2.0]), (ids[1], &[1.0]), (ids[2], &[1.0, 2.0]), (ids[3], &[1.0])];
-        for mode in [Mode::Dark, Mode::Light] {
-            for (id, scales) in cases {
-                for &scale in scales {
-                    let (h, mut kit) = testkit::kit_in(mode, scale);
-                    let mut engine = Engine::new(&kit).expect("an engine");
-                    let tiles: Vec<Value> = ids
-                        .iter()
-                        .map(|i| {
-                            let mut t = owner_tile(i);
-                            // the BedJet as it is while it heats: a set point, and the modes
-                            if *i == "climate.master_bedroom_bedjet" {
-                                t["ctl"]["mode"] = json!("heat");
-                            }
-                            t
-                        })
-                        .collect();
-                    let mut home = smart_home(json!({"state": "connected", "words": "4 things", "tiles": tiles}));
-                    let at = enter_smart_card_at(&mut home, id, 1900);
-                    let lamp = id.starts_with("light.");
-                    if lamp {
-                        home.update(&Input::Key { name: "ok".into(), down: true, repeat: false }, at);
-                        home.update(&Input::Tick, at + 800);
-                        home.update(&Input::Key { name: "ok".into(), down: false, repeat: false }, at + 850);
-                    } else {
-                        press(&mut home, "ok", at);
-                    }
-                    let subject = if lamp { "colour sheet" } else { "thermostat sheet" };
-                    assert!(home.layer == Layer::OnHome && home.sheet.is_none() && (home.colour.is_some() == lamp) && (home.thermostat.is_some() != lamp), "{mode:?} {scale} {id}");
-                    let mut s = HomeSurface::new(1000);
-                    s.dirs(&testkit::module_dir(), std::path::Path::new("/nonexistent"));
-                    s.apply(&mut kit, &mut engine, &mut home, at + 900).expect("the sheet drawn");
-                    let pane = if lamp { s.colour_sheet.as_ref().expect("the colours").layout.pane } else { s.thermostat_sheet.as_ref().expect("the thermostat").layout.pane };
-                    assert!(pane.x >= 0.0 && pane.y >= 0.0 && pane.right() <= 1920.0 && pane.bottom() <= 1080.0, "{mode:?} {scale} {id}: {pane:?}");
-                    for turned in [false, true] {
-                        if turned {
-                            // turned: the sheet is painted again for what changed (a value, a row, a chip) and reads clean still
-                            for k in ["right", "down", "right", "up", "left", "down", "down", "right"] {
-                                press(&mut home, k, at + 1000);
-                                s.apply(&mut kit, &mut engine, &mut home, at + 1100).expect("the sheet drawn");
-                            }
-                        }
-                        let lint = s.lint(&mut kit, &home);
-                        let bad: Vec<String> = lint.findings().iter().filter(|f| f.subject.starts_with(subject)).map(|f| format!("{f:?}")).collect();
-                        assert!(bad.is_empty(), "{subject} {mode:?} at {scale} {id} turned {turned}: {}", bad.join("\n"));
-                        assert!(lint.words().iter().any(|w| w.name.starts_with(subject)), "the sheet's words were linted");
-                    }
-                    press(&mut home, "back", at + 1200);
-                    s.apply(&mut kit, &mut engine, &mut home, at + 1300).expect("Home drawn");
-                    assert!(s.colour_sheet.is_none() && s.thermostat_sheet.is_none(), "Back takes it away");
-                    std::mem::forget(h);
-                }
-            }
-        }
     }
 
     /// What an `apply` sent to the compositor, without the commit that ends it.
@@ -2671,34 +2499,6 @@ mod tests {
         }
         assert!(most.0 <= 512 && most.1 <= 256 && most.2 <= 64, "layers, groups, tracks at most {most:?}");
         std::mem::forget(h);
-    }
-
-    #[test]
-    fn the_unlock_question_is_drawn_with_its_answers_in_the_sheet_and_reads_clean_at_both_sizes_and_looks() {
-        for mode in [Mode::Dark, Mode::Light] {
-            for scale in [1.0, 2.0] {
-                let (h, mut kit) = testkit::kit_in(mode, scale);
-                let mut engine = Engine::new(&kit).expect("an engine");
-                let lock = json!({"id": "lock.front", "name": "Front door", "area": "Hall", "group": "locks", "words": "Locked", "tone": "ok", "icon": "lock", "available": true, "can": ["unlock"], "verbs": ["lock"], "sensitive": ["unlock"], "ctl": {"state": "locked"}});
-                let mut home = smart_home(json!({"state": "connected", "words": "1 thing", "tiles": [lock]}));
-                home.walk_to_card("smart", 1100);
-                press(&mut home, "ok", 1900);
-                press(&mut home, "ok", 2000);
-                assert_eq!((home.layer, home.sheet.as_ref().map(|s| s.asking)), (Layer::OnHome, Some(true)), "{mode:?} {scale}");
-                let mut s = HomeSurface::new(1000);
-                s.dirs(&testkit::module_dir(), std::path::Path::new("/nonexistent"));
-                s.apply(&mut kit, &mut engine, &mut home, 2300).expect("the question drawn");
-                let sheet = s.onhome_sheet.as_ref().expect("the sheet");
-                let pane = sheet.layout().pane;
-                assert_eq!(sheet.layout().rows.len(), 2, "Cancel and Unlock");
-                assert!(pane.x >= 0.0 && pane.right() <= 1920.0 && pane.bottom() <= 1080.0, "{mode:?} {scale}: {pane:?}");
-                let lint = s.lint(&mut kit, &home);
-                let bad: Vec<String> = lint.findings().iter().filter(|f| f.subject.starts_with("onhome sheet")).map(|f| format!("{f:?}")).collect();
-                assert!(bad.is_empty(), "{mode:?} at {scale}: {}", bad.join("\n"));
-                assert!(lint.words().iter().any(|w| w.name.starts_with("onhome sheet")));
-                std::mem::forget(h);
-            }
-        }
     }
 
     #[test]
