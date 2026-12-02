@@ -316,7 +316,8 @@ fn say(domain: &str, e: &Ent, unit: &str) -> Said {
                 _ => "Off".into(),
             };
             let step = e.num("percentage_step").filter(|s| *s > 0.0);
-            said(words, tone, "fan", vec!["toggle"], json!({"on": on, "percentage": level, "step": step}))
+            let (steps, speed) = fan_speeds(step, if on { level } else { None });
+            said(words, tone, "fan", vec!["toggle"], json!({"on": on, "percentage": level, "step": step, "steps": steps, "speed": speed}))
         }
         "scene" => said("Scene", "muted", "sparkles", vec!["run"], json!({})),
         "script" => {
@@ -383,6 +384,21 @@ fn light(e: &Ent) -> Said {
 /// A sensor is a number, or words: a state that reads as a number, or one whose unit or class says it is one.
 fn sensor_is_number(e: &Ent) -> bool {
     e.state.parse::<f64>().is_ok_and(f64::is_finite) || (e.gone() && (e.text("unit_of_measurement").is_some() || e.text("state_class").is_some()))
+}
+
+/// Whether a change of this entity's state is news: a number sensor's state drifts all day and an unavailable one only left, so neither is.
+pub fn state_change_counts(id: &str, e: &Ent) -> bool {
+    !e.gone() && !(domain_of(id) == Some("sensor") && sensor_is_number(e))
+}
+
+/// A fan's speeds as the percentages it steps through (100 divided by its step, the last one 100), and which one it is at (1-based, 0 off).
+/// A fan that steps finer than 12 times is a continuous slider: no list.
+fn fan_speeds(step: Option<f64>, percentage: Option<i64>) -> (Option<Vec<i64>>, i64) {
+    let n = step.map(|s| (100.0 / s).round().clamp(1.0, 100.0) as i64).filter(|n| *n <= 12);
+    let Some(n) = n else { return (None, 0) };
+    let steps: Vec<i64> = (1..=n).map(|i| (i as f64 * 100.0 / n as f64).round() as i64).collect();
+    let speed = percentage.filter(|p| *p > 0).map_or(0, |p| ((p as f64 / 100.0 * n as f64).round() as i64).clamp(1, n));
+    (Some(steps), speed)
 }
 
 /// What the history of a sensor needs to know of it: its kind (`number`, `binary`, `text`), its unit and what it measures. `None` for

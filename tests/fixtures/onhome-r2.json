@@ -1,0 +1,367 @@
+{
+  "cameras": {
+    "cameras": [
+      {
+        "id": "273",
+        "name": "Front Door",
+        "online": true,
+        "room": "Entry",
+        "type": "doorbell"
+      },
+      {
+        "id": "274",
+        "name": "Kitchen",
+        "online": true,
+        "room": "Kitchen",
+        "type": "camera"
+      },
+      {
+        "id": "275",
+        "name": "Garden",
+        "online": true,
+        "room": null,
+        "type": "camera"
+      }
+    ]
+  },
+  "onhome": {
+    "at": 0,
+    "controllable": 9,
+    "detail": "",
+    "paused": false,
+    "picked": null,
+    "revision": 1,
+    "shared": 11,
+    "state": "connected",
+    "tiles": [
+      {
+        "area": "Hall",
+        "available": true,
+        "can": [
+          "toggle"
+        ],
+        "changed": 1790000000.0,
+        "ctl": {
+          "brightness": null,
+          "colour": false,
+          "dimmable": false,
+          "effect": null,
+          "effects": [],
+          "hs": null,
+          "kelvin": null,
+          "mode": null,
+          "on": false,
+          "rgb": null
+        },
+        "group": "lights",
+        "icon": "lightbulb",
+        "id": "light.hall_plain",
+        "name": "Hall light",
+        "sensitive": [],
+        "tone": "off",
+        "verbs": [
+          "turn_on",
+          "turn_off",
+          "toggle"
+        ],
+        "words": "Off"
+      },
+      {
+        "area": "Kitchen",
+        "available": true,
+        "can": [
+          "toggle"
+        ],
+        "changed": 1799999940.0,
+        "ctl": {
+          "brightness": 78,
+          "colour": true,
+          "dimmable": true,
+          "effect": "Rainbow",
+          "effects": [
+            "None",
+            "Rainbow"
+          ],
+          "hs": null,
+          "kelvin": {
+            "max": 6500,
+            "min": 2000,
+            "now": null
+          },
+          "mode": "colour",
+          "on": true,
+          "rgb": [
+            255,
+            120,
+            0
+          ]
+        },
+        "group": "lights",
+        "icon": "lightbulb",
+        "id": "light.kitchen_color",
+        "name": "Kitchen colour light",
+        "sensitive": [],
+        "tone": "on",
+        "verbs": [
+          "turn_on",
+          "turn_off",
+          "toggle"
+        ],
+        "words": "On · 78%"
+      },
+      {
+        "area": "Hall",
+        "available": true,
+        "can": [
+          "toggle"
+        ],
+        "changed": 1790000200.0,
+        "ctl": {
+          "on": true,
+          "percentage": 66,
+          "speed": 2,
+          "step": 33.33,
+          "steps": [
+            33,
+            67,
+            100
+          ]
+        },
+        "group": "switches",
+        "icon": "fan",
+        "id": "fan.bedroom",
+        "name": "Bedroom fan",
+        "sensitive": [],
+        "tone": "on",
+        "verbs": [
+          "turn_on",
+          "turn_off",
+          "set_percentage"
+        ],
+        "words": "On · 66%"
+      },
+      {
+        "area": "Kitchen",
+        "available": true,
+        "can": [
+          "toggle"
+        ],
+        "changed": 1790000100.0,
+        "ctl": {
+          "on": true
+        },
+        "group": "switches",
+        "icon": "plug",
+        "id": "switch.coffee",
+        "name": "Coffee machine",
+        "sensitive": [],
+        "tone": "on",
+        "verbs": [
+          "turn_on",
+          "turn_off",
+          "toggle"
+        ],
+        "words": "On"
+      },
+      {
+        "area": null,
+        "available": true,
+        "can": [
+          "run"
+        ],
+        "changed": 1790000600.0,
+        "ctl": {},
+        "group": "scenes",
+        "icon": "sparkles",
+        "id": "scene.movie",
+        "name": "Movie",
+        "sensitive": [],
+        "tone": "muted",
+        "verbs": [
+          "turn_on"
+        ],
+        "words": "Scene"
+      },
+      {
+        "area": "Hall",
+        "available": true,
+        "can": [
+          "sheet"
+        ],
+        "changed": 1790000300.0,
+        "ctl": {
+          "action": "idle",
+          "current": 70.0,
+          "high": 74.0,
+          "humidity": null,
+          "humidity_target": null,
+          "low": 66.0,
+          "max": 85.0,
+          "min": 55.0,
+          "mode": "heat_cool",
+          "modes": [
+            "off",
+            "heat_cool"
+          ],
+          "step": 0.5,
+          "target": null,
+          "unit": "°C"
+        },
+        "group": "climate",
+        "icon": "thermometer",
+        "id": "climate.hall",
+        "name": "Hall thermostat",
+        "sensitive": [],
+        "tone": "on",
+        "verbs": [
+          "set_temperature",
+          "set_hvac_mode"
+        ],
+        "words": "70° · 66° to 74°"
+      },
+      {
+        "area": "Kitchen",
+        "available": true,
+        "can": [
+          "sheet"
+        ],
+        "changed": 1790000700.0,
+        "ctl": {
+          "position": 80,
+          "state": "open"
+        },
+        "group": "covers",
+        "icon": "blinds",
+        "id": "cover.blinds",
+        "name": "Living blinds",
+        "sensitive": [],
+        "tone": "on",
+        "verbs": [
+          "open_cover",
+          "close_cover",
+          "set_cover_position"
+        ],
+        "words": "Open · 80%"
+      },
+      {
+        "area": "Hall",
+        "available": true,
+        "can": [],
+        "changed": null,
+        "ctl": {
+          "class": "temperature",
+          "kind": "number",
+          "unit": "°C",
+          "value": 21.4
+        },
+        "group": "sensors",
+        "icon": "thermometer",
+        "id": "sensor.hall_temperature",
+        "name": "Hall temperature",
+        "sensitive": [],
+        "tone": "info",
+        "verbs": [],
+        "words": "21.4°C"
+      },
+      {
+        "area": null,
+        "available": true,
+        "can": [],
+        "changed": 1790000500.0,
+        "ctl": {
+          "class": "door",
+          "kind": "binary",
+          "no": "Closed",
+          "on": false,
+          "yes": "Open"
+        },
+        "group": "sensors",
+        "icon": "door-closed",
+        "id": "binary_sensor.front_door",
+        "name": "Front door sensor",
+        "sensitive": [],
+        "tone": "off",
+        "verbs": [],
+        "words": "Closed"
+      },
+      {
+        "area": "Hall",
+        "available": true,
+        "can": [
+          "unlock"
+        ],
+        "changed": 1790000800.0,
+        "ctl": {
+          "state": "locked"
+        },
+        "group": "locks",
+        "icon": "lock",
+        "id": "lock.front_door",
+        "name": "Front door",
+        "sensitive": [
+          "unlock"
+        ],
+        "tone": "ok",
+        "verbs": [
+          "lock"
+        ],
+        "words": "Locked"
+      },
+      {
+        "area": null,
+        "available": true,
+        "can": [],
+        "changed": 1790000900.0,
+        "ctl": {
+          "app": null,
+          "artist": null,
+          "source": null
+        },
+        "group": "media",
+        "icon": "music",
+        "id": "media_player.tv",
+        "name": "Living TV",
+        "sensitive": [],
+        "tone": "on",
+        "verbs": [],
+        "words": "Playing · Film"
+      }
+    ],
+    "words": "11 things"
+  },
+  "onhome_arrange": {
+    "hidden": [
+      "media_player.tv"
+    ],
+    "order": [
+      "light.kitchen_color",
+      "switch.coffee",
+      "scene.movie",
+      "273",
+      "274",
+      "275",
+      "light.hall_plain",
+      "fan.bedroom",
+      "climate.hall",
+      "cover.blinds",
+      "sensor.hall_temperature",
+      "binary_sensor.front_door",
+      "lock.front_door",
+      "media_player.tv"
+    ],
+    "pins": {
+      "All": [
+        "273"
+      ],
+      "Kitchen": [
+        "light.kitchen_color",
+        "cover.blinds"
+      ]
+    },
+    "rev": 6,
+    "sizes": {
+      "climate.hall": "wide"
+    },
+    "view": "Kitchen"
+  }
+}

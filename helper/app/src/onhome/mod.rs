@@ -12,21 +12,34 @@
 //! the owner lets Home Assistant send a weather entity to the TV, it is the weather card's source (`ha_weather::Relay`).
 //!
 //! What the TV shows is the owner's choice among what is shared: all of it (until the owner chooses) or a list kept in
-//! `<data dir>/onhome/picks.json`, written by Settings › Home & look › Home Assistant › On Home.
+//! `<data dir>/onhome/picks.json`, written by Settings › Home & look › Home Assistant › On Home. How the Smart home card is arranged is
+//! each person's: the room last looked at, pins per view, hidden cards and sizes (`arrange`, `profiles/<id>/onhome.json`), and the order the
+//! rest is sorted in for them (`sorted`: just changed, then most used at this time of day, counted on the TV only).
 //!
 //! | Request | Answer |
 //! |---|---|
 //! | `GET /v1/onhome` | the same document as the `onhome` topic |
 //! | `GET /v1/onhome/shared?q=&area=&group=&offset=&limit=` | what Home Assistant shares, for the picker: rows, the groups and areas with their counts |
-//! | `POST /v1/onhome/picks` | the owner's list: `{"show": id}`, `{"hide": id}`, `{"up": id}`, `{"down": id}`, `{"all": true}` (owner only) |
-//! | `POST /v1/onhome/act` | `{"id", "verb", "value"?}`: one control of one tile (`tile::plan` says which are possible) |
+//! | `GET /v1/onhome/history?id=&range=` | one sensor's history; an answer is kept 5 minutes (64 at most), so a card and a pop-up ask once |
+//! | `POST /v1/onhome/picks` | the owner's list: `{"show": id}`, `{"hide": id}`, `{"all": true}` (owner only) |
+//! | `POST /v1/onhome/arrange` | the signed-in profile's own arrangement, one change per call: `{"pin": id, "view": v}`, `{"unpin": id, "view": v}`, `{"place": id, "view": v, "at": n}`, `{"hide": id}`, `{"show": id}`, `{"size": id, "to": "small"\|"wide"\|"large"\|null}`, `{"view": v}`; 422 for an unknown id or field, a full list; any profile, with or without the Home Assistant plugin (cameras are cards too) |
+//! | `POST /v1/onhome/act` | `{"id", "verb", "value"?}`: one control of one tile (`tile::plan` says which are possible); a success is a use of the tile for this profile |
+//!
+//! Topic `onhome`: `{state, words, detail, at, tiles, shared, controllable, paused, picked, revision}`; a tile is `{id, name, area, group,
+//! words, tone, icon, available, can, verbs, sensitive, ctl, why?, changed}`, `changed` being Unix seconds of the last state change that is
+//! not a number (null when none is known). Topic `onhome_arrange`: `{rev, view, pins: {view: [id]}, hidden: [id], sizes: {id: size},
+//! order: [id]}` of the active profile, replaced when the profile switches; `order` holds every camera and shown thing, best first, and is
+//! republished when it differs at most once a minute. A card is a Home Assistant entity id or a camera's id (topic `cameras`, which gives
+//! each camera its `room`). `tests/fixtures/onhome-r2.json` holds all three documents for every kind; a test fails when it and the code differ.
 //!
 //! It costs nothing until the Home Assistant plugin is switched on (`ha_plugin`) and a pairing key is there: no listener, no socket, no
-//! announcement, and the routes but the topic's refuse. Off, the looker sleeps until the switch wakes it.
+//! announcement, and every route but `arrange` refuses. Off, the looker sleeps until the switch wakes it.
 
 mod machine;
+pub mod arrange;
 pub mod history;
 pub mod mirror;
+pub mod sorted;
 pub mod tile;
 
 use crate::API_VERSION;
@@ -51,24 +64,38 @@ use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::thread::JoinHandle;
 use std::time::Duration;
+use arrange::Arrangement;
+use sorted::{Stamps, Usage};
 use tile::{GROUPS, Group, MAX_PICKS, Reach, Refused};
 
 /// The retained topic.
 pub const TOPIC: &str = "onhome";
+/// The retained topic of the signed-in profile's arrangement.
+pub const ARRANGE_TOPIC: &str = "onhome_arrange";
 
 pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/v1/onhome", "On Home: where the link to Home Assistant stands and the tiles, as the topic says"),
     ("GET", "/v1/onhome/shared?q=&area=&group=&offset=&limit=", "what Home Assistant shares with the TV, for the picker"),
     ("GET", "/v1/onhome/history?id=&range=", "the history of one shown sensor from Home Assistant's recorder (range 1h, 6h, 24h, 7d or 30d): a curve with its extremes and average, on/off bands, or the recent changes"),
-    ("POST", "/v1/onhome/picks", "what Home shows and how: show, hide, move, size, up, down or all (the owner's profile only)"),
+    ("POST", "/v1/onhome/picks", "what Home shows: show, hide or all (the owner's profile only)"),
+    ("POST", "/v1/onhome/arrange", "the signed-in profile's own arrangement of the card, one change per call: pin, unpin, place, hide, show, size or view"),
     ("POST", "/v1/onhome/act", "one control of one tile: {id, verb, value?}; 409 says why not in words; a lock only locks here, never unlocks"),
     ("POST", "/v1/onhome/unlock", "unlock one lock: the TV's own shell only ({id, token}: the token is in a file only the shell reads, and the peer must be the loopback)"),
 ];
 
 /// How often the looker looks at the switch, the key and the address when nothing happens.
 const LOOK_EVERY: Duration = Duration::from_secs(10);
-/// How long a history that was asked for is served again without asking Home Assistant.
-const HISTORY_KEPT: Duration = Duration::from_secs(60);
+/// How long a history that was asked for is served again without asking Home Assistant: a card and a pop-up on the same sensor ask once.
+const HISTORY_KEPT: Duration = Duration::from_secs(5 * 60);
+/// The most histories kept (a card for each shown sensor and the ranges of a pop-up).
+const HISTORY_MAX: usize = 64;
+/// A new order of the cards waits this long after the last one.
+const ORDER_EVERY_MS: u64 = 60 * 1000;
+/// How often the follower looks at the arrangement when no profile or camera change wakes it.
+const FOLLOW_EVERY: Duration = Duration::from_secs(30);
+/// A profile's arrangement and counts, in its folder.
+const ARRANGE_FILE: &str = "onhome.json";
+const USAGE_FILE: &str = "onhome-use.json";
 /// How long a control may take in all (the integration answers within 15 s).
 const ACT_WITHIN: Duration = Duration::from_secs(17);
 
@@ -138,16 +165,11 @@ fn service_of(device: &DeviceInfo, mac: &str, port: u16) -> mdns::Service {
 
 // -- the owner's list ------------------------------------------------------------------------------------------------------------
 
-/// The sizes an item of the card can be given, as the owner's list keeps them.
-pub const SIZES: [&str; 3] = ["small", "wide", "large"];
-
 /// What the owner chose for Home: which of the shared entities it shows and in what order (`None` is all of them, in the order of their
-/// kinds; what is shared is already the owner's choice) and the size each item has on the card.
+/// kinds; what is shared is already the owner's choice). Pins, hidden cards and sizes are each person's (`arrange`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Picks {
     pub list: Option<Vec<String>>,
-    /// `small`, `wide` or `large` by entity; an entity with none has the size its kind has.
-    pub sizes: BTreeMap<String, String>,
 }
 
 fn picks_file(dir: &std::path::Path) -> PathBuf {
@@ -163,11 +185,6 @@ impl Picks {
         let Ok(text) = std::fs::read_to_string(picks_file(dir)) else { return Self::all() };
         let doc = serde_json::from_str::<Value>(&text).ok();
         let list = doc.as_ref().and_then(|v| v.get("picks").and_then(Value::as_array).cloned());
-        let sizes = doc
-            .as_ref()
-            .and_then(|v| v.get("sizes").and_then(Value::as_object))
-            .map(|m| m.iter().filter(|(id, _)| tile::domain_of(id).is_some()).filter_map(|(id, s)| s.as_str().filter(|s| SIZES.contains(s)).map(|s| (id.clone(), s.to_owned()))).take(2 * MAX_PICKS).collect())
-            .unwrap_or_default();
         Self {
             list: list.map(|l| {
                 let mut out: Vec<String> = Vec::new();
@@ -179,27 +196,31 @@ impl Picks {
                 out.truncate(MAX_PICKS);
                 out
             }),
-            sizes,
         }
+    }
+
+    /// The sizes the owner gave before sizes were each person's, still in the file: `adopt_owner_sizes` takes them once.
+    fn legacy_sizes(dir: &std::path::Path) -> BTreeMap<String, String> {
+        let doc = std::fs::read_to_string(picks_file(dir)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        doc.as_ref()
+            .and_then(|v| v.get("sizes").and_then(Value::as_object))
+            .map(|m| m.iter().filter(|(id, _)| tile::domain_of(id).is_some()).filter_map(|(id, s)| s.as_str().filter(|s| arrange::SIZES.contains(s)).map(|s| (id.clone(), s.to_owned()))).take(arrange::MAX_SIZED).collect())
+            .unwrap_or_default()
     }
 
     fn save(&self, dir: &std::path::Path) -> io::Result<()> {
         let file = picks_file(dir);
-        if self.list.is_none() && self.sizes.is_empty() {
+        let Some(list) = &self.list else {
             return match std::fs::remove_file(&file) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
                 _ => Ok(()),
             };
-        }
+        };
         if let Some(parent) = file.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut doc = json!({"sizes": self.sizes});
-        if let (Some(list), Some(m)) = (&self.list, doc.as_object_mut()) {
-            m.insert("picks".into(), json!(list));
-        }
         let tmp = file.with_extension("json.tmp");
-        std::fs::write(&tmp, doc.to_string())?;
+        std::fs::write(&tmp, json!({"picks": list}).to_string())?;
         std::fs::rename(tmp, file)
     }
 
@@ -248,6 +269,27 @@ struct State {
     known: BTreeMap<String, (String, Option<String>)>,
 }
 
+/// The Smart home card's per-person state of the profile that is active. Locked on its own and never while the listener's mirror is: the
+/// order is made from a copy of what the mirror says.
+struct Smart {
+    /// The profile the rest belongs to (`""`: none, the profiles are not up).
+    profile: String,
+    arrangement: Arrangement,
+    usage: Usage,
+    usage_dirty: bool,
+    usage_written_ms: u64,
+    stamps: Stamps,
+    /// The order last published and when (Unix ms); a new one waits a minute.
+    order: Vec<String>,
+    order_ms: u64,
+}
+
+impl Smart {
+    fn new() -> Self {
+        Self { profile: String::new(), arrangement: Arrangement::default(), usage: Usage::default(), usage_dirty: false, usage_written_ms: 0, stamps: Stamps::default(), order: Vec::new(), order_ms: 0 }
+    }
+}
+
 struct Inner {
     hub: Arc<Hub>,
     config: OnHomeConfig,
@@ -257,8 +299,10 @@ struct Inner {
     /// or a plugin has no way to read it, so none can unlock.
     unlock_token: String,
     state: Mutex<State>,
-    /// The histories asked lately: (entity and range, when, what came back). A sheet that is flipped between ranges costs one dial a range a minute.
+    /// The histories asked lately: (entity and range, when, what came back). A sheet that is flipped between ranges costs one dial a range in five minutes.
     histories: Mutex<Vec<(String, std::time::Instant, Value)>>,
+    /// What each person has of the card: their arrangement, what they use and what just changed.
+    smart: Mutex<Smart>,
     /// The plugin's switch.
     shared: Arc<Shared>,
     /// Set by [`OnHome::wake`]: the switch moved or the helper stops.
@@ -287,6 +331,7 @@ impl OnHome {
             unlock_token,
             state: Mutex::new(State { bridge: None, announced: None, problem: None, picks: Picks::load(&data_dir), known: BTreeMap::new() }),
             histories: Mutex::new(Vec::new()),
+            smart: Mutex::new(Smart::new()),
             shared: shared.clone(),
             woken: Mutex::new(false),
             wake: Condvar::new(),
@@ -467,6 +512,7 @@ impl OnHome {
         if let Some(bridge) = stopped {
             bridge.stop_and_wait();
         }
+        self.flush_usage(now_ms(), true);
     }
 
     /// The listener's address, while it listens.
@@ -480,11 +526,12 @@ impl OnHome {
     pub fn status(&self) -> Value {
         let inner = &self.inner;
         let key = (inner.deps.key)();
+        let (_, changed) = self.things();
         let mut state = inner.state.lock();
         let bridge = state.bridge.clone();
         let picks = state.picks.clone();
         let problem = state.problem.clone();
-        let (view, known) = view(self.on(), key.is_some(), bridge.as_deref(), &picks, &state.known, problem.as_deref());
+        let (view, known) = view(self.on(), key.is_some(), bridge.as_deref(), &picks, &state.known, &changed, problem.as_deref());
         if let Some(known) = known {
             state.known = known;
         }
@@ -496,6 +543,210 @@ impl OnHome {
     fn publish(&self) {
         let doc = self.status();
         self.inner.hub.set_ignoring(TOPIC, doc, &["at"]);
+        self.publish_arrange();
+    }
+
+    // -- the Smart home card, per person ---------------------------------------------------------------------------------------
+
+    /// The folder of a profile (`profiles/<id>/`, the profiles' own: it goes with the profile), when there is one. A profile that was
+    /// removed, or no profile, has none and nothing is written for it.
+    fn profile_dir(&self, pid: &str) -> Option<PathBuf> {
+        let plain = !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        let dir = self.inner.data_dir.join("profiles").join(pid);
+        (plain && dir.is_dir()).then_some(dir)
+    }
+
+    /// The signed-in profile, as the `profiles` topic says; empty until the profiles are up.
+    fn active_profile(&self) -> String {
+        self.inner.hub.inspect_topics(|t| t.get("profiles").and_then(|v| v["active"].as_str().map(str::to_owned))).unwrap_or_default()
+    }
+
+    /// Makes `sm` the active profile's: when the person changed, the old one's counts are written and the new one's are read.
+    fn follow_profile(&self, sm: &mut Smart, now_ms: u64) {
+        let pid = self.active_profile();
+        if pid == sm.profile {
+            return;
+        }
+        self.write_usage(sm, now_ms);
+        let dir = self.profile_dir(&pid);
+        sm.arrangement = dir.as_ref().map_or_else(Arrangement::default, |d| Arrangement::load(&d.join(ARRANGE_FILE)));
+        sm.usage = dir.as_ref().map_or_else(Usage::default, |d| Usage::load(&d.join(USAGE_FILE)));
+        sm.usage_dirty = false;
+        sm.usage_written_ms = now_ms;
+        sm.order.clear();
+        sm.order_ms = 0;
+        sm.profile = pid;
+    }
+
+    fn write_usage(&self, sm: &mut Smart, now_ms: u64) {
+        if !sm.usage_dirty {
+            return;
+        }
+        sm.usage_written_ms = now_ms;
+        match self.profile_dir(&sm.profile) {
+            Some(dir) => match sm.usage.save(&dir.join(USAGE_FILE)) {
+                Ok(()) => sm.usage_dirty = false,
+                Err(e) => crate::log_warn!("onhome: the counts of {} could not be written: {e}", sm.profile),
+            },
+            None => sm.usage_dirty = false,
+        }
+    }
+
+    /// Writes the counts when they changed and the last write was long enough ago (or `force`: the profile left, the helper stops).
+    fn flush_usage(&self, now_ms: u64, force: bool) {
+        let mut sm = self.inner.smart.lock();
+        if force || now_ms.saturating_sub(sm.usage_written_ms) >= sorted::WRITE_EVERY_MS {
+            self.write_usage(&mut sm, now_ms);
+        }
+    }
+
+    /// The cameras' ids, as the `cameras` topic lists them.
+    fn camera_ids(&self) -> Vec<String> {
+        self.inner.hub.inspect_topics(|t| {
+            let cameras = t.get(crate::scrypted::TOPIC).and_then(|v| v["cameras"].as_array());
+            cameras.into_iter().flatten().filter_map(|c| c["id"].as_str().map(str::to_owned)).collect()
+        })
+    }
+
+    /// The things Home shows from Home Assistant, in its order, and when each one's state last changed (Unix seconds). What the TV has
+    /// not heard of (the link is down) is the tiles it remembers, with no stamps.
+    fn things(&self) -> (Vec<String>, BTreeMap<String, f64>) {
+        let (bridge, picks, known) = {
+            let state = self.inner.state.lock();
+            (state.bridge.clone(), state.picks.clone(), state.known.clone())
+        };
+        let Some(bridge) = bridge else { return (waiting_ids(&picks, &known), BTreeMap::new()) };
+        bridge.with(|sh| {
+            if sh.client.is_none() {
+                return (waiting_ids(&picks, &known), BTreeMap::new());
+            }
+            let now = now_ms() as f64 / 1000.0;
+            let mut sm = self.inner.smart.lock();
+            let changed: BTreeMap<String, f64> = sh.mirror.items().filter_map(|(id, item)| sm.stamps.observe(id, &item.ent, item.changed, now).map(|at| (id.clone(), at))).collect();
+            sm.stamps.keep_only(&|id| sh.mirror.get(id).is_some());
+            (picks.shown(&sh.mirror), changed)
+        })
+    }
+
+    /// Every card the person can have, in the base order: the cameras, then what Home shows.
+    fn cards(&self) -> (Vec<String>, BTreeMap<String, f64>) {
+        let (shown, changed) = self.things();
+        let mut cards = self.camera_ids();
+        for id in shown {
+            if !cards.contains(&id) {
+                cards.push(id);
+            }
+        }
+        (cards, changed)
+    }
+
+    /// The document of topic `onhome_arrange` at `now_ms`: the active profile's arrangement and the order of every card for them. A new
+    /// order waits a minute after the last, unless the cards themselves changed.
+    pub fn arrange_at(&self, now_ms: u64) -> Value {
+        let (cards, changed) = self.cards();
+        let mut sm = self.inner.smart.lock();
+        self.follow_profile(&mut sm, now_ms);
+        let now_s = (now_ms / 1000) as i64;
+        let slot = sorted::slot_at(now_s, crate::dnd::utc_offset_s(now_s).unwrap_or(0));
+        let fresh = sorted::order(&cards, &|id| changed.get(id).copied(), &|id| sm.usage.score(id, slot, now_s), now_ms as f64 / 1000.0);
+        let sorted_ids = |list: &[String]| {
+            let mut ids = list.to_vec();
+            ids.sort();
+            ids
+        };
+        let new_cards = sorted_ids(&fresh) != sorted_ids(&sm.order);
+        if new_cards || sm.order_ms == 0 || (fresh != sm.order && now_ms.saturating_sub(sm.order_ms) >= ORDER_EVERY_MS) {
+            sm.order = fresh;
+            sm.order_ms = now_ms;
+        }
+        sm.arrangement.doc(&sm.order)
+    }
+
+    /// Sets topic `onhome_arrange`; a document that did not change raises no event.
+    pub fn publish_arrange(&self) {
+        self.inner.hub.set(ARRANGE_TOPIC, self.arrange_at(now_ms()));
+    }
+
+    /// One change of the active profile's arrangement. Returns the new document.
+    pub fn arrange(&self, body: &Value) -> Result<Value, String> {
+        let now = now_ms();
+        let (cards, _) = self.cards();
+        let known: std::collections::BTreeSet<&str> = cards.iter().map(String::as_str).collect();
+        {
+            let mut sm = self.inner.smart.lock();
+            self.follow_profile(&mut sm, now);
+            let mut next = sm.arrangement.clone();
+            if next.apply(body, &|id| known.contains(id))? {
+                if let Some(dir) = self.profile_dir(&sm.profile) {
+                    next.save(&dir.join(ARRANGE_FILE)).map_err(|e| format!("the arrangement could not be saved: {e}"))?;
+                }
+                sm.arrangement = next;
+            }
+        }
+        let doc = self.arrange_at(now);
+        self.inner.hub.set(ARRANGE_TOPIC, doc.clone());
+        Ok(doc)
+    }
+
+    /// One use of a thing by the active profile, counted for its slot of local time. The clock is passed in.
+    pub fn used_at(&self, id: &str, now_ms: u64) {
+        let mut sm = self.inner.smart.lock();
+        self.follow_profile(&mut sm, now_ms);
+        let now_s = (now_ms / 1000) as i64;
+        let slot = sorted::slot_at(now_s, crate::dnd::utc_offset_s(now_s).unwrap_or(0));
+        sm.usage.record(id, slot, now_s);
+        sm.usage_dirty = true;
+    }
+
+    /// Takes the sizes the owner set before sizes were each person's into every profile's arrangement, once, and drops them from the
+    /// owner's list. Run when the profiles are up.
+    pub fn adopt_owner_sizes(&self) {
+        let dir = &self.inner.data_dir;
+        let sizes = Picks::legacy_sizes(dir);
+        if sizes.is_empty() {
+            return;
+        }
+        let (mut profiles, mut whole) = (0, true);
+        for entry in std::fs::read_dir(dir.join("profiles")).into_iter().flatten().flatten() {
+            let folder = entry.path();
+            if !folder.join("profile.json").is_file() {
+                continue;
+            }
+            profiles += 1;
+            let file = folder.join(ARRANGE_FILE);
+            let mut arrangement = Arrangement::load(&file);
+            if arrangement.adopt_sizes(&sizes) {
+                if let Err(e) = arrangement.save(&file) {
+                    crate::log_warn!("onhome: the sizes could not be given to {}: {e}", folder.display());
+                    whole = false;
+                }
+            }
+        }
+        if profiles > 0 && whole {
+            if let Err(e) = Picks::load(dir).save(dir) {
+                crate::log_warn!("onhome: the old sizes could not be dropped from the list: {e}");
+            }
+        }
+        let mut sm = self.inner.smart.lock();
+        self.write_usage(&mut sm, now_ms());
+        sm.profile.clear();
+        drop(sm);
+        self.publish_arrange();
+    }
+
+    /// Starts the thread that keeps the arrangement true to the signed-in profile and to the cameras, and writes the counts when due.
+    pub fn follow(&self, ctx: &Ctx) -> io::Result<JoinHandle<()>> {
+        let (me, hub, stop) = (self.clone(), ctx.hub.clone(), ctx.stop.clone());
+        std::thread::Builder::new().name("onhome-follow".to_owned()).stack_size(256 * 1024).spawn(move || {
+            let topics = ["profiles".to_owned(), crate::scrypted::TOPIC.to_owned()];
+            let mut after = hub.events_after(None, None, None).seq;
+            while !stop.is_set() {
+                after = hub.wait_events(Some(after), None, Some(&topics), FOLLOW_EVERY).seq;
+                me.publish_arrange();
+                me.flush_usage(now_ms(), false);
+            }
+            me.flush_usage(now_ms(), true);
+        })
     }
 
     /// What the picker lists: the shared entities, filtered, by kind and name.
@@ -546,7 +797,7 @@ impl OnHome {
         let mut kept = inner.histories.lock();
         kept.retain(|(k, at, _)| *k != key && at.elapsed() < HISTORY_KEPT);
         kept.push((key, std::time::Instant::now(), doc.clone()));
-        if kept.len() > 16 {
+        if kept.len() > HISTORY_MAX {
             kept.remove(0);
         }
         Ok(doc)
@@ -558,6 +809,9 @@ impl OnHome {
         let result = self.carry_out(id, false, |item, mirror| tile::plan(id, &item.ent, &item.ctl, unit(mirror), verb, value));
         if id.starts_with("lock.") && matches!(verb, "unlock" | "open") {
             self.journal("refused", id, "the API asked for it; only the TV's own screen unlocks", false);
+        }
+        if result.is_ok() {
+            self.used_at(id, now_ms());
         }
         result
     }
@@ -684,27 +938,7 @@ impl From<Refused> for Failure {
 fn apply_pick(picks: &Picks, mirror: &Mirror, body: &Value) -> Result<Picks, String> {
     let id_of = |key: &str| body.get(key).and_then(Value::as_str);
     if body.get("all").and_then(Value::as_bool) == Some(true) {
-        return Ok(Picks { list: None, sizes: picks.sizes.clone() });
-    }
-    // the size of one item: kept beside the list and not part of it, so it holds while the item is hidden and shown again
-    if let Some(id) = id_of("size") {
-        if tile::domain_of(id).is_none() {
-            return Err("that is not something Home can show".into());
-        }
-        let mut sizes = picks.sizes.clone();
-        match body.get("to") {
-            Some(Value::Null) | None => {
-                sizes.remove(id);
-            }
-            Some(Value::String(s)) if SIZES.contains(&s.as_str()) => {
-                if sizes.len() >= 2 * MAX_PICKS && !sizes.contains_key(id) {
-                    return Err("too many sizes are kept".into());
-                }
-                sizes.insert(id.to_owned(), s.clone());
-            }
-            _ => return Err("a size is small, wide or large".into()),
-        }
-        return Ok(Picks { list: picks.list.clone(), sizes });
+        return Ok(Picks::all());
     }
     // with nothing shared (Home Assistant away) there is no "all of it" to take a thing out of: the list would come out empty
     if picks.list.is_none() && mirror.is_empty() {
@@ -726,30 +960,30 @@ fn apply_pick(picks: &Picks, mirror: &Mirror, body: &Value) -> Result<Picks, Str
         }
     } else if let Some(id) = id_of("hide") {
         list.retain(|p| p != id);
-    } else if let Some(id) = id_of("move") {
-        // to a place of the list: the card's own order, which crosses kinds
-        let Some(at) = list.iter().position(|p| p == id) else { return Err("that is not on Home".into()) };
-        let to = body.get("to").and_then(Value::as_u64).ok_or("move needs the place it goes to")? as usize;
-        let moved = list.remove(at);
-        list.insert(to.min(list.len()), moved);
-    } else if let Some((id, down)) = id_of("up").map(|i| (i, false)).or_else(|| id_of("down").map(|i| (i, true))) {
-        // the order is among the same kind: a tile does not leave its group
-        let group = |i: &str| tile::domain_of(i).and_then(Group::of_domain);
-        let Some(at) = list.iter().position(|p| p == id) else { return Err("that is not on Home".into()) };
-        let other = if down { list.iter().enumerate().skip(at + 1).find(|(_, p)| group(p) == group(id)) } else { list.iter().enumerate().take(at).rev().find(|(_, p)| group(p) == group(id)) };
-        if let Some((to, _)) = other {
-            list.swap(at, to);
-        }
     } else {
-        return Err("say show, hide, move, size, up, down or all".into());
+        return Err("say show, hide or all".into());
     }
-    Ok(Picks { list: Some(list), sizes: picks.sizes.clone() })
+    Ok(Picks { list: Some(list) })
+}
+
+/// The things Home shows while Home Assistant is not heard: the owner's list, else all that was shared, of those it remembers.
+fn waiting_ids(picks: &Picks, known: &Known) -> Vec<String> {
+    let group_of = |id: &str| tile::domain_of(id).and_then(Group::of_domain).unwrap_or(Group::Sensors);
+    let ids: Vec<&String> = match &picks.list {
+        Some(list) => list.iter().collect(),
+        None => {
+            let mut all: Vec<(Group, &String)> = known.keys().map(|id| (group_of(id), id)).collect();
+            all.sort();
+            all.into_iter().map(|(_, id)| id).collect()
+        }
+    };
+    ids.into_iter().filter(|id| known.contains_key(*id)).take(MAX_PICKS).cloned().collect()
 }
 
 type Known = BTreeMap<String, (String, Option<String>)>;
 
 /// The document: pure over what the listener holds, so a test reads it without a socket. The second answer is the names to remember.
-fn view(on: bool, paired: bool, bridge: Option<&Bridge>, picks: &Picks, known: &Known, problem: Option<&str>) -> (Value, Option<Known>) {
+fn view(on: bool, paired: bool, bridge: Option<&Bridge>, picks: &Picks, known: &Known, changed: &BTreeMap<String, f64>, problem: Option<&str>) -> (Value, Option<Known>) {
     let doc = |state: &str, words: &str, detail: &str, extra: Value| {
         let mut d = json!({"state": state, "words": words, "detail": detail, "at": now_ms(), "tiles": [], "shared": 0, "controllable": 0, "paused": false, "picked": null});
         if let (Some(m), Some(e)) = (d.as_object_mut(), extra.as_object()) {
@@ -770,30 +1004,20 @@ fn view(on: bool, paired: bool, bridge: Option<&Bridge>, picks: &Picks, known: &
     bridge.with(|sh| {
         let mirror = &sh.mirror;
         let picked = picks.list.clone().map(|l| json!(l));
-        // the size the owner gave an item on the card, with the tile it belongs to
-        let sized = |mut t: Value| {
+        // when the state of a thing last changed, with the tile it belongs to: null while none is known or the thing is a number
+        let stamped = |mut t: Value| {
             let id = t["id"].as_str().map(str::to_owned);
             if let (Some(m), Some(id)) = (t.as_object_mut(), id) {
-                m.insert("size".into(), picks.sizes.get(&id).map_or(Value::Null, |s| json!(s)));
+                m.insert("changed".into(), changed.get(&id).map_or(Value::Null, |c| json!(c)));
             }
             t
         };
         if sh.client.is_none() {
             // Home Assistant is not connected: the tiles that were there say so, in their own names (the owner's list, else all that was shared)
             let reach = Reach::Waiting("Not reachable");
-            let group_of = |id: &str| tile::domain_of(id).and_then(Group::of_domain).unwrap_or(Group::Sensors);
-            let ids: Vec<&String> = match &picks.list {
-                Some(list) => list.iter().collect(),
-                None => {
-                    let mut all: Vec<(Group, &String)> = known.keys().map(|id| (group_of(id), id)).collect();
-                    all.sort();
-                    all.into_iter().map(|(_, id)| id).collect()
-                }
-            };
-            let tiles: Vec<Value> = ids
-                .into_iter()
-                .take(MAX_PICKS)
-                .filter_map(|id| known.get(id).map(|(name, area)| sized(tile::tile(id, Some(name), area.as_deref(), None, &[], &[], "", reach))))
+            let tiles: Vec<Value> = waiting_ids(picks, known)
+                .iter()
+                .filter_map(|id| known.get(id).map(|(name, area)| stamped(tile::tile(id, Some(name), area.as_deref(), None, &[], &[], "", reach))))
                 .collect();
             let d = doc("waiting", "Waiting for Home Assistant", "Home Assistant's LumaShow integration has not connected", json!({"tiles": tiles, "picked": picked}));
             return (d, None);
@@ -811,7 +1035,7 @@ fn view(on: bool, paired: bool, bridge: Option<&Bridge>, picks: &Picks, known: &
             }
             let ctl: &[String] = if mirror.paused() { &[] } else { item.map_or(&[], |i| &i.ctl) };
             let ctl_pin: &[String] = if mirror.paused() { &[] } else { item.map_or(&[], |i| &i.ctl_pin) };
-            tiles.push(sized(tile::tile(id, name.as_deref().or_else(|| known.get(id).map(|k| k.0.as_str())), area.as_deref(), item.map(|i| &i.ent), ctl, ctl_pin, unit, Reach::Live)));
+            tiles.push(stamped(tile::tile(id, name.as_deref().or_else(|| known.get(id).map(|k| k.0.as_str())), area.as_deref(), item.map(|i| &i.ent), ctl, ctl_pin, unit, Reach::Live)));
         }
         let shared = mirror.len();
         let (state, words) = match (shared, tiles.len()) {
@@ -911,7 +1135,8 @@ pub fn handle(onhome: &OnHome, request: &Request, rest: &[&str]) -> Response {
     let get = request.method == "GET";
     let post = request.method == "POST";
     let body = || serde_json::from_slice::<Value>(&request.body).ok().filter(Value::is_object);
-    if !rest.is_empty() && !onhome.on() {
+    // the arrangement is the person's own and cameras are cards too: it does not wait for Home Assistant
+    if !rest.is_empty() && rest != ["arrange"] && !onhome.on() {
         return error_response(409, "off", "the Home Assistant plugin is switched off");
     }
     match rest {
@@ -930,6 +1155,13 @@ pub fn handle(onhome: &OnHome, request: &Request, rest: &[&str]) -> Response {
             None => error_response(400, "bad_request", "the body is not a JSON object"),
             Some(b) => match onhome.pick(&b) {
                 Ok(status) => ok(json!({"onhome": status})),
+                Err(why) => error_response(422, "invalid", &why),
+            },
+        },
+        ["arrange"] if post => match body() {
+            None => error_response(400, "bad_request", "the body is not a JSON object"),
+            Some(b) => match onhome.arrange(&b) {
+                Ok(doc) => ok(json!({"arrange": doc})),
                 Err(why) => error_response(422, "invalid", &why),
             },
         },
@@ -959,7 +1191,7 @@ pub fn handle(onhome: &OnHome, request: &Request, rest: &[&str]) -> Response {
             }
         }
         [] | ["shared" | "history"] => error_response(405, "method_not_allowed", "that method is not served here").with_header("Allow", "GET"),
-        ["picks" | "act" | "unlock"] => error_response(405, "method_not_allowed", "that method is not served here").with_header("Allow", "POST"),
+        ["picks" | "act" | "unlock" | "arrange"] => error_response(405, "method_not_allowed", "that method is not served here").with_header("Allow", "POST"),
         _ => error_response(404, "not_found", "no such endpoint"),
     }
 }

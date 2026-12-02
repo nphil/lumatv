@@ -257,10 +257,7 @@ fn the_owners_list_narrows_what_home_shows_and_is_kept() {
     r.onhome.pick(&json!({"hide": "scene.movie"})).unwrap();
     let doc = r.onhome.pick(&json!({"show": "scene.movie"})).unwrap();
     assert_eq!(ids(&doc), ["light.kitchen_main", "climate.hall", "cover.garage", "sensor.hall_temperature", "scene.movie"], "put back, it is last: nothing of its kind is on the list");
-    // order inside a kind by up and down, never across kinds
-    r.onhome.pick(&json!({"hide": "cover.garage"})).unwrap();
-    let doc = r.onhome.pick(&json!({"up": "climate.hall"})).unwrap();
-    assert_eq!(ids(&doc)[..3], ["light.kitchen_main", "climate.hall", "sensor.hall_temperature"], "no other thermostat to pass: it stays");
+    // size, place and order are each person's (`arrange`), not the list's
     // a thing that is not shared is not shown, and something Home has no tile for is not accepted
     assert!(r.onhome.pick(&json!({"show": "camera.porch"})).is_err());
     assert!(r.onhome.pick(&json!({"explode": true})).is_err());
@@ -583,40 +580,53 @@ fn lamps() -> Snapshot {
 }
 
 #[test]
-fn an_item_is_given_a_size_and_a_place_that_are_kept_and_come_back_on_its_tile() {
+fn picks_no_longer_take_a_size_or_a_place_and_a_person_arranges_their_own_card() {
     let r = rig(true, Some(KEY));
     let mut it = connect(&r);
     it.send(&Message::Snapshot(lamps())).unwrap();
     wait_for(&r, "shared", |d| d["shared"] == 4);
-    let doc = r.onhome.status();
-    assert!(doc["tiles"].as_array().unwrap().iter().all(|t| t["size"].is_null()), "no size until the owner gives one: the kind's own");
-    // a size is kept beside the list: it does not make the list the owner's own
-    let doc = r.onhome.pick(&json!({"size": "light.strip", "to": "wide"})).unwrap();
-    assert_eq!((tile(&doc, "light.strip")["size"].clone(), doc["picked"].clone()), (json!("wide"), Value::Null));
-    let doc = r.onhome.pick(&json!({"size": "sensor.hall_temperature", "to": "large"})).unwrap();
-    assert_eq!(tile(&doc, "sensor.hall_temperature")["size"], json!("large"));
-    assert!(r.onhome.pick(&json!({"size": "light.strip", "to": "huge"})).is_err());
-    assert!(r.onhome.pick(&json!({"size": "camera.porch", "to": "wide"})).is_err(), "something Home has no tile for has no size");
-    // a place: the order crosses kinds, and the list becomes the owner's own
-    let before = ids(&r.onhome.status()).into_iter().map(str::to_owned).collect::<Vec<_>>();
-    assert_eq!(before, ["light.desk", "light.strip", "switch.fan", "sensor.hall_temperature"]);
-    let doc = r.onhome.pick(&json!({"move": "sensor.hall_temperature", "to": 0})).unwrap();
-    assert_eq!(ids(&doc), ["sensor.hall_temperature", "light.desk", "light.strip", "switch.fan"]);
-    let doc = r.onhome.pick(&json!({"move": "sensor.hall_temperature", "to": 99})).unwrap();
-    assert_eq!(ids(&doc), ["light.desk", "light.strip", "switch.fan", "sensor.hall_temperature"], "a place past the end is the end");
-    assert!(r.onhome.pick(&json!({"move": "light.nothing", "to": 0})).is_err());
-    assert!(r.onhome.pick(&json!({"move": "light.desk"})).is_err(), "a move needs its place");
-    // it is kept, and read again by a helper that starts later
-    let kept: Value = serde_json::from_str(&std::fs::read_to_string(r.ctx.paths.data_dir.join("onhome").join("picks.json")).unwrap()).unwrap();
-    assert_eq!(kept["sizes"], json!({"light.strip": "wide", "sensor.hall_temperature": "large"}));
-    let again = lumatv_helper::onhome::Picks::load(&r.ctx.paths.data_dir);
-    assert_eq!(again.sizes.get("light.strip").map(String::as_str), Some("wide"));
-    assert_eq!(again.list.as_ref().map(Vec::len), Some(4));
-    // a size is taken back with null and "all" keeps the sizes, as it keeps nothing of the list
-    let doc = r.onhome.pick(&json!({"size": "light.strip", "to": null})).unwrap();
-    assert!(tile(&doc, "light.strip")["size"].is_null());
-    let doc = r.onhome.pick(&json!({"all": true})).unwrap();
-    assert_eq!((doc["picked"].clone(), tile(&doc, "sensor.hall_temperature")["size"].clone()), (Value::Null, json!("large")));
+    for gone in [json!({"size": "light.strip", "to": "wide"}), json!({"move": "light.desk", "to": 0}), json!({"up": "light.strip"}), json!({"down": "light.desk"})] {
+        assert!(r.onhome.pick(&gone).is_err(), "{gone}");
+    }
+    assert!(tile(&r.onhome.status(), "light.strip").get("size").is_none());
+    let dir = r.ctx.paths.data_dir.join("profiles").join("isabel");
+    std::fs::create_dir_all(&dir).unwrap();
+    r.ctx.hub.set("profiles", json!({"active": "isabel"}));
+    let doc = r.onhome.arrange(&json!({"size": "light.strip", "to": "wide"})).unwrap();
+    assert_eq!(doc["sizes"], json!({"light.strip": "wide"}));
+    r.onhome.arrange(&json!({"pin": "light.desk", "view": "All"})).unwrap();
+    r.onhome.arrange(&json!({"hide": "switch.fan"})).unwrap();
+    assert!(r.onhome.arrange(&json!({"pin": "light.nothing", "view": "All"})).is_err());
+    assert!(r.onhome.arrange(&json!({"size": "light.strip", "to": "huge"})).is_err());
+    assert_eq!(lumatv_helper::onhome::Picks::load(&r.ctx.paths.data_dir).list, None, "the owner's list is untouched");
+    assert!(dir.join("onhome.json").is_file());
+    // another profile has its own: nothing carried over
+    std::fs::create_dir_all(r.ctx.paths.data_dir.join("profiles").join("nitin")).unwrap();
+    r.ctx.hub.set("profiles", json!({"active": "nitin"}));
+    let doc = r.onhome.arrange_at(1_000_000);
+    assert_eq!((doc["sizes"].clone(), doc["hidden"].clone()), (json!({}), json!([])));
+    r.ctx.hub.set("profiles", json!({"active": "isabel"}));
+    let doc = r.onhome.arrange_at(2_000_000);
+    assert_eq!((doc["sizes"].clone(), doc["hidden"].clone()), (json!({"light.strip": "wide"}), json!(["switch.fan"])));
+}
+
+#[test]
+fn the_owners_old_sizes_are_given_to_every_profile_once() {
+    let r = rig(true, Some(KEY));
+    let data = &r.ctx.paths.data_dir;
+    for p in ["nitin", "isabel"] {
+        std::fs::create_dir_all(data.join("profiles").join(p)).unwrap();
+        std::fs::write(data.join("profiles").join(p).join("profile.json"), "{}").unwrap();
+    }
+    std::fs::write(data.join("profiles").join("isabel").join("onhome.json"), json!({"sizes": {"light.strip": "large"}}).to_string()).unwrap();
+    std::fs::create_dir_all(data.join("onhome")).unwrap();
+    std::fs::write(data.join("onhome").join("picks.json"), json!({"picks": ["light.strip"], "sizes": {"light.strip": "wide", "light.desk": "wide"}}).to_string()).unwrap();
+    r.onhome.adopt_owner_sizes();
+    let sizes = |p: &str| -> Value { serde_json::from_str::<Value>(&std::fs::read_to_string(data.join("profiles").join(p).join("onhome.json")).unwrap()).unwrap()["sizes"].clone() };
+    assert_eq!(sizes("nitin"), json!({"light.strip": "wide", "light.desk": "wide"}));
+    assert_eq!(sizes("isabel"), json!({"light.strip": "large", "light.desk": "wide"}), "a size already chosen stays");
+    let kept = std::fs::read_to_string(data.join("onhome").join("picks.json")).unwrap();
+    assert!(!kept.contains("sizes") && kept.contains("light.strip"));
 }
 
 #[test]
@@ -1060,4 +1070,73 @@ fn a_history_is_only_asked_for_a_shown_sensor_and_says_why_in_words_when_it_cann
     drop(gone);
     let (status, doc) = testing::history_route(&r4.onhome, "sensor.hall_temperature", "24h");
     assert_eq!((status, doc["error"]["code"].clone()), (409, json!("unavailable")), "{doc}");
+}
+
+// -- the documents the screens are drawn from ------------------------------------------------------------------------------------
+
+/// `tests/fixtures/onhome-r2.json` holds the `onhome`, `onhome_arrange` and `cameras` documents for one of every kind of tile, so the
+/// screens' tests draw from what the helper really says. A difference fails here; `BLESS=1 cargo test` rewrites the file when the change is meant.
+#[test]
+fn the_documents_of_the_smart_home_card_are_the_fixture() {
+    const NOW_MS: u64 = 1_800_000_000_000;
+    let at = |e: &mut EntityRec, s: f64| e.changed = Some(s);
+    let mut entities = vec![
+        ent("light.kitchen_color", "Kitchen colour light", Some("kitchen"), "on", json!({"brightness": 200, "supported_color_modes": ["rgb", "color_temp"], "color_mode": "rgb", "rgb_color": [255, 120, 0], "effect": "Rainbow", "effect_list": ["None", "Rainbow"]}), &["turn_on", "turn_off", "toggle"]),
+        ent("light.hall_plain", "Hall light", Some("hall"), "off", json!({"supported_color_modes": ["onoff"]}), &["turn_on", "turn_off", "toggle"]),
+        ent("switch.coffee", "Coffee machine", Some("kitchen"), "on", json!({"device_class": "outlet"}), &["turn_on", "turn_off", "toggle"]),
+        ent("fan.bedroom", "Bedroom fan", Some("hall"), "on", json!({"percentage": 66, "percentage_step": 33.33, "supported_features": 1}), &["turn_on", "turn_off", "set_percentage"]),
+        ent("climate.hall", "Hall thermostat", Some("hall"), "heat_cool", json!({"current_temperature": 70.0, "target_temp_low": 66.0, "target_temp_high": 74.0, "hvac_action": "idle", "hvac_modes": ["off", "heat_cool"], "min_temp": 55.0, "max_temp": 85.0}), &["set_temperature", "set_hvac_mode"]),
+        ent("sensor.hall_temperature", "Hall temperature", Some("hall"), "21.4", json!({"device_class": "temperature", "unit_of_measurement": "\u{b0}C", "state_class": "measurement"}), &[]),
+        ent("binary_sensor.front_door", "Front door sensor", None, "off", json!({"device_class": "door"}), &[]),
+        ent("scene.movie", "Movie", None, "scening", json!({}), &["turn_on"]),
+        ent("cover.blinds", "Living blinds", Some("kitchen"), "open", json!({"device_class": "blind", "current_position": 80}), &["open_cover", "close_cover", "set_cover_position"]),
+        ent("lock.front_door", "Front door", Some("hall"), "locked", json!({}), &["lock"]),
+        ent("media_player.tv", "Living TV", None, "playing", json!({"media_title": "Film", "volume_level": 0.3}), &["media_pause", "media_play", "volume_set"]),
+    ];
+    // one thing changed a minute before `NOW`, the rest long before
+    for (e, s) in entities.iter_mut().zip([1_799_999_940.0, 1_790_000_000.0, 1_790_000_100.0, 1_790_000_200.0, 1_790_000_300.0, 1_790_000_400.0, 1_790_000_500.0, 1_790_000_600.0, 1_790_000_700.0, 1_790_000_800.0, 1_790_000_900.0]) {
+        at(e, s);
+    }
+    let r = rig(true, Some(KEY));
+    let mut it = connect(&r);
+    it.send(&Message::Snapshot(Snapshot {
+        rev: 1,
+        part: 0,
+        more: false,
+        policy: Policy::default(),
+        areas: vec![AreaRec { id: "kitchen".into(), name: "Kitchen".into() }, AreaRec { id: "hall".into(), name: "Hall".into() }],
+        entities,
+    }))
+    .unwrap();
+    wait_for(&r, "shared", |d| d["shared"] == 11);
+    let dir = r.ctx.paths.data_dir.join("profiles").join("isabel");
+    std::fs::create_dir_all(&dir).unwrap();
+    r.ctx.hub.set("profiles", json!({"active": "isabel"}));
+    r.ctx.hub.set(
+        "cameras",
+        json!({"cameras": [
+            {"id": "273", "name": "Front Door", "room": "Entry", "type": "doorbell", "online": true},
+            {"id": "274", "name": "Kitchen", "room": "Kitchen", "type": "camera", "online": true},
+            {"id": "275", "name": "Garden", "room": null, "type": "camera", "online": true},
+        ]}),
+    );
+    for (id, view) in [("light.kitchen_color", "Kitchen"), ("cover.blinds", "Kitchen"), ("273", "All")] {
+        r.onhome.arrange(&json!({"pin": id, "view": view})).unwrap();
+    }
+    r.onhome.arrange(&json!({"hide": "media_player.tv"})).unwrap();
+    r.onhome.arrange(&json!({"size": "climate.hall", "to": "wide"})).unwrap();
+    r.onhome.arrange(&json!({"view": "Kitchen"})).unwrap();
+    for _ in 0..3 {
+        r.onhome.used_at("switch.coffee", NOW_MS);
+    }
+    r.onhome.used_at("scene.movie", NOW_MS);
+    let mut onhome = r.onhome.status();
+    onhome["at"] = json!(0);
+    let doc = json!({"onhome": onhome, "onhome_arrange": r.onhome.arrange_at(NOW_MS), "cameras": r.ctx.hub.get("cameras").unwrap()});
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/onhome-r2.json");
+    if std::env::var_os("BLESS").is_some() {
+        std::fs::write(&file, serde_json::to_string_pretty(&doc).unwrap() + "\n").unwrap();
+    }
+    let kept: Value = serde_json::from_str(&std::fs::read_to_string(&file).expect("tests/fixtures/onhome-r2.json (BLESS=1 writes it)")).unwrap();
+    assert_eq!(doc, kept, "the helper's documents differ from tests/fixtures/onhome-r2.json; BLESS=1 rewrites it when that is meant");
 }

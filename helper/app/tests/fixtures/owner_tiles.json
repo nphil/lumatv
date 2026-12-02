@@ -136,7 +136,20 @@
     "ctl": {
       "on": true,
       "percentage": 50,
-      "step": 10.0
+      "speed": 5,
+      "step": 10.0,
+      "steps": [
+        10,
+        20,
+        30,
+        40,
+        50,
+        60,
+        70,
+        80,
+        90,
+        100
+      ]
     },
     "group": "switches",
     "icon": "fan",
@@ -165,7 +178,13 @@
     "ctl": {
       "on": false,
       "percentage": 33,
-      "step": 33.333333333333336
+      "speed": 0,
+      "step": 33.333333333333336,
+      "steps": [
+        33,
+        67,
+        100
+      ]
     },
     "group": "switches",
     "icon": "fan",

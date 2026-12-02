@@ -299,6 +299,9 @@ impl Service {
         // Local profiles: the first open makes Nitin and Isabel from the working copy in theme/; the thread carries edits back to their profile.
         let profiles = crate::profiles::Profiles::open(&ctx);
         threads.push(("profiles", profiles.spawn(&ctx)?));
+        // Sizes are each person's now: the owner's earlier ones go into every profile once; the card then follows the signed-in profile.
+        onhome.adopt_owner_sizes();
+        threads.push(("onhome-follow", onhome.follow(&ctx)?));
         let autobright = Arc::new(crate::autobright::Remote::default());
         threads.push(("autobright", crate::autobright::spawn(&ctx, autobright.clone(), profiles.clone())?));
         threads.push(("dvroom", crate::dvroom::spawn(&ctx)?));

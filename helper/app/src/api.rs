@@ -1643,6 +1643,22 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_that_is_not_the_owner_arranges_its_own_card_but_not_the_owners_picks() {
+        let mut rig = rig();
+        with_profiles(&mut rig);
+        assert_eq!(rig.api.handle(&request("POST", "/v1/profiles/switch", r#"{"id":"isabel"}"#)).status, 200);
+        let picks = rig.api.handle(&request("POST", "/v1/onhome/picks", r#"{"all":true}"#));
+        assert_eq!((picks.status, body(&picks)["error"]["code"].clone()), (403, json!("owner_only")));
+        let arrange = rig.api.handle(&request("POST", "/v1/onhome/arrange", r#"{"view":"Kitchen"}"#));
+        assert_eq!((arrange.status, body(&arrange)["arrange"]["view"].clone()), (200, json!("Kitchen")));
+        assert_eq!(rig.api.handle(&request("POST", "/v1/profiles/switch", r#"{"id":"nitin"}"#)).status, 200);
+        let own = rig.api.handle(&request("POST", "/v1/onhome/arrange", r#"{"hide":"light.x"}"#));
+        assert_eq!(own.status, 422, "an unknown card is refused");
+        let view = body(&rig.api.handle(&request("POST", "/v1/onhome/arrange", r#"{"view":"All"}"#)));
+        assert_eq!(view["arrange"]["view"], "All", "the owner's card is the owner's own");
+    }
+
+    #[test]
     fn receiver_settings_write_requires_owner() {
         let mut rig = rig();
         with_profiles(&mut rig);
