@@ -68,7 +68,9 @@ FRAME = re.compile(r"^\[frame\] (\d+) at (\d+) ms: damage (\d+) px, drew (\d+) p
 DETAIL = re.compile(r"^\[frame\] \d+ at (\d+) ms: .*? layers (\d+) culled \d+ cpu (\d+) us.*? ui (\d+) us place (\d+) us plan (\d+) us draw (\d+) us damage (\d+) us step (\d+) us finish (\d+) us scope (\d+) us x(\d+) "
                     r"calls (\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+) why (\S+) scene (\d+)", re.M)
 DETAIL_FIELDS = ('ms', 'layers', 'cpu', 'ui', 'place', 'plan', 'draw', 'damage', 'step', 'finish', 'scope', 'scopes', 'draws', 'uniforms', 'programs', 'binds', 'states', 'skipped')
-SURFACES = ['quick', 'picker', 'settings-scroll', 'settings-pages', 'home-widgets', 'home-dpad', 'dock-move', 'apps-grid', 'toast', 'onhome', 'guide', 'banner', 'camera-popup', 'weather-zoom', 'sky', 'idle']
+#: where the dock tile `dock-drag` picks up sits on the 1920x1080 screen (the second row of the owner-less fixture's dock)
+DOCK_HELD = (1268, 900)
+SURFACES = ['quick', 'picker', 'settings-scroll', 'settings-pages', 'home-widgets', 'home-dpad', 'dock-move', 'dock-drag', 'apps-grid', 'toast', 'onhome', 'guide', 'banner', 'camera-popup', 'weather-zoom', 'sky', 'idle']
 #: Home at rest with the sky moving: the surfaces `--frames` explains frame by frame
 AT_REST = ('sky', 'idle')
 #: when a walk starts: Home has drawn its feeds and rests
@@ -388,6 +390,17 @@ class Walk:
         self.key(name, 'up', at=self.at + ms)
         self.at += ms
 
+    def pointer(self, x, y, buttons=0):
+        self.args += ['--pointer', '%d:%d:%d:%d' % (self.at, x, y, buttons)]
+
+    def drag(self, points, step=8):
+        """The pointer held down along `points` ((x, y) corners): a sample every `step` ms."""
+        for (x0, y0), (x1, y1) in zip(points, points[1:]):
+            n = max(1, int(max(abs(x1 - x0), abs(y1 - y0)) / 12))
+            for k in range(1, n + 1):
+                self.pointer(x0 + (x1 - x0) * k / n, y0 + (y1 - y0) * k / n, 1)
+                self.at += step
+
     def push(self, topic, doc):
         self.args += ['--push', '%d:%s:%s' % (self.at, topic, json.dumps(doc))]
 
@@ -583,6 +596,39 @@ def walk_of(surface):
         w.mark('back')
         w.kb('back', 1, 100)
         w.wait(1000)
+        w.mark('end')
+    elif surface == 'dock-drag':
+        # the pick-up of `dock-move`, then the held tile dragged by the pointer: across the row, up a row and back along it, let go
+        w.at = START_MS - 2000
+        w.kb('up', 8, 100)
+        w.kb('left', 6, 60)
+        w.at = START_MS
+        w.kb('right', 3, 120)
+        w.kb('left', 3, 120)
+        w.kb('down', 2, 150)
+        w.kb('right', 2, 150)
+        w.kb('down', 1, 300)
+        w.key('ok')
+        w.wait(800)
+        w.key('ok', 'up')
+        w.wait(400)
+        w.kb('down', 1, 200)
+        w.press('ok')
+        w.wait(600)
+        w.pointer(DOCK_HELD[0], DOCK_HELD[1])
+        w.wait(100)
+        w.mark('press')
+        w.pointer(DOCK_HELD[0], DOCK_HELD[1], 1)
+        w.wait(100)
+        w.mark('drag across')
+        w.drag([DOCK_HELD, (DOCK_HELD[0] + 470, DOCK_HELD[1])])
+        w.wait(300)
+        w.mark('drag up a row')
+        w.drag([(DOCK_HELD[0] + 470, DOCK_HELD[1]), (DOCK_HELD[0] + 470, DOCK_HELD[1] - 160), (DOCK_HELD[0] - 500, DOCK_HELD[1] - 160)])
+        w.wait(300)
+        w.mark('let go')
+        w.pointer(DOCK_HELD[0] - 500, DOCK_HELD[1] - 160)
+        w.wait(800)
         w.mark('end')
     elif surface == 'heap':
         # `tests/heap_audit.py`: Home at rest, then Settings opened and closed and the apps grid opened and closed twice, the heap read at each rest

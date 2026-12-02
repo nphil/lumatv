@@ -477,6 +477,13 @@ class NativeWalks(unittest.TestCase):
         self.assertFalse(states[-1]['home']['dockMoving'])
         self.assertNotIn('[log] launch', out)
 
+    def test_dock_drag_walk_drops_the_held_tile_on_the_place_under_the_pointer_without_launching(self):
+        out, states, _ = self.replay('dock-drag')
+        home = states[-1]['home']
+        self.assertFalse(home['dockMoving'])
+        self.assertEqual(home['dockIndex'], 4)         # the pointer let go over the fifth place of the first row
+        self.assertNotIn('[log] launch', out)
+
     def test_settings_walk_closes_without_launching(self):
         out, states, _ = self.replay('settings-scroll')
         self.assertIn(states[-1]['panels']['quick'], ('closing', 'parked', 'gone'))

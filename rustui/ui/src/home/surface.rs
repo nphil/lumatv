@@ -348,6 +348,8 @@ struct DockSurface {
     arts: Vec<IconArt>,
     /// Glides the tiles to their places when the order, the columns or the apps change; each tile's holder hangs under the grid.
     reflow: Reflow,
+    /// Where the held tile was last put (its centre in the grid): carried again only when the pointer has moved.
+    carry_at: Option<(f32, f32)>,
     next_key: u32,
 }
 
@@ -804,7 +806,7 @@ impl HomeSurface {
         })?;
         let _ = radius;
         engine.flow.scroller(&kit.ui.scene, model::DOCK, &grid, GroupPose::IDENTITY, false, 4000.0).map_err(other)?;
-        Ok(DockSurface { lift, frame, viewport, grid, fade, tiles: Vec::new(), pill, pill_text, pill_for: None, cols: home.dock.cols(), scroll: 0.0, key: None, arts: Vec::new(), reflow: Reflow::new(&scene, engine.flow.spec, DOCK_GLIDES), next_key: 0 })
+        Ok(DockSurface { lift, frame, viewport, grid, fade, tiles: Vec::new(), pill, pill_text, pill_for: None, cols: home.dock.cols(), scroll: 0.0, key: None, arts: Vec::new(), reflow: Reflow::new(&scene, engine.flow.spec, DOCK_GLIDES), carry_at: None, next_key: 0 })
     }
 
     /// The tiles, made again when the dock's list changes, and after a shed ([`HomeSurface::set_shed`]) from the pictures kept for them: a
@@ -1290,6 +1292,21 @@ impl HomeSurface {
     fn update_dock(&mut self, kit: &mut Kit, engine: &mut Engine, home: &Home, now_ns: u64) {
         let Some(d) = &mut self.dock else { return };
         d.reflow.spec = engine.flow.spec;
+        // a tile held by the pointer is where the pointer has it; let go, it settles into its place from there
+        match (home.dock_carry(), d.tiles.get(home.dock.index)) {
+            (Some(at), Some(t)) => {
+                if d.carry_at != Some(at) {
+                    d.carry_at = Some(at);
+                    let _ = d.reflow.carry(t.key, at);
+                }
+            }
+            _ => {
+                d.carry_at = None;
+                if let Some(k) = d.reflow.carried() {
+                    d.reflow.put_down(k);
+                }
+            }
+        }
         let scroll = home.dock.scroll_px();
         if scroll != d.scroll {
             d.scroll = scroll;
@@ -3191,6 +3208,61 @@ mod tests {
                 assert_eq!(d.reflow.in_flight(), 2);
             }
         }
+        std::mem::forget(h);
+    }
+
+    /// A tile held by the pointer is drawn under it, the tiles it passes glide to their new places, and let go it settles into its place from where
+    /// the pointer left it.
+    #[test]
+    fn a_tile_held_by_the_pointer_is_drawn_under_it_and_settles_into_its_place_when_let_go() {
+        let (h, mut kit) = testkit::kit_in(Mode::Dark, 1.0);
+        let mut engine = Engine::new(&kit).expect("an engine");
+        let mut home = Home::new(lumatv_tokens::Tokens::shipped().json().clone(), super::super::grid::shipped(), json!({}));
+        fixtures(&mut home);
+        let lps: Vec<Value> = std::iter::once(json!({"id": "com.webos.app.discovery", "title": "Apps", "unmovable": true, "icon": ""}))
+            .chain((0..11).map(|i| json!({"id": format!("app{i}"), "title": format!("App {i}"), "icon": "", "iconColor": "#101010"})))
+            .collect();
+        home.update(&Input::Luna { tag: model::LP_TAG, payload: json!({"launchPoints": lps}) }, 1500);
+        let mut s = HomeSurface::new(1000);
+        s.dirs(&testkit::module_dir(), std::path::Path::new("/nonexistent"));
+        s.apply(&mut kit, &mut engine, &mut home, 2000).expect("Home drawn");
+        home.focus_dock_tile(2);
+        assert!(home.dock.begin_move());
+        s.apply(&mut kit, &mut engine, &mut home, 2100).expect("Home drawn");
+        let centre = |home: &Home, i: usize| {
+            let f = home.focus.frame(Id(model::DOCK_ID + i as u32)).expect("a tile");
+            (f.x + f.w / 2.0, f.y + f.h / 2.0)
+        };
+        let shown = |kit: &Kit| kit.ui.scene.now_ns() + kit.ui.scene.present_lead_ns();
+        let held = home.dock.points[2].id.clone();
+        let rest = home.dock.slot(2);
+        let at = centre(&home, 2);
+        let point = |home: &mut Home, p: (f32, f32), b: u32, t: u64| home.update(&Input::Pointer { x: p.0, y: p.1, buttons: b, visible: true }, t);
+        point(&mut home, at, 0, 2200);
+        point(&mut home, at, 1, 2210);
+        // dragged to the right and down, over the place of a tile a row below
+        let over = centre(&home, 8);
+        point(&mut home, over, 1, 2250);
+        s.apply(&mut kit, &mut engine, &mut home, 2300).expect("Home drawn");
+        let d = s.dock.as_ref().expect("the dock");
+        let tile = d.tiles.iter().find(|t| t.app == held).expect("the held tile");
+        assert_eq!(d.reflow.carried(), Some(tile.key), "the held tile is the carried one");
+        let b = d.reflow.box_at(tile.key, shown(&kit)).expect("a box");
+        let card = home.dock_rect().expect("the card");
+        assert!((b.x + b.w / 2.0 - (over.0 - card.x as f32)).abs() < 1.5, "under the pointer across: {} for {}", b.x + b.w / 2.0, over.0 - card.x as f32);
+        assert!((b.y + b.h / 2.0 - (over.1 - card.y as f32 + home.dock.scroll_px())).abs() < 1.5, "and down");
+        assert!(d.reflow.in_flight() >= 1, "the tiles it passed glide");
+        // let go: the tile leaves the hand and settles into the place it was dropped on
+        point(&mut home, over, 0, 2400);
+        s.apply(&mut kit, &mut engine, &mut home, 2500).expect("Home drawn");
+        let d = s.dock.as_ref().expect("the dock");
+        assert_eq!(d.reflow.carried(), None);
+        let (sx, sy) = home.dock.slot(home.dock.index);
+        let tile = d.tiles.iter().find(|t| t.app == held).expect("the held tile");
+        assert_eq!(d.reflow.target(tile.key), Some(Frame::new(sx as f32, sy as f32, home.dock.tile as f32, home.dock.tile as f32)));
+        let b = d.reflow.box_at(tile.key, shown(&kit)).expect("a box");
+        assert!((b.x + b.w / 2.0 - (over.0 - card.x as f32)).abs() < 8.0, "it starts the settle from where the hand left it");
+        assert_ne!((sx, sy), rest);
         std::mem::forget(h);
     }
 

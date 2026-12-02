@@ -318,6 +318,8 @@ pub struct Home {
     pointer_armed: bool,
     /// What the press of a click landed on: the click is made when the same button is released over it.
     click_press: Option<(Id, u64)>,
+    /// A picked-up dock tile held by the pointer: where the button went down on the tile, from the tile's centre.
+    dock_drag: Option<(f32, f32)>,
     pub active: bool,
     /// The clip of the moving wallpaper is on the plane under Home and the hole is open: Home's own picture and scrim are away ([`WallVideo::up`]).
     pub wall_hole: bool,
@@ -440,6 +442,7 @@ impl Home {
             pointer_down: false,
             pointer_armed: false,
             click_press: None,
+            dock_drag: None,
             helper_up: false,
             dock: Dock::default(),
             focus: {
@@ -1722,6 +1725,7 @@ impl Home {
             Input::Pointer { .. } => {
                 self.pointer_down = false;
                 self.click_press = None;
+                self.dock_drag = None;
                 if let Some(ed) = &mut self.editor { ed.cancel_pointer(); }
             }
             _ => {}
@@ -1910,11 +1914,15 @@ impl Home {
             if self.dock.moving {
                 match (name, dir) {
                     ("ok", _) => {
+                        self.dock_drag = None;
                         if let Some(order) = self.dock.end_move() {
                             self.keep_apps(json!({"dockOrder": order}), out);
                         }
                     }
-                    ("back", _) => self.dock.cancel_move(),
+                    ("back", _) => {
+                        self.dock_drag = None;
+                        self.dock.cancel_move();
+                    }
                     (_, Some(d)) => {
                         let (dx, dy) = match d {
                             Dir::Left => (-1, 0),
@@ -3527,6 +3535,7 @@ impl Home {
             self.pointer_down = false;
             self.pointer_armed = false;
             self.click_press = None;
+            self.dock_drag = None;
             self.item_press = None;
             for (_, s) in &mut self.smarts {
                 s.cancel_press();
@@ -3576,6 +3585,20 @@ impl Home {
                 self.redraw(out);
                 return;
             }
+            // a picked-up tile: pressed on, it follows the pointer; a press anywhere else puts it down where it is
+            if self.layer == Layer::None && self.dock.moving {
+                let lifted = Id(DOCK_ID + self.dock.index as u32);
+                match self.focus.frame(lifted).filter(|f| x >= f.x && x < f.x + f.w && y >= f.y && y < f.y + f.h) {
+                    Some(f) => {
+                        // the hover cue would stay on the place it was taken from: it comes back with the next pointer move after the drop
+                        self.focus.pointer_gone();
+                        self.dock_drag = Some((x - (f.x + f.w / 2.0), y - (f.y + f.h / 2.0)));
+                    }
+                    None => self.action("ok", out),
+                }
+                self.redraw(out);
+                return;
+            }
             if let Some(id) = self.focus.hit(x, y).filter(|id| self.focus.is_live(*id)) {
                 self.focus.click(x, y);
                 self.click_press = Some((id, self.now));
@@ -3583,6 +3606,12 @@ impl Home {
             return;
         }
         if !self.pointer_down && was {
+            // the picked-up tile let go: it is put down where the pointer left it in the order
+            if self.dock_drag.take().is_some() {
+                self.action("ok", out);
+                self.redraw(out);
+                return;
+            }
             self.colour_held = None;
             let landed = self.click_press.take().map(|(id, _)| id);
             if let Some((wid, i, _, held)) = self.item_press.take() {
@@ -3649,6 +3678,10 @@ impl Home {
             self.colour_dragged(x, y, out);
             return;
         }
+        if self.pointer_down && self.dock_drag.is_some() {
+            self.dock_dragged(x, y, out);
+            return;
+        }
         let h = self.focus.hover(x, y, true);
         let mut moved = h.from != h.to;
         if self.layer == Layer::None {
@@ -3660,6 +3693,25 @@ impl Home {
         if moved {
             self.redraw(out);
         }
+    }
+
+    /// The pointer moved with a tile held: the tile takes the place under the pointer and the tiles between slide across, and it is drawn at the pointer.
+    fn dock_dragged(&mut self, x: f32, y: f32, out: &mut Vec<Effect>) {
+        if let Some(r) = self.dock_rect()
+            && let Some(j) = self.dock.hit(x - r.x as f32, y - r.y as f32)
+            && self.dock.swap_to(j)
+        {
+            self.register_dock();
+            self.focus.focus(Id(DOCK_ID + j as u32));
+        }
+        self.redraw(out);
+    }
+
+    /// Where the tile the pointer holds is drawn: its centre in the dock's grid, as the tiles' places are given; none while nothing is held.
+    pub fn dock_carry(&self) -> Option<(f32, f32)> {
+        let (gx, gy) = self.dock_drag.filter(|_| self.dock.moving)?;
+        let r = self.dock_rect()?;
+        Some((self.pointer_at.0 - gx - r.x as f32, self.pointer_at.1 - gy - r.y as f32 + self.dock.scroll_px()))
     }
 
     fn edit_outs(&mut self, outs: Vec<EditorOut>, out: &mut Vec<Effect>) {
@@ -5075,6 +5127,70 @@ mod tests {
         let out = press(&mut h, "ok", 4300);
         assert!(out.iter().any(|e| matches!(e, Effect::Write { path, text } if path == "theme/theme.json" && text.contains("dockOrder"))));
         assert!(!h.dock.moving);
+    }
+
+    fn tile_centre(h: &Home, i: usize) -> (f32, f32) {
+        let f = h.focus.frame(Id(DOCK_ID + i as u32)).expect("a registered tile");
+        (f.x + f.w / 2.0, f.y + f.h / 2.0)
+    }
+
+    fn pointer(h: &mut Home, (x, y): (f32, f32), buttons: u32, at: u64) -> Vec<Effect> {
+        h.update(&Input::Pointer { x, y, buttons, visible: true }, at)
+    }
+
+    #[test]
+    fn a_picked_up_tile_is_dragged_by_the_pointer_and_dropped_where_it_was_let_go() {
+        let mut h = home();
+        h.focus_dock_tile(1);
+        assert!(h.dock.begin_move());
+        let held = h.dock.ids()[1].clone();
+        let from = tile_centre(&h, 1);
+        let grab = (from.0 + 12.0, from.1 - 9.0);
+        pointer(&mut h, grab, 0, 2000);
+        pointer(&mut h, grab, 1, 2010);
+        assert!(h.dock.moving, "a press on the tile does not end the move");
+        let rect = h.dock_rect().unwrap();
+        assert_eq!(h.dock_carry(), Some((from.0 - rect.x as f32, from.1 - rect.y as f32 + h.dock.scroll_px())), "held where it stands, by the grip it was taken with");
+        // over the fourth place: the tile takes it and the three it passed close up behind
+        let over = tile_centre(&h, 3);
+        pointer(&mut h, (over.0 + 12.0, over.1 - 9.0), 1, 2050);
+        assert_eq!((h.dock.index, h.dock.ids()[3].as_str()), (3, held.as_str()));
+        assert_eq!(h.focus.current(), Some(Id(DOCK_ID + 3)), "the focus goes with it");
+        let carry = h.dock_carry().expect("held");
+        assert_eq!(carry.0, over.0 - rect.x as f32, "drawn under the pointer, not in its place");
+        // off the card: nothing changes
+        pointer(&mut h, (rect.x as f32 - 40.0, over.1), 1, 2060);
+        assert_eq!(h.dock.index, 3);
+        let out = pointer(&mut h, over, 0, 2100);
+        assert!(!h.dock.moving && h.dock_carry().is_none());
+        assert!(out.iter().any(|e| matches!(e, Effect::Write { path, text } if path == "theme/theme.json" && text.contains("dockOrder"))), "the order is saved");
+        assert_eq!(h.dock.ids()[3], held);
+    }
+
+    #[test]
+    fn a_press_beside_a_picked_up_tile_puts_it_down_and_back_while_it_is_held_puts_it_back() {
+        let mut h = home();
+        h.focus_dock_tile(1);
+        assert!(h.dock.begin_move());
+        let before = h.dock.ids();
+        let other = tile_centre(&h, 3);
+        pointer(&mut h, other, 0, 2000);
+        pointer(&mut h, other, 1, 2010);
+        assert!(!h.dock.moving, "the press put it down");
+        assert_eq!(h.dock.ids(), before, "where it stood, and the tile pressed was not opened");
+        pointer(&mut h, other, 0, 2020);
+        h.focus_dock_tile(1);
+        assert!(h.dock.begin_move());
+        let at = tile_centre(&h, 1);
+        pointer(&mut h, at, 0, 3000);
+        pointer(&mut h, at, 1, 3010);
+        let over = tile_centre(&h, 3);
+        pointer(&mut h, over, 1, 3050);
+        assert_eq!(h.dock.index, 3);
+        press(&mut h, "back", 3100);
+        assert_eq!((h.dock.ids(), h.dock.moving, h.dock_carry()), (before, false, None));
+        let out = pointer(&mut h, over, 0, 3200);
+        assert!(!out.iter().any(|e| matches!(e, Effect::Write { .. } | Effect::Luna { .. })), "the release after Back saves and opens nothing");
     }
 
     #[test]
