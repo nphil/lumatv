@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Smart home is the one Home widget for the house: a glass room row (All, then each room) above cards that scroll and fade under it; in All each card names its room. Cards put the icon at the side, fit long names by wrapping before shrinking, and show more when made wide or large (a brightness bar, colour swatches, a speed row, a thermostat's target, a sensor's trend or chart, a camera's picture), which the pointer can work directly. Each profile pins, orders, hides and sizes its own cards; the rest are sorted by what changed and what is used at that time of day. Holding OK on a card, or the Menu key, opens one pop-up per kind with Pin, Move (pinned cards, in all four directions) and Hide; long pop-ups scroll. The At home and Cameras widgets are retired: an existing one becomes a Smart home card in the same place. CH+ and CH− switch rooms.
+
+Settings tabs, choice rows and menu choices are a glass slider: a raised glass pill moving in a recessed tray, with no underline.
+
+Moving a dock tile glides: the other tiles slide aside, a second press redirects them, Back glides everything home, and the pointer can drag the lifted tile. Holding a dock tile opens a sheet (Open, Move, Hide, Rename, Uninstall for the owner). App names under focused dock tiles are a per-profile setting, off by default. A scrolled dock fades its top row instead of cutting it, and the profile pill's focus is as bright as the round buttons'.
+
 Picture tiles show focus as a zoom alone: dock and library icons and camera tiles lose their glow and lit plate, and a focused dock tile's name is a pill across its own tile, so it never covers a neighbour. Cards without a picture keep the lit glass, which the status bar's buttons and profile pill now share. Up and Down between Home's cards and the status bar go to the control over or under the card by its place on screen, in any arrangement of the bar. The All Apps tile can be moved like any other tile. The dashboard editor's selection ring matches its card from the first frame.
 
 Smart home cards show their room beside the icon, drop it from names that start with it, and wrap long names to two lines.
