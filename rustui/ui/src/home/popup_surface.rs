@@ -8,7 +8,7 @@
 use super::onhome::chart::{self, Colours, Plot};
 use super::onhome::colour::hsv_to_rgb;
 use super::onhome::{card, paint};
-use super::popup::{self, Layout, LIST_WINDOW, Row, Spec, State, Swatch};
+use super::popup::{self, Layout, LIST_WINDOW, Row, Spec, State, Swatch, Vis};
 use super::widgets::{Canvas, Words};
 use crate::kit::Kit;
 use crate::kit::button::{danger_ink, faded};
@@ -43,10 +43,12 @@ struct Said {
     align: Align,
     ink: Ink,
     text: String,
+    /// How much of the ink shows: less in a band that fades.
+    alpha: f32,
 }
 
 fn said(at: Frame, role: TypeRole, weight: Option<Weight>, align: Align, ink: Ink, text: &str) -> Said {
-    Said { at, role, weight, align, ink, text: text.to_owned() }
+    Said { at, role, weight, align, ink, text: text.to_owned(), alpha: 1.0 }
 }
 
 /// Every line the spec says, in the order the surface's block keeps them (the shape fixes the count).
@@ -61,6 +63,10 @@ fn lines_of(m: &super::onhome::layout::Metrics, spec: &Spec, lay: &Layout) -> Ve
     let cap = |f: Frame, text: &str, align: Align| said(rel(f), TypeRole::Caption, None, align, Ink::Quiet, text);
     let big_role = if m.scale <= 1.25 { TypeRole::Title } else { TypeRole::Body };
     for (row, at) in spec.rows.iter().zip(&lay.rows) {
+        if at.vis == Vis::Hidden {
+            continue;
+        }
+        let from = out.len();
         let ex = &at.extra;
         match row {
             Row::Power { .. } | Row::Ring { .. } | Row::Preview => {}
@@ -155,8 +161,51 @@ fn lines_of(m: &super::onhome::layout::Metrics, spec: &Spec, lay: &Layout) -> Ve
                 }
             }
         }
+        if at.vis == Vis::Fading {
+            fade_lines(&mut out, from, lay);
+        }
     }
     out
+}
+
+/// The lines of a row the view cuts: one that is not wholly in the view goes, one in a band that fades is that much fainter.
+fn fade_lines(out: &mut Vec<Said>, from: usize, lay: &Layout) {
+    let Some(v) = lay.view else { return };
+    let tail = out.split_off(from);
+    for mut s in tail {
+        let (top, bottom) = (lay.pane.y + s.at.y, lay.pane.y + s.at.y + s.at.h);
+        if top < v.y || bottom > v.bottom() {
+            continue;
+        }
+        let mid = (top + bottom) / 2.0;
+        if lay.bands.0 > 0.0 {
+            s.alpha = s.alpha.min(((mid - v.y) / lay.bands.0).clamp(0.0, 1.0));
+        }
+        if lay.bands.1 > 0.0 {
+            s.alpha = s.alpha.min(((v.bottom() - mid) / lay.bands.1).clamp(0.0, 1.0));
+        }
+        out.push(s);
+    }
+}
+
+/// Clears what a cut row painted outside the `view` and fades the bands at its edges, in the premultiplied pixels of the pane's picture.
+fn feather(canvas: &mut Canvas, view: Frame, bands: (f32, f32)) {
+    let stride = canvas.w as usize * 4;
+    for (y, row) in canvas.px.chunks_exact_mut(stride).enumerate() {
+        let mid = y as f32 + 0.5;
+        let mut k = if mid < view.y || mid > view.bottom() { 0.0 } else { 1.0_f32 };
+        if bands.0 > 0.0 {
+            k = k.min(((mid - view.y) / bands.0).clamp(0.0, 1.0));
+        }
+        if bands.1 > 0.0 {
+            k = k.min(((view.bottom() - mid) / bands.1).clamp(0.0, 1.0));
+        }
+        if k < 1.0 {
+            for v in row {
+                *v = (f32::from(*v) * k).round() as u8;
+            }
+        }
+    }
 }
 
 /// The colours a surface paints in, read from the theme once.
@@ -253,6 +302,8 @@ pub struct PopupSurface {
     ring: Option<(u32, Vec<u8>)>,
     pub layout: Layout,
     shape: String,
+    /// The row the body was asked to scroll from.
+    top: usize,
     drawn: Option<Look>,
     pal: Pal,
     z: i32,
@@ -262,6 +313,9 @@ pub struct PopupSurface {
 /// Where the lit pad goes: the control in front, a little over its edge so that it stands out of the row.
 fn pad_of(spec: &Spec, lay: &Layout, state: &State) -> Option<Frame> {
     let i = state.at(spec)?;
+    if lay.rows[i].vis != Vis::Whole {
+        return None;
+    }
     let (row, at) = (&spec.rows[i], &lay.rows[i]);
     let by = |f: Frame, n: f32| Frame::new(f.x - n, f.y - n, f.w + 2.0 * n, f.h + 2.0 * n);
     match row {
@@ -280,7 +334,7 @@ fn pad_of(spec: &Spec, lay: &Layout, state: &State) -> Option<Frame> {
 impl PopupSurface {
     pub fn new(kit: &mut Kit, spec: &Spec, state: &State, z: i32) -> std::io::Result<Self> {
         let m = card::metrics_of(kit);
-        let lay = popup::layout(&m, spec);
+        let lay = popup::layout(&m, spec, state.top);
         let c = kit.tokens.extra(kit.mode).scrim_hide;
         let scrim = kit.ui.scene.shape(1920, 1080, z, plate::solid(c, 0.0), Props::at(0.0, 0.0));
         let pane = kit.ui.scene.glass(lay.pane.w as u32, lay.pane.h as u32, z + 1, glass_of(kit, PaneKind::Sheet, lay.pane.h, false, false), Props::at(lay.pane.x, lay.pane.y));
@@ -290,14 +344,20 @@ impl PopupSurface {
         let lines = Self::styled(kit, &lines_of(&m, spec, &lay));
         let mut words = Words::new(kit, Frame::new(0.0, 0.0, lay.pane.w, lay.pane.h), z + 30, lines)?;
         words.set_props(Props::at(lay.pane.x, lay.pane.y));
-        let mut me = Self { _scrim: scrim, _pane: pane, pad: None, art, words, segments: Vec::new(), picture: None, ring: None, layout: lay, shape: spec.shape(), drawn: None, pal: Pal::of(kit), z, first: true };
+        let mut me = Self { _scrim: scrim, _pane: pane, pad: None, art, words, segments: Vec::new(), picture: None, ring: None, layout: lay, shape: spec.shape(), top: state.top, drawn: None, pal: Pal::of(kit), z, first: true };
         me.build_segments(kit, spec)?;
         me.update(kit, spec, state, None)?;
         Ok(me)
     }
 
     fn styled(kit: &mut Kit, said: &[Said]) -> Vec<(Frame, Style, String)> {
-        said.iter().map(|s| (s.at, role_style(kit, s.role, s.weight, Self::ink(kit, s.ink), s.align), s.text.clone())).collect()
+        said.iter().map(|s| (s.at, role_style(kit, s.role, s.weight, Self::tinted(kit, s), s.align), s.text.clone())).collect()
+    }
+
+    /// A line's ink, fainter in a band that fades.
+    fn tinted(kit: &Kit, s: &Said) -> Rgba {
+        let c = Self::ink(kit, s.ink);
+        if s.alpha < 1.0 { faded(c, s.alpha) } else { c }
     }
 
     fn ink(kit: &Kit, ink: Ink) -> Rgba {
@@ -309,14 +369,17 @@ impl PopupSurface {
         }
     }
 
-    /// Whether this is the surface of a spec of this shape.
-    pub fn is_for(&self, spec: &Spec) -> bool {
-        self.shape == spec.shape()
+    /// Whether this is the surface of a spec of this shape that scrolls from the same row.
+    pub fn is_for(&self, spec: &Spec, state: &State) -> bool {
+        self.shape == spec.shape() && self.top == state.top
     }
 
     fn build_segments(&mut self, kit: &mut Kit, spec: &Spec) -> std::io::Result<()> {
         let z = self.z + 10;
         for (i, row) in spec.rows.iter().enumerate() {
+            if self.layout.rows[i].vis != Vis::Whole {
+                continue;
+            }
             let (labels, tray): (&Vec<Label>, Frame) = match row {
                 Row::Segments { labels, .. } => (labels, Frame::new(self.layout.rows[i].parts[0].x, self.layout.rows[i].parts[0].y, self.layout.rows[i].frame.w, self.layout.rows[i].parts[0].h)),
                 Row::Bar { choice: Some(c), .. } => {
@@ -344,7 +407,7 @@ impl PopupSurface {
         let lay = self.layout.clone();
         // words
         let said = lines_of(&m, spec, &lay);
-        let changes: Vec<(usize, &str, Rgba)> = said.iter().enumerate().map(|(i, s)| (i, s.text.as_str(), Self::ink(kit, s.ink))).collect();
+        let changes: Vec<(usize, &str, Rgba)> = said.iter().enumerate().map(|(i, s)| (i, s.text.as_str(), Self::tinted(kit, s))).collect();
         self.words.set_many(kit, &changes);
         self.paint(kit, spec, state, &look, still.map(|s| s.0))?;
         self.glide(kit, spec, state)?;
@@ -400,6 +463,7 @@ impl PopupSurface {
         let rim = Rgba(pal.ink.0, pal.ink.1, pal.ink.2, 128);
         // icons first: painting borrows the art whole
         let mut icons: Vec<(Picture, i32, i32)> = Vec::new();
+        let mut body_icons: Vec<(Picture, i32, i32)> = Vec::new();
         let icon = |kit: &mut Kit, name: &str, side: u32, at: Frame, ink: Rgba, out: &mut Vec<(Picture, i32, i32)>| {
             if let Some(px) = kit.icons.draw(name, side, ink).or_else(|| crate::kit::glyph::render(name, side, ink)) {
                 out.push((Picture { width: side, height: side, rgba: px }, (at.x + (at.w - side as f32) / 2.0).round() as i32, (at.y + (at.h - side as f32) / 2.0).round() as i32));
@@ -409,6 +473,9 @@ impl PopupSurface {
         let tint = spec.head.tint.map(|t| paint::mix(pal.ground, t, 0.30));
         icon(kit, &spec.head.glyph, (head_icon.w * 0.5).round() as u32, head_icon, spec.head.tint.map_or(pal.ink, |t| straight(paint::mix(t, [pal.ink.0, pal.ink.1, pal.ink.2], 0.45))), &mut icons);
         for (row, at) in spec.rows.iter().zip(&lay.rows) {
+            if at.vis == Vis::Hidden {
+                continue;
+            }
             if let Row::Bar { buttons, .. } = row {
                 for (b, f) in buttons.iter().zip(&at.parts) {
                     let side = (f.h * 0.42).round() as u32;
@@ -419,7 +486,7 @@ impl PopupSurface {
             if let Row::Stepper { .. } = row {
                 for (k, name) in ["minus", "plus"].into_iter().enumerate() {
                     let f = rel(at.parts[k]);
-                    icon(kit, name, (f.w * 0.5).round() as u32, f, pal.ink, &mut icons);
+                    icon(kit, name, (f.w * 0.5).round() as u32, f, pal.ink, if at.scrolls { &mut body_icons } else { &mut icons });
                 }
             }
         }
@@ -437,9 +504,27 @@ impl PopupSurface {
             let px = self.art.pixels_mut();
             let mut canvas = Canvas { px, w, h };
             let front = look.focus;
-            // the tile of the header and the switch
-            canvas.rounded(head_icon, (head_icon.w * 0.28).round(), straight(tint.unwrap_or_else(|| paint::mix(pal.ground, [pal.ink.0, pal.ink.1, pal.ink.2], 0.10))));
-            for (i, (row, at)) in spec.rows.iter().zip(&lay.rows).enumerate() {
+            // the rows of a scrolling body go down first: what a cut row spills past the view is cleared and the bands faded before the header
+            // and the footer are drawn
+            let scrolled = lay.rows.iter().filter(|r| r.scrolls).count();
+            let order: Vec<usize> = (0..lay.rows.len()).filter(|&i| lay.rows[i].scrolls).chain((0..lay.rows.len()).filter(|&i| !lay.rows[i].scrolls)).collect();
+            let flush = |canvas: &mut Canvas| {
+                for (pic, x, y) in &body_icons {
+                    canvas.picture(pic, *x, *y, pic.width, pic.height);
+                }
+                if let Some(v) = lay.view {
+                    feather(canvas, rel(v), lay.bands);
+                }
+                canvas.rounded(head_icon, (head_icon.w * 0.28).round(), straight(tint.unwrap_or_else(|| paint::mix(pal.ground, [pal.ink.0, pal.ink.1, pal.ink.2], 0.10))));
+            };
+            for (n, &i) in order.iter().enumerate() {
+                if n == scrolled {
+                    flush(&mut canvas);
+                }
+                let (row, at) = (&spec.rows[i], &lay.rows[i]);
+                if at.vis == Vis::Hidden {
+                    continue;
+                }
                 let hovered = |cell: Option<usize>| look.hover == Some((i, cell));
                 match row {
                     Row::Power { on, .. } => {
@@ -591,6 +676,9 @@ impl PopupSurface {
                     Row::Segments { .. } | Row::Reading { .. } | Row::Facts(_) | Row::Note(_) => {}
                 }
             }
+            if scrolled >= order.len() {
+                flush(&mut canvas);
+            }
             for (pic, x, y) in &icons {
                 canvas.picture(pic, *x, *y, pic.width, pic.height);
             }
@@ -603,7 +691,7 @@ impl PopupSurface {
     /// The chart's or the timeline's picture, painted when its readings are not those it was painted for.
     fn paint_picture(&mut self, kit: &mut Kit, spec: &Spec) {
         let lay = &self.layout;
-        let found = spec.rows.iter().zip(&lay.rows).find(|(r, _)| matches!(r, Row::Chart(_) | Row::Timeline(_)));
+        let found = spec.rows.iter().zip(&lay.rows).find(|(r, a)| a.vis == Vis::Whole && matches!(r, Row::Chart(_) | Row::Timeline(_)));
         let Some((row, at)) = found else {
             self.picture = None;
             return;

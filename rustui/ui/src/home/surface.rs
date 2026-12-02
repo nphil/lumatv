@@ -1541,7 +1541,7 @@ impl HomeSurface {
         // the pop-up of a smart-home card: made when it opens and again when its rows change shape (a light that goes off loses its level)
         match home.popup_view().filter(|_| home.layer == Layer::OnHome) {
             Some((spec, state)) => {
-                if self.popup.as_ref().is_none_or(|p| !p.is_for(&spec)) {
+                if self.popup.as_ref().is_none_or(|p| !p.is_for(&spec, state)) {
                     self.popup = Some(super::popup_surface::PopupSurface::new(kit, &spec, state, Z_LAYERS + 40)?);
                 }
                 if let Some(p) = &mut self.popup {
@@ -2333,7 +2333,14 @@ mod tests {
                         }
                         let Some(p) = s.popup.as_ref() else { break };
                         let pane = p.layout.pane;
-                        assert!(pane.x >= 0.0 && pane.y >= 0.0 && pane.right() <= 1920.0 && pane.bottom() <= 1080.0, "{mode:?} {scale} {id}: {pane:?}");
+                        assert!(pane.x >= 0.0 && pane.y >= 54.0 && pane.right() <= 1920.0 && pane.bottom() <= 1080.0 - 54.0, "{mode:?} {scale} {id}: {pane:?}");
+                        // the normal text size never scrolls; a large one keeps the footer whole under a body that does
+                        assert!(scale > 1.0 || p.layout.view.is_none(), "{mode:?} {id}: scrolls at the normal size");
+                        let (spec, _) = home.popup_view().expect("the pop-up");
+                        if let Some(foot) = super::super::popup::footer_of(&spec) {
+                            let f = &p.layout.rows[foot];
+                            assert!(f.vis == super::super::popup::Vis::Whole && f.parts.iter().all(|b| b.y >= pane.y && b.bottom() <= pane.bottom()), "{mode:?} {scale} {id}: the footer is cut");
+                        }
                         let lint = s.lint(&mut kit, &home);
                         let bad: Vec<String> = lint.findings().iter().filter(|f| f.subject.starts_with("popup")).map(|f| format!("{f:?}")).collect();
                         assert!(bad.is_empty(), "{mode:?} at {scale} {id} turned {turned}: {}", bad.join("\n"));

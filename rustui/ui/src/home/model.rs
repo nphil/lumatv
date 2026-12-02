@@ -134,11 +134,12 @@ struct PopupData {
     foot: Option<super::onhome::popup::Foot>,
     hidden: Vec<super::onhome::smart::Hidden>,
     twelve: bool,
+    metrics: super::onhome::layout::Metrics,
 }
 
 impl PopupData {
     fn ctx(&self) -> super::onhome::popup::Ctx<'_> {
-        super::onhome::popup::Ctx { item: &self.item, tile: &self.tile, foot: self.foot.as_ref(), hidden: &self.hidden, twelve: self.twelve }
+        super::onhome::popup::Ctx { item: &self.item, tile: &self.tile, foot: self.foot.as_ref(), hidden: &self.hidden, twelve: self.twelve, m: self.metrics }
     }
 }
 
@@ -1683,9 +1684,8 @@ impl Home {
                 }
             }
             HISTORY_TAG => {
-                if let Some(p) = self.popup.as_mut()
-                    && p.arrived(status, data)
-                {
+                if self.popup.as_mut().is_some_and(|p| p.arrived(status, data)) {
+                    self.popup_do(|p, c, now| p.fit(c, now));
                     self.redraw(out);
                 }
             }
@@ -2506,6 +2506,7 @@ impl Home {
             foot: super::onhome::popup::foot_of(smart, id),
             hidden: if item.kind == super::onhome::items::Kind::Hidden { smart.hidden_list() } else { Vec::new() },
             twelve: self.theme.pointer("/clock/twelveHour").and_then(Value::as_bool) != Some(false),
+            metrics: self.onhome_metrics,
             item,
             tile,
         })
@@ -2564,9 +2565,8 @@ impl Home {
 
     /// A click on the open pop-up: a control does its one thing, a click beside it puts it away.
     fn popup_pressed(&mut self, x: f32, y: f32, out: &mut Vec<Effect>) {
-        let m = self.onhome_metrics;
         match self.popup_do(|p, c, now| {
-            let lay = p.layout(c, &m, now);
+            let lay = p.layout(c, now);
             p.press(c, &lay, x, y, now)
         }) {
             Some(next) => self.popup_next(next, out),
@@ -2577,9 +2577,9 @@ impl Home {
 
     /// The pointer moves over the pop-up: a track that is held follows it, else the hover moves.
     fn popup_moved(&mut self, x: f32, y: f32, out: &mut Vec<Effect>) {
-        let (m, down) = (self.onhome_metrics, self.pointer_down);
+        let down = self.pointer_down;
         let next = self.popup_do(|p, c, now| {
-            let lay = p.layout(c, &m, now);
+            let lay = p.layout(c, now);
             if down && p.state.holding() { Some(p.drag(c, &lay, x, y, now)) } else { p.hover(c, &lay, x, y, now).then_some(super::onhome::popup::Next::Nothing) }
         });
         if let Some(Some(next)) = next {
@@ -4490,8 +4490,8 @@ mod tests {
         h.update(&Input::Key { name: "ok".into(), down: true, repeat: false }, 3000);
         h.update(&Input::Tick, 3800);
         h.update(&Input::Key { name: "ok".into(), down: false, repeat: false }, 3850);
-        let (spec, _) = h.popup_view().expect("the pop-up");
-        let lay = super::super::popup::layout(&h.onhome_metrics, &spec);
+        let (spec, state) = h.popup_view().expect("the pop-up");
+        let lay = super::super::popup::layout(&h.onhome_metrics, &spec, state.top);
         let i = spec.rows.iter().position(|r| r.id() == Some("brightness")).expect("a brightness track");
         let track = lay.rows[i].parts[0];
         let at = |t: f32| (track.x + track.w * t, track.y + track.h / 2.0);
@@ -4642,8 +4642,8 @@ mod tests {
         let mut h = smart_home(json!([bedjet]));
         into_smart_card(&mut h);
         press(&mut h, "ok", 2100);
-        let (spec, _) = h.popup_view().expect("the pop-up");
-        let lay = super::super::popup::layout(&h.onhome_metrics, &spec);
+        let (spec, state) = h.popup_view().expect("the pop-up");
+        let lay = super::super::popup::layout(&h.onhome_metrics, &spec, state.top);
         let centre = |f: ui::geometry::Frame| (f.x + f.w / 2.0, f.y + f.h / 2.0);
         let set = spec.rows.iter().position(|r| matches!(r, Row::Stepper { .. })).expect("a stepper");
         let mode = spec.rows.iter().position(|r| matches!(r, Row::Segments { id, .. } if id == "mode")).expect("the modes");

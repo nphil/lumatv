@@ -38,6 +38,8 @@ pub struct Ctx<'a> {
     pub foot: Option<&'a Foot>,
     pub hidden: &'a [Hidden],
     pub twelve: bool,
+    /// The type and spacing at the person's text size, which the pop-up's layout is made for.
+    pub m: Metrics,
 }
 
 /// What an ask comes to, for the model to carry out.
@@ -143,6 +145,7 @@ pub fn open(ctx: &Ctx, asking: bool) -> Popup {
     let mut p = Popup { id: item.id.clone(), body, state: popup::State::default(), wheel: false, cursor: None, notice: None };
     let spec = p.spec(ctx, 0);
     p.state = popup::State::new(&spec);
+    p.state.reveal(&ctx.m, &spec);
     p
 }
 
@@ -490,9 +493,11 @@ impl Popup {
 
     // ---- what a key or the pointer does
 
-    fn fit(&mut self, ctx: &Ctx, now: u64) {
+    /// The rows have changed under the cursor: it stays on its row, and the body scrolls to keep that row whole in view.
+    pub fn fit(&mut self, ctx: &Ctx, now: u64) {
         let spec = self.spec(ctx, now);
         self.state.fit(&spec);
+        self.state.reveal(&ctx.m, &spec);
     }
 
     /// A key. Back takes away what is in front of the pop-up (the question, the wheel) before it takes the pop-up away.
@@ -558,8 +563,8 @@ impl Popup {
     }
 
     /// The geometry the pointer is hit against.
-    pub fn layout(&self, ctx: &Ctx, m: &Metrics, now: u64) -> popup::Layout {
-        popup::layout(m, &self.spec(ctx, now))
+    pub fn layout(&self, ctx: &Ctx, now: u64) -> popup::Layout {
+        popup::layout(&ctx.m, &self.spec(ctx, now), self.state.top)
     }
 
     fn apply(&mut self, ctx: &Ctx, ask: Ask, now: u64) -> Next {
@@ -762,7 +767,7 @@ mod tests {
     }
 
     fn ctx<'a>(item: &'a Item, tile: &'a Value, foot: Option<&'a Foot>) -> Ctx<'a> {
-        Ctx { item, tile, foot, hidden: &[], twelve: true }
+        Ctx { item, tile, foot, hidden: &[], twelve: true, m: Metrics::nominal(1.0) }
     }
 
     fn lock() -> Value {
@@ -799,7 +804,7 @@ mod tests {
         let f = foot(true);
         let c = ctx(&item, &tile, Some(&f));
         let mut p = open(&c, false);
-        let lay = p.layout(&c, &Metrics::nominal(1.0), 0);
+        let lay = p.layout(&c, 0);
         assert!(lay.pane.w > 0.0);
         let mut got = Vec::new();
         for ask in [Ask::Pick { id: "foot".into(), index: 0 }, Ask::Pick { id: "foot".into(), index: 1 }, Ask::Pick { id: "foot".into(), index: 2 }, Ask::Pick { id: "size".into(), index: 1 }, Ask::Pick { id: "size".into(), index: 2 }] {
@@ -904,7 +909,7 @@ mod tests {
         let mut item = item_of(&lock());
         item.kind = Kind::Hidden;
         let hidden = [Hidden { id: "light.a".into(), name: "Lamp".into(), room: "Hall".into() }, Hidden { id: "light.b".into(), name: "Desk".into(), room: "Study".into() }];
-        let c = Ctx { item: &item, tile: &tile, foot: None, hidden: &hidden, twelve: true };
+        let c = Ctx { item: &item, tile: &tile, foot: None, hidden: &hidden, twelve: true, m: Metrics::nominal(1.0) };
         let mut p = open(&c, false);
         let spec = p.spec(&c, 0);
         assert_eq!((spec.head.name.as_str(), ids(&spec)), ("Hidden", vec!["hidden".to_owned()]));

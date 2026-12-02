@@ -18,6 +18,13 @@ pub const SCREEN: (f32, f32) = (1920.0, 1080.0);
 const MARGIN: f32 = 54.0;
 /// The most entries of a list that show at once.
 pub const LIST_WINDOW: usize = 6;
+/// The least a chart's plot is high: as tall as it is at the normal text size, so that a large one scrolls instead of squeezing it.
+const CHART_MIN: f32 = 230.0;
+
+/// The height of the fade at an edge of a scrolling body that has more beyond it: a line of small type.
+fn band_of(m: &Metrics) -> f32 {
+    (m.caption * 1.2).round()
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Spec {
@@ -175,6 +182,11 @@ impl Row {
             _ => "action",
         }
     }
+
+    /// A row that is drawn whole or not at all where a scrolling body cuts it: it has layers of its own, not only shapes and words.
+    fn atomic(&self) -> bool {
+        matches!(self, Row::Segments { .. } | Row::Chart(_) | Row::Timeline(_) | Row::Preview | Row::Ring { .. } | Row::Bar { .. } | Row::List { .. })
+    }
 }
 
 impl Spec {
@@ -219,6 +231,8 @@ pub struct State {
     pub cursor: usize,
     /// The first entry of a list that shows.
     pub window: usize,
+    /// The first row of the body that shows when the body scrolls.
+    pub top: usize,
     held: Option<Held>,
     /// The row and the cell the pointer is over.
     pub hover: Option<(usize, Option<usize>)>,
@@ -252,6 +266,34 @@ impl State {
             }
             None => self.focus_row(spec, spec.main()),
         }
+    }
+
+    /// Scrolls the body, when it does, by whole rows so that the row in front is whole in the view. `top` is what the layout makes of it.
+    pub fn reveal(&mut self, m: &Metrics, spec: &Spec) {
+        let Some(i) = self.at(spec) else { return };
+        let mut lay = layout(m, spec, self.top);
+        self.top = lay.top;
+        if !lay.rows[i].scrolls || lay.rows[i].vis == Vis::Whole {
+            return;
+        }
+        if i < self.top {
+            // the lines of a reading or a note over a control come back with it
+            let mut j = i;
+            while j > 0 && !spec.rows[j - 1].focusable() && !matches!(spec.rows[j - 1], Row::Power { .. }) {
+                j -= 1;
+            }
+            self.top = layout(m, spec, j).top;
+            if layout(m, spec, self.top).rows[i].vis != Vis::Whole {
+                self.top = layout(m, spec, i).top;
+            }
+            return;
+        }
+        let mut t = self.top;
+        while lay.rows[i].vis != Vis::Whole && t < i {
+            t += 1;
+            lay = layout(m, spec, t);
+        }
+        self.top = lay.top;
     }
 
     fn neighbour(spec: &Spec, from: usize, dir: i32) -> Option<usize> {
@@ -392,6 +434,17 @@ pub struct RowAt {
     pub frame: Frame,
     pub parts: Vec<Frame>,
     pub extra: Vec<Frame>,
+    pub vis: Vis,
+    /// Whether the row is one of a body that scrolls (the header and the footer are not).
+    pub scrolls: bool,
+}
+/// How much of a row shows when the body scrolls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Vis {
+    Whole,
+    /// Cut by the edge of the body or in the band that fades there: only what is made of plain shapes and words is drawn.
+    Fading,
+    Hidden,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -402,6 +455,12 @@ pub struct Layout {
     pub line: Frame,
     pub rows: Vec<RowAt>,
     pub scale: f32,
+    /// The part of the pane the body's rows scroll in, when they do.
+    pub view: Option<Frame>,
+    /// The first row of the body that shows (the first of the body when it does not scroll).
+    pub top: usize,
+    /// The height of the band that fades at the top and at the foot of the view: nothing where there is no more beyond that edge.
+    pub bands: (f32, f32),
 }
 
 /// The height of a tray of the glass slider, as the kit makes it (its least is the pointer's target).
@@ -417,7 +476,7 @@ fn centred(f: Frame, w: f32, h: f32) -> Frame {
 fn flex_range(row: &Row, u: f32) -> (f32, f32) {
     match row {
         Row::Ring { .. } => ((150.0 * u).round(), (330.0 * u).round()),
-        Row::Chart(_) => ((70.0 * u).round(), (230.0 * u).round()),
+        Row::Chart(_) => (CHART_MIN, (230.0 * u).round().max(CHART_MIN)),
         _ => ((120.0 * u).round(), (340.0 * u).round()),
     }
 }
@@ -443,13 +502,24 @@ pub fn shown<'a>(m: &Metrics, title: &'a str) -> &'a str {
     if m.scale > 1.5 { "" } else { title }
 }
 
-/// The pane for a spec: at a large text setting a tall one is laid out again with less air so that it fits the screen.
-pub fn layout(m: &Metrics, spec: &Spec) -> Layout {
-    let l = lay_out(m, spec, false);
-    if l.pane.h <= SCREEN.1 - 2.0 * MARGIN { l } else { lay_out(m, spec, true) }
+/// The pane for a spec: at a large text setting a tall one is laid out again with less air, and one that still does not fit the screen keeps
+/// its header and footer and scrolls its body by whole rows from row `top`.
+pub fn layout(m: &Metrics, spec: &Spec, top: usize) -> Layout {
+    for tight in [false, true] {
+        let l = lay_out(m, spec, tight, None);
+        if l.pane.h <= SCREEN.1 - 2.0 * MARGIN {
+            return l;
+        }
+    }
+    lay_out(m, spec, true, Some(top))
 }
 
-fn lay_out(m: &Metrics, spec: &Spec, tight: bool) -> Layout {
+/// The footer: a last row of buttons behind a hairline stays where it is while the rows over it scroll.
+pub fn footer_of(spec: &Spec) -> Option<usize> {
+    spec.rows.len().checked_sub(1).filter(|&i| i > 0 && matches!(spec.rows[i], Row::Bar { rule: true, .. }))
+}
+
+fn lay_out(m: &Metrics, spec: &Spec, tight: bool, scroll: Option<usize>) -> Layout {
     let u = m.scale.clamp(1.0, 2.0);
     let width = (640.0 * u).round().min(1500.0);
     // the text grows with the setting, the room round it and the controls' own size only by a third of it, so that a large type still fits the screen
@@ -494,17 +564,29 @@ fn lay_out(m: &Metrics, spec: &Spec, tight: bool) -> Layout {
             Row::Ring { .. } | Row::Preview => 0.0,
         }
     };
-    let gaps = gap * spec.rows.iter().filter(|r| !matches!(r, Row::Power { .. })).count().saturating_sub(0) as f32;
+    let is_flex = |r: &Row| matches!(r, Row::Ring { .. } | Row::Chart(_) | Row::Preview);
+    let safe = SCREEN.1 - 2.0 * MARGIN;
+    let foot = footer_of(spec);
+    let body_ix: Vec<usize> = (0..spec.rows.len()).filter(|&i| !matches!(spec.rows[i], Row::Power { .. }) && Some(i) != foot).collect();
+    let gaps = gap * spec.rows.iter().filter(|r| !matches!(r, Row::Power { .. })).count() as f32;
     let fixed: f32 = spec.rows.iter().map(fixed_h).sum();
-    let flexing = spec.rows.iter().find(|r| matches!(r, Row::Ring { .. } | Row::Chart(_) | Row::Preview));
-    let room = SCREEN.1 - 2.0 * MARGIN - 2.0 * pad - head_h - gap - fixed - gaps;
+    let flexing = spec.rows.iter().find(|r| is_flex(r));
+    let foot_h = foot.map_or(0.0, |i| fixed_h(&spec.rows[i]));
+    // with a scroll the room is what lies between the header and the footer, less the band that fades under the rows that follow
+    let room = if scroll.is_some() {
+        let body_fixed: f32 = body_ix.iter().map(|&i| fixed_h(&spec.rows[i])).sum();
+        safe - 2.0 * pad - head_h - foot_h - gap * (1 + usize::from(foot.is_some())) as f32 - band_of(m) - body_fixed - gap * body_ix.len().saturating_sub(1) as f32
+    } else {
+        safe - 2.0 * pad - head_h - gap - fixed - gaps
+    };
     let flex = flexing.map_or(0.0, |r| {
         let (lo, hi) = flex_range(r, if tight { u * 0.6 } else { u });
         room.clamp(lo, hi)
     });
-    let body: f32 = spec.rows.iter().map(|r| fixed_h(r) + if matches!(r, Row::Ring { .. } | Row::Chart(_) | Row::Preview) { flex } else { 0.0 }).sum::<f32>() + gaps;
-    let height = (2.0 * pad + head_h + gap + body).ceil();
-    let pane = Frame::new(((SCREEN.0 - width) / 2.0).round(), (((SCREEN.1 - height) / 2.0).round()).max(MARGIN.min((SCREEN.1 - height).max(0.0))), width, height);
+    let height_of = |r: &Row| fixed_h(r) + if is_flex(r) { flex } else { 0.0 };
+    let body: f32 = spec.rows.iter().map(height_of).sum::<f32>() + gaps;
+    let height = if scroll.is_some() { safe } else { (2.0 * pad + head_h + gap + body).ceil() };
+    let pane = Frame::new(((SCREEN.0 - width) / 2.0).round(), if scroll.is_some() { MARGIN } else { (((SCREEN.1 - height) / 2.0).round()).max(MARGIN.min((SCREEN.1 - height).max(0.0))) }, width, height);
     let (x0, mut y) = (pane.x + pad, pane.y + pad);
     let head = Frame::new(x0, y, inner, head_h);
     let icon_f = Frame::new(x0, y + ((head_h - icon) / 2.0).round(), icon, icon);
@@ -515,11 +597,45 @@ fn lay_out(m: &Metrics, spec: &Spec, tight: bool) -> Layout {
     let name = Frame::new(x0 + icon + gap, ty, text_w, m.label);
     let line = Frame::new(x0 + icon + gap, ty + m.label + 4.0, text_w, m.caption);
     y += head_h + gap;
+    let mut cursor = y;
+    // a band of this height fades at an edge of the body that has more beyond it
+    let band = band_of(m);
+    let (mut view, mut top_shown, mut bands, mut starts) = (None, 0, (0.0, 0.0), Vec::new());
+    if let Some(want) = scroll {
+        let view_y = y;
+        let view_bottom = pane.bottom() - pad - if foot.is_some() { foot_h + gap } else { 0.0 };
+        let view_h = view_bottom - view_y;
+        let (mut at_c, mut acc) = (Vec::new(), 0.0);
+        for &i in &body_ix {
+            at_c.push(acc);
+            acc += height_of(&spec.rows[i]) + gap;
+        }
+        let total = (acc - gap).max(0.0);
+        let c = |k: usize| at_c.get(k).copied().unwrap_or(0.0);
+        let n = body_ix.len();
+        // the first row that can be at the top: the last that leaves nothing blank under the rows
+        let last = (0..n).find(|&k| total - c(k) + if k > 0 { band } else { 0.0 } <= view_h).unwrap_or(n.saturating_sub(1));
+        let k = body_ix.iter().position(|&i| i >= want).unwrap_or(n.saturating_sub(1)).min(last);
+        let ft = if k > 0 { band } else { 0.0 };
+        let fb = if ft + total - c(k) > view_h + 0.5 { band } else { 0.0 };
+        starts = vec![0.0; spec.rows.len()];
+        for (j, &i) in body_ix.iter().enumerate() {
+            starts[i] = view_y + ft + c(j) - c(k);
+        }
+        if let Some(i) = foot {
+            starts[i] = pane.bottom() - pad - foot_h;
+        }
+        view = Some(Frame::new(x0, view_y, inner, view_h));
+        top_shown = body_ix.get(k).copied().unwrap_or(0);
+        bands = (ft, fb);
+    }
+    let zone = (view.map_or(0.0, |v| v.y) + bands.0, view.map_or(0.0, |v| v.bottom()) - bands.1);
     let mut rows = Vec::new();
-    for row in &spec.rows {
-        let h = fixed_h(row) + if matches!(row, Row::Ring { .. } | Row::Chart(_) | Row::Preview) { flex } else { 0.0 };
+    for (idx, row) in spec.rows.iter().enumerate() {
+        let h = height_of(row);
+        let y = if scroll.is_some() { starts[idx] } else { cursor };
         let f = Frame::new(x0, y, inner, h);
-        let mut at = RowAt { frame: f, parts: Vec::new(), extra: Vec::new() };
+        let mut at = RowAt { frame: f, parts: Vec::new(), extra: Vec::new(), vis: Vis::Whole, scrolls: false };
         match row {
             Row::Power { .. } => {
                 at.frame = Frame::new(x0 + inner - switch_w, head.y + ((head_h - (44.0 * u).round()) / 2.0).round(), switch_w, (44.0 * u).round());
@@ -632,19 +748,32 @@ fn lay_out(m: &Metrics, spec: &Spec, tight: bool) -> Layout {
                 }
             }
         }
+        if let (Some(v), true) = (view, scroll.is_some() && Some(idx) != foot && !matches!(row, Row::Power { .. })) {
+            at.scrolls = true;
+            let (a, b) = (at.frame.y, at.frame.bottom());
+            at.vis = if b <= v.y || a >= v.bottom() {
+                Vis::Hidden
+            } else if a >= zone.0 - 0.5 && b <= zone.1 + 0.5 {
+                Vis::Whole
+            } else if row.atomic() {
+                Vis::Hidden
+            } else {
+                Vis::Fading
+            };
+        }
         if !matches!(row, Row::Power { .. }) {
-            y += h + gap;
+            cursor += h + gap;
         }
         rows.push(at);
     }
-    Layout { pane, icon: icon_f, name, line, rows, scale: u }
+    Layout { pane, icon: icon_f, name, line, rows, scale: u, view, top: top_shown, bands }
 }
 
 impl Layout {
     /// The row under (`x`, `y`) and the cell of it, when it has cells.
     pub fn hit(&self, spec: &Spec, x: f32, y: f32) -> Option<(usize, Option<usize>)> {
         for (i, (row, at)) in spec.rows.iter().zip(&self.rows).enumerate() {
-            if !row.focusable() {
+            if !row.focusable() || at.vis == Vis::Hidden || (at.scrolls && !self.view.is_some_and(|v| v.contains(x, y))) {
                 continue;
             }
             let cell = at.parts.iter().position(|p| p.contains(x, y));
@@ -791,22 +920,88 @@ mod tests {
             rows.push(Row::Segments { id: "range".into(), title: String::new(), labels: Label::words(&["1h".into(), "6h".into(), "24h".into(), "7d".into(), "30d".into()]), chosen: Some(2), on_move: true });
             rows.push(lamp().rows.pop().unwrap());
             let s = Spec { head: head(), rows, notice: None };
-            let l = layout(&m, &s);
+            let l = layout(&m, &s, 0);
             assert!(l.pane.x > 0.0 && l.pane.right() < 1920.0 && l.pane.y >= 0.0 && l.pane.bottom() <= 1080.0, "{scale}: {:?}", l.pane);
-            assert!(l.rows.iter().all(|r| r.frame.y >= l.pane.y && r.frame.bottom() <= l.pane.bottom() && r.frame.right() <= l.pane.right()), "{scale}: a row leaves the pane");
+            assert!(l.rows.iter().all(|r| r.vis == Vis::Hidden || (r.frame.y >= l.pane.y && r.frame.bottom() <= l.pane.bottom() && r.frame.right() <= l.pane.right())), "{scale}: a row leaves the pane");
             let foot = l.rows.last().unwrap();
             assert!(foot.parts.iter().all(|p| p.right() <= l.pane.right() && p.bottom() <= l.pane.bottom()), "{scale}: the footer fits");
             let mut st = State::new(&s);
-            let at = l.rows[3].parts[3];
-            assert_eq!(st.press(&s, &l, at.x + 2.0, at.y + 2.0), Some(Ask::Pick { id: "range".into(), index: 3 }), "{scale}");
+            let (row, id, cell) = if l.rows[3].vis == Vis::Whole { (3, "range", 3) } else { (4, "foot", 0) };
+            let at = l.rows[row].parts[cell];
+            assert_eq!(st.press(&s, &l, at.x + 2.0, at.y + 2.0), Some(Ask::Pick { id: id.into(), index: cell }), "{scale}");
             assert_eq!(st.press(&s, &l, 2.0, 2.0), Some(Ask::Close), "{scale}: a click outside");
         }
+    }
+
+    fn sensor(extra: usize) -> Spec {
+        let chart = Row::Chart(Chart { from: 0.0, to: 1.0, points: vec![(0.0, 1.0)], axis: Axis { lo: 0.0, hi: 2.0, ticks: vec![0.0, 1.0, 2.0] }, y_labels: vec![], x_labels: vec![], marks: vec![], cursor: None });
+        let mut rows = vec![Row::Reading { big: "21".into(), small: "Now".into() }, Row::Facts(vec![("Low".into(), "1".into()); 3]), chart];
+        rows.push(Row::Segments { id: "range".into(), title: String::new(), labels: Label::words(&["1h".into(), "6h".into(), "24h".into()]), chosen: Some(1), on_move: true });
+        rows.extend((0..extra).map(|i| act(&format!("more{i}"))));
+        rows.push(lamp().rows.pop().unwrap());
+        Spec { head: head(), rows, notice: None }
+    }
+
+    #[test]
+    fn the_colour_wheel_at_a_large_text_size_shows_its_ring_and_scrolls_to_the_swatches() {
+        let mut l = lamp();
+        let foot = l.rows.pop().unwrap();
+        let sw = l.rows.pop().unwrap();
+        let effect = Row::Segments { id: "effect".into(), title: "Effect".into(), labels: Label::words(&["a".into(), "b".into(), "c".into()]), chosen: None, on_move: false };
+        l.rows = vec![Row::Ring { id: "hue".into(), hue: 0.5, tint: [1, 2, 3] }, slider("sat"), slider("brightness"), slider("temperature"), sw, effect, foot];
+        let m = Metrics::nominal(2.0);
+        let top = layout(&m, &l, 0);
+        assert!(top.view.is_some() && top.rows[0].vis == Vis::Whole, "the ring is whole at the first control");
+        let mut st = State::new(&l);
+        for _ in 0..4 {
+            st.key(&l, "down");
+        }
+        st.reveal(&m, &l);
+        let at = layout(&m, &l, st.top);
+        assert_eq!(at.rows[4].vis, Vis::Whole, "the swatches the cursor is on are whole");
+    }
+
+    #[test]
+    fn a_chart_is_never_squeezed_below_its_height_at_the_normal_text_size() {
+        let plot = |scale: f32| layout(&Metrics::nominal(scale), &sensor(0), 0).rows[2].parts[0].h;
+        assert!(plot(2.0) >= plot(1.0), "{} against {}", plot(2.0), plot(1.0));
+    }
+
+    #[test]
+    fn a_body_that_does_not_fit_scrolls_by_rows_between_a_header_and_a_footer_that_stay_put() {
+        let m = Metrics::nominal(2.0);
+        let s = sensor(6);
+        let foot = footer_of(&s).expect("a footer");
+        let l0 = layout(&m, &s, 0);
+        assert!(l0.view.is_some() && l0.pane.y >= MARGIN && l0.pane.bottom() <= SCREEN.1 - MARGIN, "{:?}", l0.pane);
+        assert!(l0.bands.0 == 0.0 && l0.bands.1 > 0.0, "more below the first rows, nothing above: {:?}", l0.bands);
+        let last = foot - 1;
+        assert_eq!(l0.rows[last].vis, Vis::Hidden);
+        let at = l0.rows[last].parts[0];
+        assert_ne!(l0.hit(&s, at.x + 2.0, at.y + 2.0).map(|h| h.0), Some(last), "a row that is out of view takes no press");
+        let mut st = State::new(&s);
+        for _ in 0..14 {
+            st.key(&s, "down");
+            st.reveal(&m, &s);
+            let l = layout(&m, &s, st.top);
+            assert_eq!((l.name, l.rows[foot].frame), (l0.name, l0.rows[foot].frame), "the header and the footer stay put");
+            let i = st.at(&s).unwrap();
+            assert_eq!(l.rows[i].vis, Vis::Whole, "the row in front is whole in view");
+            assert!(l.rows[foot].parts.iter().all(|p| p.bottom() <= l.pane.bottom()), "the footer is whole");
+        }
+        assert!(st.top > 0 && layout(&m, &s, st.top).bands.0 > 0.0, "scrolled: more above");
+        for _ in 0..14 {
+            st.key(&s, "up");
+            st.reveal(&m, &s);
+            assert_eq!(layout(&m, &s, st.top).rows[st.at(&s).unwrap()].vis, Vis::Whole);
+        }
+        assert!(st.top <= 2, "back at the first control the body scrolls no further than its row");
     }
 
     #[test]
     fn a_track_is_held_and_follows_the_pointer_beyond_its_ends() {
         let s = lamp();
-        let l = layout(&Metrics::nominal(1.0), &s);
+        let l = layout(&Metrics::nominal(1.0), &s, 0);
         let t = l.rows[1].parts[0];
         let mut st = State::new(&s);
         assert_eq!(st.press(&s, &l, t.x + t.w / 2.0, t.y + 5.0), Some(Ask::Along { id: "brightness".into(), t: 0.5 }));
