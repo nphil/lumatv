@@ -155,6 +155,8 @@ pub struct SaverSurface {
     /// When the glide is to be looked at again: the end of the run, or the start of the glide while the black comes in.
     again: Option<u64>,
     carry: bool,
+    /// The count of changes of the glide's pace the run in the air was sent for.
+    pace: u32,
     sweep_at: u64,
     hands_at: u64,
     minute: u64,
@@ -190,7 +192,7 @@ fn fit(kit: &mut Kit, style: ui::components::Style, text: &str, max: f32) -> Str
 
 impl SaverSurface {
     pub fn new(z: i32) -> Self {
-        Self { z, built: None, plate: None, shown: false, reduced: false, last: None, flight: None, again: None, carry: false, sweep_at: 0, hands_at: 0, minute: 0, leaving_until: None }
+        Self { z, built: None, plate: None, shown: false, reduced: false, last: None, flight: None, again: None, carry: false, pace: 0, sweep_at: 0, hands_at: 0, minute: 0, leaving_until: None }
     }
 
     pub fn is_up(&self) -> bool {
@@ -466,9 +468,9 @@ impl SaverSurface {
         }
         match view.run {
             // a run is sent when the last one has ended (or there was none), and again when the panel takes the dim over or gives it back: the
-            // brightness it flies to changes with it. A layer is never set while it flies, which would cut the run short.
+            // brightness it flies to changes with it, and when the pace of the glide was changed (a hold of Up or Down). A layer is never set while it flies, which would cut the run short.
             Some(run) => {
-                if self.again.is_none_or(|t| now_ms >= t) || view.carry != self.carry {
+                if self.again.is_none_or(|t| now_ms >= t) || view.carry != self.carry || view.pace != self.pace {
                     let ms = u32::try_from(run.until.saturating_sub(now_ms)).unwrap_or(u32::MAX).max(1);
                     for (layer, at) in Self::each(b) {
                         layer.animate(lit((run.to.0 + at.0, run.to.1 + at.1), run.level), ms, Ease::Linear);
@@ -489,6 +491,7 @@ impl SaverSurface {
             }
         }
         self.carry = view.carry;
+        self.pace = view.pace;
         self.last = Some((view.pos, view.level));
         Ok(true)
     }
@@ -755,6 +758,25 @@ mod tests {
         s.tick(late + 1000);
         assert_eq!(s.layers(), 0, "nothing hidden is kept alive");
         assert!(s.due_at().is_none());
+    }
+
+    #[test]
+    fn a_held_up_sends_the_run_in_the_air_again_at_the_new_pace_and_a_tap_does_not_touch_it() {
+        let (_h, mut kit, mut saver, mut s) = rig(1.0);
+        let g = glance_of(0, false);
+        let key = |saver: &mut Saver, down: bool, now: u64| saver.update(&Input::Key { name: "up".into(), down, repeat: false }, now);
+        s.apply(&mut kit, &mut saver, &g, NOW).unwrap();
+        let t = NOW + u64::from(FADE_IN_MS);
+        s.apply(&mut kit, &mut saver, &g, t).unwrap();
+        let (sent, _) = s.flight.expect("a run is flying");
+        key(&mut saver, true, t + 100);
+        saver.update(&Input::Tick, t + 400);
+        s.apply(&mut kit, &mut saver, &g, t + 400).unwrap();
+        assert_eq!(s.flight.unwrap().0, sent, "pressed and not yet held: the run flies on");
+        saver.update(&Input::Tick, t + 800);
+        s.apply(&mut kit, &mut saver, &g, t + 800).unwrap();
+        let (again, run) = s.flight.unwrap();
+        assert!(again != sent && run.until > t + 800, "the hold changed the pace: a run at the new one is sent");
     }
 
     #[test]

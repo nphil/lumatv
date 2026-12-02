@@ -32,6 +32,15 @@ pub const CROSS_MS: f64 = 30_000.0;
 /// How often the block crosses the room up and down for each time it crosses it side to side: an irrational, so the path never closes on
 /// itself and in time covers the whole screen.
 pub const SLOPE: f64 = 0.618_033_988_749_895;
+/// The fastest and the slowest the glide goes, as the time to cross the block's own width, for the hold of Up and Down while the saver is up.
+pub const FASTEST_MS: f64 = 1500.0;
+pub const SLOWEST_MS: f64 = 120_000.0;
+/// The glide's pace as a multiple of the default, kept within these two.
+pub const PACE_MIN: f64 = CROSS_MS / SLOWEST_MS;
+pub const PACE_MAX: f64 = CROSS_MS / FASTEST_MS;
+/// A held Up or Down changes the pace by this factor every `STEP_MS`: twice in a second.
+pub const PACE_STEP: f64 = 1.189_207_115_002_721;
+pub const STEP_MS: u64 = 250;
 
 /// What the owner chose (`theme.screensaver`), read the way the QML does, with the shipped theme's numbers for what is missing.
 #[derive(Clone, Debug, PartialEq)]
@@ -49,6 +58,8 @@ pub struct Config {
     /// The weather, the saver's items and the notices around the clock.
     pub glance: bool,
     pub reduced: bool,
+    /// How long a key is held for the hold's meaning (`motion.holdMs`, Home's own).
+    pub hold_ms: u64,
 }
 
 fn num(v: Option<&Value>, default: f64) -> f64 {
@@ -70,6 +81,7 @@ impl Config {
             standby_ms: (num(s.get("standbyHours"), 4.0).clamp(0.0, 48.0) * 3_600_000.0) as u64,
             glance: flag("glance"),
             reduced,
+            hold_ms: theme.pointer("/motion/holdMs").and_then(Value::as_u64).unwrap_or(700).clamp(100, 5000),
         }
     }
 }
@@ -149,10 +161,17 @@ impl Glide {
         }
     }
 
+    /// This glide at `pace` times the pace of the default (a hold of Up or Down changes it).
+    pub fn paced(mut self, pace: f64) -> Glide {
+        self.speed = (self.speed.0 * pace, self.speed.1 * pace);
+        self
+    }
+
     /// The phase that carries on from where this glide is at `t_ms` on a new `screen` and `block` (the words changed, and so did the bounds
-    /// of what is drawn): the block keeps its way and its place, moved by `shift` (how far its corner moved in the picture) and kept inside.
-    pub fn phase_after(&self, t_ms: f64, screen: (f32, f32), block: (f32, f32), shift: (f32, f32)) -> (f32, f32) {
-        let next = Glide::new(screen, block, (0.0, 0.0));
+    /// of what is drawn) and at a new `pace`: the block keeps its way and its place, moved by `shift` (how far its corner moved in the
+    /// picture) and kept inside.
+    pub fn phase_after(&self, t_ms: f64, screen: (f32, f32), block: (f32, f32), shift: (f32, f32), pace: f64) -> (f32, f32) {
+        let next = Glide::new(screen, block, (0.0, 0.0)).paced(pace);
         let axis = |start: f64, v: f64, r: f64, shift: f64, r2: f64, v2: f64| -> f32 {
             if r2 <= 0.0 {
                 return 0.0;
@@ -301,7 +320,7 @@ mod tests {
             (p.0 > before.0, p.1 > before.1)
         };
         for (block, shift) in [((900.0, 600.0), (0.0, 0.0)), ((600.0, 400.0), (5.0, -3.0)), ((1800.0, 1000.0), (0.0, 40.0))] {
-            let n = Glide::new(screen, block, g.phase_after(t, screen, block, shift));
+            let n = Glide::new(screen, block, g.phase_after(t, screen, block, shift, 1.0));
             let r = room(screen, block);
             let want = ((before.0 + shift.0).clamp(0.0, r.0), (before.1 + shift.1).clamp(0.0, r.1));
             let p = n.at(t);

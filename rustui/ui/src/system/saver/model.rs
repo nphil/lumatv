@@ -21,6 +21,10 @@
 //! that music behind the saver is not cut. A paused player that keeps its decoder loaded counts as sound; an answer that does not come or
 //! is not a list is no information, and the countdown runs as if nothing sounded.
 //!
+//! **A hold of Up or Down** while it is up is not a key that wakes it: it changes the pace of the glide for as long as it is held (faster for
+//! Up, slower for Down), and the pace stays where it was left until the saver ends. A tap of either, and any other key, wakes it as always.
+//! The hold does not count as anything heard, so the standby countdown is not started again by it: a held key cannot keep the TV on all night.
+//!
 //! The block's own timeline is here too, so that it is a model and a test: the glide that bounces it off the screen's edges ([`look::Glide`])
 //! as one straight run at a time, and the dim.
 
@@ -48,6 +52,13 @@ pub const RETRY_SLOW_MS: u64 = 60_000;
 pub const POINTER_MOVE: f32 = 12.0;
 /// How often the dim is looked at (it changes in steps far smaller than this).
 pub const LOOK_MS: u64 = 5000;
+/// A hold that has not been heard of (no repeat) for this long, when repeats were coming, is taken as released (the remote slept, the focus
+/// went): the pace is kept and no more is changed.
+pub const LOST_MS: u64 = 2000;
+/// The longest a hold changes the pace for, from the press, whatever else.
+pub const HOLD_CAP_MS: u64 = 30_000;
+/// The pointer does not wake the saver while Up or Down is held and for this long after: a hand that holds the Magic Remote shakes it.
+pub const POINTER_QUIET_MS: u64 = 500;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Sub {
@@ -66,6 +77,29 @@ pub struct Run {
     pub level: f32,
 }
 
+/// Where an Up or Down held while the saver is up has got to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hold {
+    /// Down, and not yet for as long as a hold takes: released before that it is a tap, and wakes.
+    Pending,
+    /// A hold: the pace changes at `next`, and again every [`look::STEP_MS`].
+    Ramping { next: u64 },
+    /// A hold that no longer changes the pace (the cap, or no repeat for a while).
+    Spent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Held {
+    /// Up (faster) or Down (slower).
+    faster: bool,
+    since: u64,
+    /// The press, or the last repeat of it.
+    last: u64,
+    /// Whether the remote's repeats are coming (they are not on every remote).
+    repeats: bool,
+    state: Hold,
+}
+
 /// What the surface draws.
 #[derive(Clone, Debug, PartialEq)]
 pub struct View {
@@ -80,6 +114,8 @@ pub struct View {
     pub run: Option<Run>,
     /// The panel carries the dim, so the block is drawn at its first brightness.
     pub carry: bool,
+    /// Counts the changes of the glide's pace: a run in the air is sent again when it moves.
+    pub pace: u32,
     pub cap: f32,
     pub glance: bool,
     pub reduced: bool,
@@ -113,6 +149,12 @@ pub struct Saver {
     up_since: Option<u64>,
     /// Where on its path the block starts, as fractions of a cycle of each axis.
     phase: (f32, f32),
+    /// The glide's speed as a multiple of the default; Up and Down held change it, and it is the default again for each time up.
+    pace: f64,
+    pace_changes: u32,
+    held: Option<Held>,
+    /// The pointer does not wake the saver before this time (after a hold).
+    quiet_until: u64,
     rng: Rng,
     look_at: u64,
     standby_sent: bool,
@@ -169,6 +211,10 @@ impl Saver {
             last_refusal: String::new(),
             up_since: None,
             phase: (0.36, 0.58),
+            pace: 1.0,
+            pace_changes: 0,
+            held: None,
+            quiet_until: 0,
             rng: Rng::new(seed),
             look_at: 0,
             standby_sent: false,
@@ -202,7 +248,7 @@ impl Saver {
     pub fn set_geometry(&mut self, screen: (f32, f32), block: (f32, f32), shift: (f32, f32), now: u64) {
         if let Some(since) = self.up_since {
             let t = now.saturating_sub(since + u64::from(look::FADE_IN_MS)) as f64;
-            self.phase = look::Glide::new(self.screen, self.block, self.phase).phase_after(t, screen, block, shift);
+            self.phase = look::Glide::new(self.screen, self.block, self.phase).paced(self.pace).phase_after(t, screen, block, shift, self.pace);
         }
         self.screen = screen;
         self.block = block;
@@ -318,9 +364,12 @@ impl Saver {
                 }
             }
             Input::Luna { tag, payload } => self.heard(*tag, payload, now, &mut out),
-            Input::Key { down: true, .. } if self.up() => self.wake(now, &mut out),
+            Input::Key { name, down, repeat } if self.up() => self.key(name, *down, *repeat, now, &mut out),
             Input::Pointer { x, y, buttons, visible } if self.up() && *visible => {
-                if *buttons != 0 {
+                if self.held.is_some() || now < self.quiet_until {
+                    // a key of the hold is down: whatever the pointer does is the hand's that holds the remote; where it is now is where it stays
+                    self.pointer = Some((*x, *y));
+                } else if *buttons != 0 {
                     self.wake(now, &mut out);
                 } else {
                     match self.pointer {
@@ -350,6 +399,96 @@ impl Saver {
             out.push(Effect::Luna { tag: TAG_WAKE, uri: format!("{TVPOWER}/power/turnOnScreen"), payload: json!({}), subscribe: false });
         }
         out.push(Effect::Redraw);
+    }
+
+    /// A key while the saver is up. Up and Down are waited on: a tap wakes it when it is let go, a hold changes the pace of the glide and does
+    /// not wake it. Any other key wakes it at once, and so does the other of the two while one is down.
+    fn key(&mut self, name: &str, down: bool, repeat: bool, now: u64, out: &mut Vec<Effect>) {
+        let dir = match name {
+            "up" => Some(true),
+            "down" => Some(false),
+            _ => None,
+        };
+        // the repeat of the held key is news of it before anything else: a stalled clock does not make a held key look let go
+        if let (true, true, Some(d), Some(h)) = (down, repeat, dir, self.held.as_mut())
+            && d == h.faster
+        {
+            h.last = now;
+            h.repeats = true;
+        }
+        self.advance(now);
+        match (down, dir, self.held) {
+            (false, Some(d), Some(h)) if d == h.faster => {
+                self.held = None;
+                self.quiet_until = now + POINTER_QUIET_MS;
+                if h.state == Hold::Pending {
+                    self.wake(now, out);
+                }
+            }
+            (false, ..) => {}
+            (true, Some(d), Some(h)) if d == h.faster => {
+                // a repeat is the same press going on; a new press means that the release was lost
+                if !repeat {
+                    self.held = Some(Held { faster: d, since: now, last: now, repeats: false, state: Hold::Pending });
+                }
+            }
+            (true, Some(d), None) if !repeat => self.held = Some(Held { faster: d, since: now, last: now, repeats: false, state: Hold::Pending }),
+            (true, ..) => self.wake(now, out),
+        }
+    }
+
+    /// The hold's time passing: it begins when the key has been down for `holdMs`, changes the pace every [`look::STEP_MS`], and stops when
+    /// the cap is reached or the repeats stop coming (a release that was lost); in the second case the key is taken as let go.
+    fn advance(&mut self, now: u64) {
+        let Some(mut h) = self.held else { return };
+        let begin = h.since + self.cfg.hold_ms;
+        let lost_at = h.repeats.then_some(h.last + LOST_MS);
+        let end = lost_at.unwrap_or(u64::MAX).min(h.since + HOLD_CAP_MS);
+        if h.state == Hold::Pending && begin <= now.min(end) {
+            h.state = Hold::Ramping { next: begin };
+        }
+        if let Hold::Ramping { mut next } = h.state {
+            while next <= now.min(end) {
+                self.step_pace(h.faster, next);
+                next += look::STEP_MS;
+            }
+            h.state = if now >= end { Hold::Spent } else { Hold::Ramping { next } };
+        }
+        // let go in all but name: its repeats stopped, or the cap ran out on a remote that sends none to say it is still down
+        let capped = now >= h.since + HOLD_CAP_MS;
+        if lost_at.is_some_and(|l| now > l) || (capped && !h.repeats) {
+            self.held = None;
+            self.quiet_until = now + POINTER_QUIET_MS;
+        } else {
+            self.held = Some(h);
+        }
+    }
+
+    /// When the hold next wants the clock: its beginning, its next step, the cap, the repeats having stopped.
+    fn held_due(&self) -> Option<u64> {
+        let h = self.held?;
+        let own = match h.state {
+            Hold::Pending => Some(h.since + self.cfg.hold_ms),
+            Hold::Ramping { next } => Some(next.min(h.since + HOLD_CAP_MS)),
+            Hold::Spent => None,
+        };
+        let ends = if h.repeats { h.last + LOST_MS + 1 } else { h.since + HOLD_CAP_MS };
+        [own, Some(ends)].into_iter().flatten().min()
+    }
+
+    /// One step of the hold: the pace up or down by a fixed factor, kept between the fastest and the slowest, and the glide carried on from
+    /// where the block is at `at` and the way it goes (`Glide::phase_after`), so that it does not jump, stop or turn back.
+    fn step_pace(&mut self, faster: bool, at: u64) {
+        let next = (if faster { self.pace * look::PACE_STEP } else { self.pace / look::PACE_STEP }).clamp(look::PACE_MIN, look::PACE_MAX);
+        let Some(since) = self.up_since else { return };
+        if next == self.pace {
+            return;
+        }
+        let t = at.saturating_sub(since + u64::from(look::FADE_IN_MS)) as f64;
+        self.phase = look::Glide::new(self.screen, self.block, self.phase).paced(self.pace).phase_after(t, self.screen, self.block, (0.0, 0.0), next);
+        self.pace = next;
+        self.pace_changes = self.pace_changes.wrapping_add(1);
+        self.redraw = true;
     }
 
     /// The shell's own live view (the Cameras viewer, the camera pop-up) came up or went: the saver does not draw over it.
@@ -489,6 +628,7 @@ impl Saver {
             }
             self.open_vote(now, out);
         }
+        self.advance(now);
         let Some(since) = self.up_since else {
             return;
         };
@@ -527,10 +667,15 @@ impl Saver {
             self.sound_at = None;
             self.sound_poll_at = now;
             self.pointer = None;
+            self.pace = 1.0;
+            self.held = None;
+            self.quiet_until = 0;
             self.redraw = true;
         } else if !up && self.up_since.is_some() {
             self.up_since = None;
             self.pointer = None;
+            self.pace = 1.0;
+            self.held = None;
             self.redraw = true;
         }
         if self.redraw {
@@ -542,7 +687,7 @@ impl Saver {
     pub fn due_at(&self) -> Option<u64> {
         let mut due = self.retry_at;
         if self.up_since.is_some() {
-            due = [due, Some(self.look_at)].into_iter().flatten().min();
+            due = [due, Some(self.look_at), self.held_due()].into_iter().flatten().min();
             if self.standby_waits() {
                 if let Some(since) = self.up_since {
                     due = due.into_iter().chain([self.quiet_since(since) + self.cfg.standby_ms, self.sound_poll_at]).min();
@@ -555,14 +700,14 @@ impl Saver {
     pub fn view(&self, now: u64) -> View {
         let up_ms = self.up_since.map_or(0, |s| now.saturating_sub(s));
         let glide_at = self.up_since.map_or(0, |s| s + u64::from(look::FADE_IN_MS));
-        let glide = look::Glide::new(self.screen, self.block, self.phase);
+        let glide = look::Glide::new(self.screen, self.block, self.phase).paced(self.pace);
         let t = now.saturating_sub(glide_at) as f64;
         let level_at = |up_ms: u64| if self.panel_carry { 1.0 } else { look::level(&self.cfg, up_ms) };
         let run = self.up_since.filter(|_| now >= glide_at).and_then(|since| {
             let until = (glide_at + glide.next_turn(t)?.ceil() as u64).max(now + 1);
             Some(Run { from: glide.at(t), to: glide.at((until - glide_at) as f64), until, level: level_at(until - since) })
         });
-        View { up: self.up(), level: level_at(up_ms), pos: glide.at(t), glide_at, run, carry: self.panel_carry, cap: self.cfg.cap, glance: self.cfg.glance, reduced: self.cfg.reduced }
+        View { up: self.up(), level: level_at(up_ms), pos: glide.at(t), glide_at, run, carry: self.panel_carry, pace: self.pace_changes, cap: self.cfg.cap, glance: self.cfg.glance, reduced: self.cfg.reduced }
     }
 
     /// What the compositor is told: the saver is up (OLED care stands aside; the helper's rules read it), and a read of the vote for the gate.
@@ -1071,6 +1216,192 @@ mod tests {
         s.set_geometry((1920.0, 1080.0), (1800.0, 1000.0), (0.0, 0.0), t);
         let p = s.view(t).pos;
         assert!(p.0 >= 0.0 && p.0 + 1800.0 <= 1920.01 && p.1 >= 0.0 && p.1 + 1000.0 <= 1080.01, "{p:?}");
+    }
+
+    fn up_saver() -> Saver {
+        let mut s = saver();
+        home(&mut s, NOW);
+        s.update(&helper("screen", json!({"state": "Screen Saver"})), NOW);
+        assert!(s.up());
+        s
+    }
+
+    fn key(s: &mut Saver, name: &str, down: bool, repeat: bool, now: u64) -> Vec<Effect> {
+        s.update(&Input::Key { name: name.into(), down, repeat }, now)
+    }
+
+    /// `name` pressed at `t0` and held until `until`, as a remote does: no repeat for 450 ms, then one every 250 (they fall on the steps of the pace
+    /// from holdMs on, which are every 250 ms from 700). Returns the pace after each step, by time, and the largest jump of the block at one.
+    fn hold(s: &mut Saver, name: &str, t0: u64, until: u64) -> (Vec<(u64, f64)>, f32) {
+        assert!(luna_calls(&key(s, name, true, false, t0)).is_empty());
+        let mut paces = vec![(t0, s.pace)];
+        let mut jump = 0.0f32;
+        let mut t = t0 + 450;
+        while t <= until {
+            let before = s.view(t).pos;
+            key(s, name, true, true, t);
+            let after = s.view(t).pos;
+            jump = jump.max((after.0 - before.0).hypot(after.1 - before.1));
+            assert!(s.up(), "a held {name} does not wake it, at {t}");
+            if s.pace != paces.last().unwrap().1 {
+                paces.push((t, s.pace));
+            }
+            t += 250;
+        }
+        (paces, jump)
+    }
+
+    #[test]
+    fn a_tap_of_up_or_down_wakes_it_when_let_go_and_not_before() {
+        for name in ["up", "down"] {
+            let mut s = up_saver();
+            let fx = key(&mut s, name, true, false, NOW + 3000);
+            assert!(s.up() && luna_calls(&fx).is_empty(), "{name}: pressed, it waits to see what it is");
+            assert!(s.up(), "{name}: a repeat before holdMs is the same press");
+            key(&mut s, name, true, true, NOW + 3450);
+            assert!(s.up());
+            let fx = key(&mut s, name, false, false, NOW + 3500);
+            assert!(!s.up(), "{name}: let go before holdMs is a tap");
+            assert_eq!(luna_calls(&fx)[0].1, format!("{TVPOWER}/power/turnOnScreen"), "and the TV is asked as for any key");
+            assert_eq!(s.pace, 1.0);
+        }
+    }
+
+    #[test]
+    fn a_hold_is_found_on_the_clock_with_no_key_to_say_so_and_the_first_step_comes_at_holdms() {
+        let mut s = up_saver();
+        let t0 = NOW + 3000;
+        key(&mut s, "up", true, false, t0);
+        assert!(s.due_at().unwrap() <= t0 + 700);
+        let fx = s.update(&Input::Tick, t0 + 699);
+        assert!(s.pace == 1.0 && !fx.contains(&Effect::Redraw), "not before holdMs");
+        let fx = s.update(&Input::Tick, t0 + 700);
+        assert!(s.up() && fx.contains(&Effect::Redraw) && (s.pace - look::PACE_STEP).abs() < 1e-9, "{}", s.pace);
+        assert_eq!(s.pace_changes, 1);
+    }
+
+    #[test]
+    fn a_hold_of_up_speeds_the_glide_up_step_by_step_to_the_fastest_without_a_jump() {
+        let mut s = up_saver();
+        let t0 = NOW + 3000;
+        let (paces, jump) = hold(&mut s, "up", t0, t0 + 9000);
+        assert!(jump < 1.0, "the block is where it was across a step: {jump}");
+        assert_eq!(s.pace, look::PACE_MAX, "to the fastest, and no further");
+        assert!(paces.windows(2).all(|w| w[1].1 > w[0].1 && w[1].1 <= w[0].1 * look::PACE_STEP * 1.0001), "a fixed factor a step: {paces:?}");
+        assert!(look::CROSS_MS / s.pace >= look::FASTEST_MS - 0.001);
+        let v = s.view(t0 + 9000);
+        let run = v.run.expect("still gliding");
+        assert!(run.until > t0 + 9000 && run.to != run.from, "never stopped: {run:?}");
+        assert_eq!(v.pace, s.pace_changes, "the surface is told that the run it has in the air is old");
+    }
+
+    #[test]
+    fn a_hold_of_down_slows_the_glide_to_the_slowest_and_it_still_moves() {
+        let mut s = up_saver();
+        let t0 = NOW + 3000;
+        let (_, jump) = hold(&mut s, "down", t0, t0 + 12_000);
+        assert!(jump < 1.0, "{jump}");
+        assert_eq!(s.pace, look::PACE_MIN);
+        assert!(look::CROSS_MS / s.pace <= look::SLOWEST_MS + 0.001);
+        let (a, b) = (s.view(t0 + 12_000).pos, s.view(t0 + 13_000).pos);
+        assert!((b.0 - a.0).hypot(b.1 - a.1) > 0.05, "it goes on, a little: {a:?} {b:?}");
+        assert!(s.view(t0 + 13_000).run.is_some());
+    }
+
+    #[test]
+    fn let_go_the_pace_stays_until_the_saver_ends_a_further_hold_changes_it_and_the_next_saver_is_at_the_default() {
+        let mut s = up_saver();
+        let t0 = NOW + 3000;
+        hold(&mut s, "up", t0, t0 + 3000);
+        let kept = s.pace;
+        assert!(kept > 1.5);
+        let fx = key(&mut s, "up", false, false, t0 + 3100);
+        assert!(s.up() && luna_calls(&fx).is_empty(), "letting go of a hold is not a tap");
+        s.update(&Input::Tick, t0 + 10 * 60_000);
+        assert!(s.up() && s.pace == kept, "it stays as it was left");
+        hold(&mut s, "down", t0 + 20_000, t0 + 21_500);
+        assert!(s.pace < kept, "a further hold changes it again");
+        // another key wakes it, and a saver that comes up again is at the default
+        let fx = key(&mut s, "ok", true, false, t0 + 30_000);
+        assert!(!s.up() && !luna_calls(&fx).is_empty());
+        s.force(true, t0 + 40_000);
+        assert!(s.up() && s.pace == 1.0 && s.held.is_none());
+    }
+
+    #[test]
+    fn any_other_key_and_the_other_of_the_two_wake_it_even_while_one_is_down_and_a_repeat_nothing_waits_for_does_too() {
+        for other in ["ok", "left", "back", "down"] {
+            let mut s = up_saver();
+            key(&mut s, "up", true, false, NOW + 3000);
+            key(&mut s, other, true, false, NOW + 3100);
+            assert!(!s.up(), "{other} while up is down wakes it");
+        }
+        let mut s = up_saver();
+        key(&mut s, "ok", true, false, NOW + 3000);
+        assert!(!s.up(), "a key that is not up or down wakes it as it always did");
+        let mut s = up_saver();
+        key(&mut s, "up", true, true, NOW + 3000);
+        assert!(!s.up(), "a repeat of a press the saver did not see is a key like any");
+    }
+
+    #[test]
+    fn the_pointer_does_not_wake_it_while_up_or_down_is_held_or_for_half_a_second_after() {
+        let mut s = up_saver();
+        let ptr = |x, buttons| Input::Pointer { x, y: 300.0, buttons, visible: true };
+        s.update(&ptr(100.0, 0), NOW + 2000);
+        let t0 = NOW + 3000;
+        key(&mut s, "up", true, false, t0);
+        for (i, x) in [180.0, 400.0, 900.0].into_iter().enumerate() {
+            s.update(&ptr(x, if i == 2 { 1 } else { 0 }), t0 + 100 + 100 * i as u64);
+            assert!(s.up(), "a shaken remote while the key is down");
+        }
+        s.update(&Input::Tick, t0 + 800);
+        key(&mut s, "up", false, false, t0 + 900);
+        s.update(&ptr(1500.0, 0), t0 + 1200);
+        assert!(s.up(), "and for a moment after it is let go");
+        s.update(&ptr(1500.0, 0), t0 + 1500);
+        assert!(s.up(), "a pointer that has stayed put where the shaking left it does not wake it");
+        s.update(&ptr(1700.0, 0), t0 + 1600);
+        assert!(!s.up(), "one that moves afterwards does");
+    }
+
+    #[test]
+    fn a_hold_whose_release_is_lost_stops_changing_the_pace_when_the_repeats_stop_and_at_the_cap_on_a_remote_with_none() {
+        let mut s = up_saver();
+        let t0 = NOW + 3000;
+        key(&mut s, "up", true, false, t0);
+        key(&mut s, "up", true, true, t0 + 450);
+        key(&mut s, "up", true, true, t0 + 950);
+        s.update(&Input::Tick, t0 + 1000);
+        let at_last = s.pace;
+        assert!(at_last > 1.0);
+        let end = t0 + 950 + LOST_MS;
+        assert!(s.due_at().unwrap() <= end + 1);
+        s.update(&Input::Tick, end + 1);
+        let stopped = s.pace;
+        assert!(stopped >= at_last && stopped < look::PACE_MAX && s.held.is_none() && s.up(), "the ramp ran to where the repeats stopped, and ended: {stopped}");
+        s.update(&Input::Tick, end + 20_000);
+        assert_eq!(s.pace, stopped, "and the pace is kept");
+        // a remote that sends no repeats: it is held until the cap
+        let mut s = up_saver();
+        key(&mut s, "down", true, false, t0);
+        s.update(&Input::Tick, t0 + 20_000);
+        assert!(s.pace == look::PACE_MIN && s.held.is_some() && s.up());
+        s.update(&Input::Tick, t0 + HOLD_CAP_MS + 1);
+        assert!(s.held.is_none() && s.up() && s.pace == look::PACE_MIN, "let go in all but name at the cap");
+    }
+
+    #[test]
+    fn a_hold_does_not_start_the_standby_countdown_again() {
+        let mut s = Saver::new(Config::from_theme(&json!({"screensaver": {"standbyHours": 1}}), false), "c", 3);
+        home(&mut s, NOW);
+        for tag in TAG_SUB {
+            s.update(&Input::Luna { tag, payload: json!({"returnValue": true}) }, NOW);
+        }
+        s.update(&helper("screen", json!({"state": "Screen Saver"})), NOW);
+        hold(&mut s, "up", NOW + 3000, NOW + 8000);
+        let fx = s.update(&Input::Tick, NOW + 3_600_000);
+        assert_eq!(luna_calls(&fx).iter().filter(|c| c.0 == TAG_STANDBY).count(), 1, "standby comes an hour after the saver came up, hold or no");
     }
 
     /// Home in front with the vote on its way: a saver that takes the screen over Home when tvpower asks.
