@@ -435,6 +435,7 @@ impl Shell {
     /// After a frame: the focusables that have come to rest give their lift track back (`now_ns` on the engine's clock).
     pub fn tidy(&mut self, now_ns: u64) {
         self.engine.flow.tidy(now_ns);
+        self.home_surface.tidy();
     }
 
     /// The module's directory (`<module>/icons/lucide` are the kit's icons) and the data directory (`theme/theme.json` is written

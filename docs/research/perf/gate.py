@@ -412,6 +412,15 @@ SURFACES = [
              'DOWNx2@0.15 UPx2@0.15 UPx6@0.12',
      'close': '@home-widgets-close', 'settle_s': 0.6, 'close_settle_s': 0.5,
      'thresholds': {'burst_end_ms': None}},
+    # `dock-move`: a dock tile picked up (a long OK opens its menu, Down and OK pick "Move on the dock") and moved with taps, a held key and a row down
+    # and up, then put back by Back: every tile glides to its new place at each step and the Back glides them all home. The order is left as it was.
+    # The only OKs are the two that pick the tile up; none launches an app (the long OK's release is not an OK to Home).
+    {'name': 'dock-move', 'default': False, 'transition': False,
+     'prep': HOME_TOP,
+     'open': '@dock-move-open RIGHTx3@0.12 LEFTx3@0.12 DOWN s0.15 DOWN s0.15 RIGHT s0.15 RIGHT s0.15 DOWN s0.15 OK:800 s0.4 DOWN s0.2 OK s0.6 '
+             'RIGHTx3@0.12 s0.4 RIGHT:700 s0.4 DOWN s0.3 UP s0.3 LEFTx4@0.06 s0.4 BACK s0.6',
+     'close': '@dock-move-close', 'settle_s': 0.6, 'close_settle_s': 0.5,
+     'thresholds': {'burst_end_ms': None}},
     # `weather-day`: the weather card from Home's top (Down to the clock's row, Right to the card): OK enters it, OK opens Today's by-time view, Back
     # closes it, Down x3 and OK open a day further on, Back, Back leaves the card. Each open and close is a morph of the card drawn in the window.
     {'name': 'weather-day', 'default': False, 'transition': False,

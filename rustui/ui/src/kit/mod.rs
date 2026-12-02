@@ -19,6 +19,7 @@ pub mod motion;
 pub mod pane;
 pub mod picture;
 pub mod pointer;
+pub mod reflow;
 pub mod screen;
 pub mod segmented;
 #[cfg(test)]

@@ -83,7 +83,7 @@ CHECKS = ["firmware", "homeheld", "volume", "x1", "netflix", "hdmi", "apps", "ke
 # The surface frame gate (docs/research/perf/gate.py) under LumaTV's compositor: LumaTV's own surfaces, drawn by the shell client. A regular round
 # runs the quick set (--frames-quick): the original four and the walks that press nothing but the D-pad on Home, Settings and the library. The
 # The full set also starts apps and changes the app switcher and transitions settings temporarily.
-FRAMES_SURFACES_QUICK = "home-dpad,quick,picker,toast,format,settings-scroll,apps-grid,home-widgets"
+FRAMES_SURFACES_QUICK = "home-dpad,quick,picker,toast,format,settings-scroll,apps-grid,home-widgets,dock-move"
 FRAMES_SURFACES = FRAMES_SURFACES_QUICK + ",switcher,transitions-netflix,transitions-settings,keyboard"
 FRAMES_QUICK_SESSION_MINUTES = 30
 FRAMES_SESSION_MINUTES = 60

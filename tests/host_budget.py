@@ -68,7 +68,7 @@ FRAME = re.compile(r"^\[frame\] (\d+) at (\d+) ms: damage (\d+) px, drew (\d+) p
 DETAIL = re.compile(r"^\[frame\] \d+ at (\d+) ms: .*? layers (\d+) culled \d+ cpu (\d+) us.*? ui (\d+) us place (\d+) us plan (\d+) us draw (\d+) us damage (\d+) us step (\d+) us finish (\d+) us scope (\d+) us x(\d+) "
                     r"calls (\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+) why (\S+) scene (\d+)", re.M)
 DETAIL_FIELDS = ('ms', 'layers', 'cpu', 'ui', 'place', 'plan', 'draw', 'damage', 'step', 'finish', 'scope', 'scopes', 'draws', 'uniforms', 'programs', 'binds', 'states', 'skipped')
-SURFACES = ['quick', 'picker', 'settings-scroll', 'settings-pages', 'home-widgets', 'home-dpad', 'apps-grid', 'toast', 'onhome', 'guide', 'banner', 'camera-popup', 'weather-zoom', 'sky', 'idle']
+SURFACES = ['quick', 'picker', 'settings-scroll', 'settings-pages', 'home-widgets', 'home-dpad', 'dock-move', 'apps-grid', 'toast', 'onhome', 'guide', 'banner', 'camera-popup', 'weather-zoom', 'sky', 'idle']
 #: Home at rest with the sky moving: the surfaces `--frames` explains frame by frame
 AT_REST = ('sky', 'idle')
 #: when a walk starts: Home has drawn its feeds and rests
@@ -545,6 +545,45 @@ def walk_of(surface):
         w.mark('up to the status bar')
         w.kb('up', 6, 120)
         w.wait(600)
+    elif surface == 'dock-move':
+        # HOME_TOP, down to the dock (`home-widgets`' route), a dock tile picked up by a long OK and the menu's "Move on the dock" (the second row), moved
+        # right with taps and a held key, down a row, back up and left, then put back by Back: every tile glides to its new place at each step, and the
+        # last Back glides them all home. Nothing is launched and the dock's order is left as it was.
+        w.at = START_MS - 2000
+        w.kb('up', 8, 100)
+        w.kb('left', 6, 60)
+        w.at = START_MS
+        w.kb('right', 3, 120)
+        w.kb('left', 3, 120)
+        w.kb('down', 2, 150)
+        w.kb('right', 2, 150)
+        w.kb('down', 1, 300)
+        w.mark('pick up')
+        w.key('ok')
+        w.wait(800)
+        w.key('ok', 'up')
+        w.wait(400)
+        w.kb('down', 1, 200)
+        w.press('ok')
+        w.wait(600)
+        w.mark('taps right')
+        w.kb('right', 3, 120)
+        w.wait(500)
+        w.mark('held right')
+        w.hold('right', 900)
+        w.wait(500)
+        w.mark('down and up a row')
+        w.kb('down', 1, 120)
+        w.wait(400)
+        w.kb('up', 1, 120)
+        w.wait(400)
+        w.mark('left')
+        w.kb('left', 4, 60)
+        w.wait(500)
+        w.mark('back')
+        w.kb('back', 1, 100)
+        w.wait(1000)
+        w.mark('end')
     elif surface == 'heap':
         # `tests/heap_audit.py`: Home at rest, then Settings opened and closed and the apps grid opened and closed twice, the heap read at each rest
         # (`--eval heap-LABEL` of a `--features heap-audit` build; any other build prints its state instead)

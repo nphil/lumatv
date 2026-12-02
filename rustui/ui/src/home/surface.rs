@@ -15,6 +15,7 @@ use super::wallpaper::{self, WallpaperSurface};
 use super::onhome::card::{Glassy, item_glass};
 use super::widgets::{Content, PAD_SIDE, PAD_TOP, Pictures};
 use crate::kit::flow::Lifted;
+use crate::kit::reflow::Reflow;
 use crate::kit::icon::crisp_origin;
 use crate::kit::vector_icon;
 use crate::kit::mend::Mend;
@@ -72,6 +73,10 @@ struct BarDate {
 
 /// How far a focused dock tile rises as it zooms (px); the name pill is placed against the tile's lifted bounds.
 const DOCK_RISE: f32 = 6.0;
+
+/// How many dock tiles may glide at once: a move down a row of 12 columns shifts 12 tiles and carries the picked-up one. Each glide takes two
+/// of the compositor's 64 motion tracks and a group, so 14 take 28 tracks.
+const DOCK_GLIDES: usize = 14;
 
 /// The scale a dock tile lifts to: `scale`, nudged so the lifted tile is an even number of pixels wider than at rest. Its edges, which
 /// grow about the tile's centre, then fall on whole pixels (120 px at 1.12 is 134.4 px, edges at -7.2; 134 px has them at -7).
@@ -291,7 +296,8 @@ struct Tile {
     /// The Apps tile's own look (a pane of the theme's glass and a dot-grid glyph in its accent) in place of a picture.
     apps_mark: Option<AppsMark>,
     app: String,
-    slot: (i32, i32),
+    /// Names the tile to [`DockSurface::reflow`]: the tile's own, kept when its app moves along the order (its [`Id`] is its place).
+    key: u32,
 }
 
 /// The Apps tile: frosted theme glass with a 3 by 3 dot grid on it, restyled when the glass or the accent changes (a theme change, the focus).
@@ -340,6 +346,9 @@ struct DockSurface {
     key: Option<(u64, usize, i32)>,
     /// The pictures of the tiles let go while Home was hidden or squeezed, for the tiles made again when it shows.
     arts: Vec<IconArt>,
+    /// Glides the tiles to their places when the order, the columns or the apps change; each tile's holder hangs under the grid.
+    reflow: Reflow,
+    next_key: u32,
 }
 
 pub struct HomeSurface {
@@ -474,6 +483,7 @@ impl HomeSurface {
         d.key = None;
         for mut t in d.tiles.drain(..) {
             engine.flow.drop_lift(t.id);
+            d.reflow.remove(t.key);
             d.arts.extend(t.art.take());
         }
     }
@@ -541,6 +551,13 @@ impl HomeSurface {
 
     fn now_ns() -> u64 {
         ui::scene::monotonic_ns()
+    }
+
+    /// After a frame: the dock's tiles that have landed hang under their grid again and give their tracks back.
+    pub fn tidy(&mut self) {
+        if let Some(d) = &mut self.dock {
+            d.reflow.tidy();
+        }
     }
 
     /// Draws Home as the model has it. Returns whether something of Home is on screen.
@@ -787,7 +804,7 @@ impl HomeSurface {
         })?;
         let _ = radius;
         engine.flow.scroller(&kit.ui.scene, model::DOCK, &grid, GroupPose::IDENTITY, false, 4000.0).map_err(other)?;
-        Ok(DockSurface { lift, frame, viewport, grid, fade, tiles: Vec::new(), pill, pill_text, pill_for: None, cols: home.dock.cols(), scroll: 0.0, key: None, arts: Vec::new() })
+        Ok(DockSurface { lift, frame, viewport, grid, fade, tiles: Vec::new(), pill, pill_text, pill_for: None, cols: home.dock.cols(), scroll: 0.0, key: None, arts: Vec::new(), reflow: Reflow::new(&scene, engine.flow.spec, DOCK_GLIDES), next_key: 0 })
     }
 
     /// The tiles, made again when the dock's list changes, and after a shed ([`HomeSurface::set_shed`]) from the pictures kept for them: a
@@ -820,6 +837,7 @@ impl HomeSurface {
             .collect();
         for mut t in old.into_iter().flatten() {
             engine.flow.drop_lift(t.id);
+            d.reflow.remove(t.key);
             d.arts.extend(t.art.take());
         }
         for (i, c) in carried.iter_mut().enumerate() {
@@ -835,24 +853,27 @@ impl HomeSurface {
         // the icon's padding grows with the tile, from the theme's own figure at the legacy tile
         let inset = (home.theme.pointer("/tiles/inset").and_then(Value::as_f64).unwrap_or(19.0) as f32 * home.dock.scale()).round();
         let mut failed = None;
+        let mut glides = Vec::new();
         for (i, p) in home.dock.points.iter().enumerate() {
             let id = Id(model::DOCK_ID + i as u32);
             let (sx, sy) = home.dock.slot(i);
-            let rest = GroupPose { x: sx as f32, y: sy as f32, pivot_x: tile / 2.0, pivot_y: tile / 2.0, ..GroupPose::IDENTITY };
-            // a tile that was already made for this app moves to its slot
+            // the tile hangs under its holder, which stands at the tile's centre and is what glides: the tile's own pose is only the lift's
+            let rest = GroupPose { x: -tile / 2.0, y: -tile / 2.0, pivot_x: tile / 2.0, pivot_y: tile / 2.0, ..GroupPose::IDENTITY };
+            let slot_box = Frame::new(sx as f32, sy as f32, tile, tile);
+            // a tile that was already made for this app glides to its slot
             if let Some((mut t, held)) = carried[i].take() {
                 if let Some(l) = held {
                     // the lift keeps the app's group: it is given the tile's new name
                     engine.flow.lift(id, l);
                 }
                 t.id = id;
-                t.slot = (sx, sy);
-                let _ = engine.flow.place(id, rest);
+                glides.push((t.key, slot_box));
                 d.tiles.push(t);
                 continue;
             }
             let other = |e: ui::error::UiError| std::io::Error::other(format!("{e}"));
-            let group = match kit.ui.scene.group(Some(d.grid.id()), rest) {
+            let made = kit.ui.scene.group(Some(d.grid.id()), GroupPose::IDENTITY).and_then(|holder| Ok((kit.ui.scene.group(Some(holder.id()), rest)?, holder)));
+            let (group, holder) = match made {
                 Ok(g) => g,
                 Err(e) => {
                     failed = Some(other(e));
@@ -908,7 +929,10 @@ impl HomeSurface {
                 }
             };
             engine.flow.lift(id, Lifted { group, rest, scale: lift, rise: DOCK_RISE, lit: None });
-            d.tiles.push(Tile { id, plate: plate_layer, icon, lifted_icon: None, art, apps_mark, app: p.id.clone(), slot: (sx, sy) });
+            let key = d.next_key;
+            d.next_key += 1;
+            d.reflow.add(key, holder, Some(d.grid.id()), slot_box);
+            d.tiles.push(Tile { id, plate: plate_layer, icon, lifted_icon: None, art, apps_mark, app: p.id.clone(), key });
         }
         // tiles left over when the list could not be made whole: a tile that kept its key lets it go with it
         for (i, c) in carried.into_iter().enumerate() {
@@ -916,6 +940,7 @@ impl HomeSurface {
                 if t.id == Id(model::DOCK_ID + i as u32) {
                     engine.flow.drop_lift(t.id);
                 }
+                d.reflow.remove(t.key);
                 d.arts.extend(t.art.take());
             }
         }
@@ -924,6 +949,7 @@ impl HomeSurface {
             return Err(e);
         }
         d.arts.clear();
+        d.reflow.retarget(&glides);
         d.key = key;
         Ok(())
     }
@@ -1263,6 +1289,7 @@ impl HomeSurface {
     // ---- the dock's rows and name pill
     fn update_dock(&mut self, kit: &mut Kit, engine: &mut Engine, home: &Home, now_ns: u64) {
         let Some(d) = &mut self.dock else { return };
+        d.reflow.spec = engine.flow.spec;
         let scroll = home.dock.scroll_px();
         if scroll != d.scroll {
             d.scroll = scroll;
@@ -1271,12 +1298,6 @@ impl HomeSurface {
         let focused = home.focus.current().and_then(|id| id.0.checked_sub(model::DOCK_ID).filter(|i| *i < model::DOCK_MAX).map(|i| i as usize));
         let scene = kit.ui.scene.clone();
         for (i, t) in d.tiles.iter_mut().enumerate() {
-            let (sx, sy) = home.dock.slot(i);
-            if t.slot != (sx, sy) {
-                t.slot = (sx, sy);
-                let rest = GroupPose { x: sx as f32, y: sy as f32, pivot_x: home.dock.tile as f32 / 2.0, pivot_y: home.dock.tile as f32 / 2.0, ..GroupPose::IDENTITY };
-                let _ = engine.flow.place(t.id, rest);
-            }
             if let Some(m) = &mut t.apps_mark {
                 let look = AppsMark::look(kit, home.dock.tile as f32, focused == Some(i) && home.layer == Layer::None, self.over_video);
                 m.paint(kit, look);
@@ -3089,7 +3110,8 @@ mod tests {
             let apps: Vec<&str> = d.tiles.iter().map(|t| t.app.as_str()).collect();
             assert_eq!(apps, home.dock.ids().iter().map(String::as_str).collect::<Vec<_>>(), "one tile per app, in the dock's order");
             for (i, t) in d.tiles.iter().enumerate() {
-                assert_eq!((t.id, t.slot), (Id(model::DOCK_ID + i as u32), home.dock.slot(i)), "{}: tile {i} sits in slot {i}", t.app);
+                let (sx, sy) = home.dock.slot(i);
+                assert_eq!((t.id, d.reflow.target(t.key)), (Id(model::DOCK_ID + i as u32), Some(Frame::new(sx as f32, sy as f32, home.dock.tile as f32, home.dock.tile as f32))), "{}: tile {i} goes to slot {i}", t.app);
                 assert!(engine.flow.has(t.id), "{}: its lift is kept, so it is drawn", t.app);
             }
             for i in d.tiles.len() as u32..model::DOCK_MAX {
@@ -3109,6 +3131,66 @@ mod tests {
         // they come back
         home.update(&Input::Fetched { tag: model::THEME_TAG, status: 200, data: json!({}) }, 2600);
         check(&mut s, &mut home, &mut engine, &mut kit, 2700);
+        std::mem::forget(h);
+    }
+
+    /// A tile picked up and moved along the dock keeps its lift from one place to the next, glides to the place it is moved to from the one it stood in,
+    /// and the tile it passed glides the other way; every tile's place is its slot and the glides keep to the pool.
+    #[test]
+    fn a_picked_up_tile_stays_lifted_and_glides_with_the_tile_it_passes_to_their_new_places() {
+        let (h, mut kit) = testkit::kit_in(Mode::Dark, 1.0);
+        let mut engine = Engine::new(&kit).expect("an engine");
+        let mut home = Home::new(lumatv_tokens::Tokens::shipped().json().clone(), super::super::grid::shipped(), json!({}));
+        fixtures(&mut home);
+        let lps: Vec<Value> = std::iter::once(json!({"id": "com.webos.app.discovery", "title": "Apps", "unmovable": true, "icon": ""}))
+            .chain((0..11).map(|i| json!({"id": format!("app{i}"), "title": format!("App {i}"), "icon": "", "iconColor": "#101010"})))
+            .collect();
+        home.update(&Input::Luna { tag: model::LP_TAG, payload: json!({"launchPoints": lps}) }, 1500);
+        let mut s = HomeSurface::new(1000);
+        s.dirs(&testkit::module_dir(), std::path::Path::new("/nonexistent"));
+        s.apply(&mut kit, &mut engine, &mut home, 2000).expect("Home drawn");
+        // picked up as the remote does it: the tile focused, a long OK, the menu's second row
+        assert!(home.focus.focus(Id(model::DOCK_ID + 2)));
+        home.update(&Input::Key { name: "ok".into(), down: true, repeat: false }, 3000);
+        home.update(&Input::Tick, 3800);
+        home.update(&Input::Key { name: "ok".into(), down: false, repeat: false }, 3900);
+        press(&mut home, "down", 4000);
+        press(&mut home, "ok", 4100);
+        assert!(home.dock.moving);
+        s.apply(&mut kit, &mut engine, &mut home, 4200).expect("Home drawn");
+        let shown = |kit: &Kit| kit.ui.scene.now_ns() + kit.ui.scene.present_lead_ns();
+        let i = home.dock.index;
+        engine.flow.snap(Id(model::DOCK_ID + i as u32), true, shown(&kit)).expect("lifted");
+        let picked = home.dock.points[i].id.clone();
+        let passed = home.dock.points[i + 1].id.clone();
+        let (from, to) = (home.dock.slot(i), home.dock.slot(i + 1));
+        for (n, key) in ["right", "down", "left", "up"].into_iter().enumerate() {
+            press(&mut home, key, 4300 + 100 * n as u64);
+            s.apply(&mut kit, &mut engine, &mut home, 4400 + 100 * n as u64).expect("Home drawn");
+            let d = s.dock.as_ref().expect("the dock");
+            let at = shown(&kit);
+            let tile = d.tiles.iter().find(|t| t.app == picked).expect("the picked tile");
+            assert_eq!(tile.id, Id(model::DOCK_ID + home.dock.index as u32), "{key}: the picked tile is at the focus");
+            assert!(engine.flow.lift_at(tile.id, at) > 0.9, "{key}: the tile stays lifted through the move");
+            let boxes: Vec<Frame> = d.tiles.iter().map(|t| d.reflow.target(t.key).expect("a target")).collect();
+            for (i, b) in boxes.iter().enumerate() {
+                let (sx, sy) = home.dock.slot(i);
+                assert_eq!((b.x, b.y), (sx as f32, sy as f32), "{key}: tile {i} goes to its slot");
+                assert!(boxes[i + 1..].iter().all(|o| b.x + b.w <= o.x || o.x + o.w <= b.x || b.y + b.h <= o.y || o.y + o.h <= b.y), "{key}: tile {i} overlaps another");
+            }
+            assert!(d.reflow.in_flight() <= DOCK_GLIDES, "{key}: the glides keep to the pool");
+            if n == 0 {
+                // the first step: the picked tile and the one it passed start where they stood
+                let near = |t: &Tile, at_slot: (i32, i32)| {
+                    let b = d.reflow.box_at(t.key, at).expect("a box");
+                    (b.x - at_slot.0 as f32).abs() < 6.0 && (b.y - at_slot.1 as f32).abs() < 6.0
+                };
+                assert!(near(tile, from), "the picked tile starts from its old place");
+                let other = d.tiles.iter().find(|t| t.app == passed).expect("the passed tile");
+                assert!(near(other, to), "the passed tile starts from its old place");
+                assert_eq!(d.reflow.in_flight(), 2);
+            }
+        }
         std::mem::forget(h);
     }
 

@@ -636,6 +636,35 @@ mod tests {
         assert_eq!(d.index, 3);
     }
 
+    /// Whatever the card's size and the rows it gives the dock, after every step of a move each tile has its own place and no two tiles'
+    /// boxes overlap: the places the tiles glide to.
+    #[test]
+    fn after_each_step_of_a_move_every_tile_has_its_own_place_and_none_overlap() {
+        for (w, h, apps) in [(1792, 392, 13), (1792, 700, 25), (600, 900, 14), (1100, 520, 9), (400, 300, 5)] {
+            let mut d = dock_of(&shipped(), w, h, apps);
+            d.focus(apps / 2);
+            assert!(d.begin_move());
+            let before = d.ids();
+            for (n, (dx, dy)) in [(1, 0), (1, 0), (0, 1), (-1, 0), (0, -1), (0, 1), (0, 1), (-1, 0), (0, -1)].into_iter().enumerate() {
+                d.move_held(dx, dy);
+                let boxes: Vec<_> = (0..apps).map(|i| d.slot(i)).collect();
+                for i in 0..apps {
+                    for j in i + 1..apps {
+                        let apart = boxes[i].0 + d.tile <= boxes[j].0 || boxes[j].0 + d.tile <= boxes[i].0 || boxes[i].1 + d.tile <= boxes[j].1 || boxes[j].1 + d.tile <= boxes[i].1;
+                        assert!(apart, "{w}x{h} step {n}: tiles {i} and {j} overlap at {:?} and {:?}", boxes[i], boxes[j]);
+                    }
+                }
+                let mut sorted = d.ids();
+                sorted.sort();
+                let mut was = before.clone();
+                was.sort();
+                assert_eq!(sorted, was, "{w}x{h} step {n}: the same apps, each once");
+            }
+            d.cancel_move();
+            assert_eq!(d.ids(), before, "{w}x{h}: Back puts every tile back where it was");
+        }
+    }
+
     #[test]
     fn all_apps_moves_like_any_tile_and_the_order_keeps_it_where_it_was_put_but_it_is_never_hidden() {
         let mut d = dock(json!({}));
