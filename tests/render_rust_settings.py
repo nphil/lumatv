@@ -226,7 +226,7 @@ AI_MANY = dict(AI, assistants=[{'id': 'a%d' % i, 'name': name, 'paused': False, 
                                for i, name in enumerate(SLIDER_ASSISTANTS)])
 SLIDER_TO_WHO = ['right', 'up', 'right', 'right', 'down']
 SCENES += [
-    Scene('slider-picture', 'picture', keys=['right', 'up', 'right']),
+    Scene('slider-picture', 'picture', keys=['up', 'up', 'right']),
     Scene('slider-look', 'look', keys=['right', 'down']),
     Scene('slider-menu', None, keys=['right'], menu={'title': 'Power', 'icon': 'power', 'width': 480, 'items': [
         {'id': 'sleep', 'icon': 'moon', 'label': 'Sleep timer', 'options': ['Off', '15 min', '30 min', '60 min', '90 min'], 'index': 1},

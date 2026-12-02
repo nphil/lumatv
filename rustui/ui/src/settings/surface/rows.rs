@@ -107,7 +107,7 @@ pub struct CardArt {
 enum Trailing {
     None,
     Toggle { track: ShapeLayer, thumb: ShapeLayer, tick: Option<ImageLayer>, at: (f32, f32), on: Option<bool> },
-    Seg(Segmented),
+    Seg(Box<Segmented>),
     Slider { fill: ShapeLayer, thumb: Option<ShapeLayer>, mark: Option<ShapeLayer>, at: (f32, f32), w: f32, thumb_d: f32, shown: Option<(f32, Option<f32>, Option<String>)>, placed: Option<(f32, f32, f32)> },
     Cards(Vec<CardArt>),
 }
@@ -682,7 +682,7 @@ impl RowArt {
                 let spec = Spec { labels: Label::words(&row.options), ask: s.ask(), role: TypeRole::Caption, dimmed: !(row.enabled || row.info) };
                 let bar = Segmented::new(env.kit, Some(env.scroll), at, z + 3, spec)?;
                 self.control = Some(bar.frame().moved(-rect.x, -rect.y));
-                self.trailing = Trailing::Seg(bar);
+                self.trailing = Trailing::Seg(Box::new(bar));
             }
             Kind::Slider => {
                 let w = sz.target * 5.0;

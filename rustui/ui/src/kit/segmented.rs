@@ -111,8 +111,15 @@ impl Layout {
         let room = match ask {
             Ask::Equal(w) | Ask::Hug(w) => w,
         };
+        let sum: f32 = need.iter().sum();
+        // Words that need more than their share but fit the width together take the slack, so the tray keeps its width.
+        let stretch = match ask {
+            Ask::Equal(width) if !need.is_empty() && sum + 2.0 * dims.inset <= width => ((width - sum - 2.0 * dims.inset) / need.len() as f32).floor(),
+            _ => 0.0,
+        };
+        let w: Vec<f32> = need.iter().map(|n| n + stretch).collect();
         let mut at = dims.inset;
-        let x = need
+        let x = w
             .iter()
             .map(|n| {
                 let x = at;
@@ -121,7 +128,7 @@ impl Layout {
             })
             .collect();
         let content = at + dims.inset;
-        Layout { hug: true, x, w: need, content, tray: content.min(room.max(dims.height)), dims }
+        Layout { hug: true, x, w, content, tray: content.min(room.max(dims.height)), dims }
     }
 
     /// The width an equal row of segments whose labels are `want` wide needs.
@@ -136,7 +143,7 @@ impl Layout {
 
     /// The ask that makes this layout again.
     pub fn ask(&self) -> Ask {
-        if self.hug { Ask::Hug(self.tray) } else { Ask::Equal(self.tray) }
+        if self.max_scroll() > 0.0 { Ask::Hug(self.tray) } else { Ask::Equal(self.tray) }
     }
 
     /// How far the row scrolls at the most.
@@ -668,6 +675,18 @@ mod tests {
         }
         let fits = Layout::new(&want, d, Ask::Equal(Layout::natural(&want, d)));
         assert!(!fits.hug, "the natural width is enough");
+    }
+
+    #[test]
+    fn words_that_fit_the_width_together_but_not_in_equal_shares_take_the_slack_and_keep_the_tray_wide() {
+        let d = dims(2.0);
+        let want = [60.0, 200.0, 60.0];
+        let l = Layout::new(&want, d, Ask::Equal(Layout::natural(&want, d) - 20.0));
+        let width = Layout::natural(&want, d) - 20.0;
+        assert!(l.hug && l.max_scroll() == 0.0, "{l:?}");
+        assert!(l.tray <= width && l.tray > width - want.len() as f32, "the tray keeps its width within a pixel a segment: {} of {width}", l.tray);
+        assert!(l.w[1] > l.w[0], "the long word keeps the larger segment");
+        assert_eq!(Layout::new(&want, d, l.ask()), l, "the layout makes itself again");
     }
 
     #[test]

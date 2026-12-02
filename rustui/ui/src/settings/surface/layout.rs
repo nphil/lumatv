@@ -198,7 +198,10 @@ pub fn measure_row_with(kit: &mut Kit, row: &Row, w: f32, reserve: f32) -> RowGe
     let (trail_w, trail_gap) = match row.kind {
         Kind::Toggle => (sz.toggle().0, 0.0),
         Kind::Seg => {
-            let room = (w - g.text_x - sz.s6 - 3.0 * sz.target).max(2.0 * sz.target);
+            // the label keeps its words (up to half the row's room); the slider hugs what is left and scrolls
+            let free = w - g.text_x - sz.s6;
+            let label = text_w(kit, &row.label, TypeRole::Label) + sz.s4;
+            let room = (free - label.clamp(3.0 * sz.target, free / 2.0)).max(2.0 * sz.target);
             let s = segmented::fit(kit, &Label::words(&row.options), TypeRole::Caption, room);
             let width = s.tray;
             g.seg = Some(s);
