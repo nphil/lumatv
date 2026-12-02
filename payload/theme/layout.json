@@ -6,7 +6,7 @@
     "items": [ { "type": "search" }, { "type": "cameras" }, { "type": "notifications" }, { "type": "settings" }, { "type": "profile" } ] },
   "widgets": [
     { "id": "clock",   "type": "clock",         "col": 0, "row": 0, "span": 4, "rows": 1 },
-    { "id": "home",    "type": "homeassistant", "col": 0, "row": 1, "span": 4, "rows": 1, "title": "At home" },
+    { "id": "home",    "type": "onhome",        "col": 0, "row": 1, "span": 4, "rows": 1 },
     { "id": "news",    "type": "news",          "col": 4, "row": 0, "span": 5, "rows": 2 },
     { "id": "weather", "type": "weather",       "col": 9, "row": 0, "span": 3, "rows": 2 },
     { "id": "dock",    "type": "dock",          "col": 0, "row": 2, "span": 12, "rows": 1,

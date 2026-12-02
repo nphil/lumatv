@@ -31,7 +31,7 @@ class Check(unittest.TestCase):
         self.assertEqual(layout.check({}, SHIPPED), [])
 
     def test_the_owners_two_halves_pass_and_a_card_over_another_does_not(self):
-        halves = {"widgets": [card("clock", 0, 0, 6, 1), card("home", 0, 1, 6, 1, "homeassistant"), card("weather", 6, 0, 6, 2, "weather"),
+        halves = {"widgets": [card("clock", 0, 0, 6, 1), card("home", 0, 1, 6, 1, "onhome"), card("weather", 6, 0, 6, 2, "weather"),
                               card("dock", 0, 2, 12, 1, "dock")]}
         self.assertEqual(layout.check(halves, SHIPPED), [])
         halves["widgets"][2]["col"] = 5

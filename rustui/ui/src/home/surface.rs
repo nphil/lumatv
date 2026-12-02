@@ -610,7 +610,6 @@ impl HomeSurface {
             .cards
             .iter()
             .flat_map(|c| match &c.content {
-                Content::Cameras(camera) => camera.still_rows(&home.cameras),
                 Content::OnHome(card) => home.smart_of(&c.id).map(|s| card.camera_rows(s)).unwrap_or_default(),
                 _ => Vec::new(),
             })
@@ -719,8 +718,6 @@ impl HomeSurface {
             let mut content = lift.adopting(engine, &scene, || Content::new(kit, &e.kind, cw, ch, Z_CARDS + 2, &home.theme, &entry)).ok_or_else(|| std::io::Error::other("the card's group"))??;
             content.show(Props::at(PAD_SIDE, PAD_TOP));
             let inner_rows = match &content {
-                Content::AtHome(a) => a.rows(),
-                Content::Cameras(c) => c.rows(),
                 Content::OnHome(c) => c.visible(),
                 Content::News(_) => 1,
                 _ => 0,
@@ -1233,7 +1230,6 @@ impl HomeSurface {
         }
         for c in &mut self.cards {
             let mine = inner == Some(c.id.as_str());
-            let row = if mine { inner_index } else { None };
             match &mut c.content {
                 // with the screen off a second hand drew a frame a second; the redraw at wake brings the clock to the time first
                 Content::Clock(cl) if home.screen_on => cl.tick(kit, &t),
@@ -1250,8 +1246,6 @@ impl HomeSurface {
                     });
                 }
                 Content::News(n) => n.set(kit, &home.news, if mine { inner_index.unwrap_or(0) } else { self.news_index }, now),
-                Content::AtHome(a) => a.set(kit, &home.ha_items(), &home.ha_lane(), row, &mut self.pictures),
-                Content::Cameras(cm) => cm.set(kit, &home.cameras, &home.stills, row, now),
                 Content::OnHome(oh) => {
                     let Some(smart) = home.smart_of(&c.id) else { continue };
                     let mut cx = super::onhome::card::Cx { kit, engine, lift: &c.lift, pictures: &mut self.pictures, stills: &home.stills, now_ms: now, now_ns: Self::now_ns() };
@@ -2086,7 +2080,7 @@ mod tests {
     #[test]
     fn the_weather_card_with_its_hours_and_its_next_thing_overlaps_nothing_at_either_text_size_in_either_look() {
         let halves = json!({"grid": {"rows": 16}, "widgets": [
-            {"id": "clock", "type": "clock", "col": 0, "row": 0, "span": 6, "rows": 4}, {"id": "home", "type": "homeassistant", "col": 0, "row": 4, "span": 6, "rows": 5, "title": "At home"},
+            {"id": "clock", "type": "clock", "col": 0, "row": 0, "span": 6, "rows": 4}, {"id": "home", "type": "onhome", "col": 0, "row": 4, "span": 6, "rows": 5, "title": "Smart home"},
             {"id": "weather", "type": "weather", "col": 6, "row": 0, "span": 6, "rows": 9}, {"id": "dock", "type": "dock", "col": 0, "row": 9, "span": 12, "rows": 7, "tile": 120, "gap": 16, "padY": 40, "fade": 110}]});
         for mode in [Mode::Dark, Mode::Light] {
             for scale in [1.0, 2.0] {
@@ -2827,7 +2821,7 @@ mod tests {
     #[test]
     fn the_halves_and_the_thirds_pass_the_lint() {
         let halves = json!({"grid": {"rows": 16}, "widgets": [
-            {"id": "clock", "type": "clock", "col": 0, "row": 0, "span": 6, "rows": 4}, {"id": "home", "type": "homeassistant", "col": 0, "row": 4, "span": 6, "rows": 5, "title": "At home"},
+            {"id": "clock", "type": "clock", "col": 0, "row": 0, "span": 6, "rows": 4}, {"id": "home", "type": "onhome", "col": 0, "row": 4, "span": 6, "rows": 5, "title": "Smart home"},
             {"id": "weather", "type": "weather", "col": 6, "row": 0, "span": 6, "rows": 9}, {"id": "dock", "type": "dock", "col": 0, "row": 9, "span": 12, "rows": 7, "tile": 120, "gap": 16, "padY": 40, "fade": 110}]});
         for scale in [1.0, 2.0] {
             let (findings, _) = lint_home(Mode::Dark, scale, halves.clone());
@@ -3224,7 +3218,7 @@ mod tests {
     /// The owner's layout (the clock over 7 of the 12 columns, the weather over 5 by 2 rows), the week and 7 days of hours as the helper will give them.
     fn weather_week_home() -> Home {
         let layout = json!({"widgets": [
-            {"id": "clock", "type": "clock", "col": 0, "row": 0, "span": 7, "rows": 1}, {"id": "home", "type": "homeassistant", "col": 0, "row": 1, "span": 7, "rows": 1, "title": "At home"},
+            {"id": "clock", "type": "clock", "col": 0, "row": 0, "span": 7, "rows": 1}, {"id": "home", "type": "onhome", "col": 0, "row": 1, "span": 7, "rows": 1, "title": "Smart home"},
             {"id": "weather", "type": "weather", "col": 7, "row": 0, "span": 5, "rows": 2}, {"id": "dock", "type": "dock", "col": 0, "row": 2, "span": 12, "rows": 1, "tile": 120, "gap": 16, "padY": 40, "fade": 110}]});
         let mut layout_all = super::super::grid::shipped();
         layout_all["widgets"] = layout["widgets"].clone();

@@ -5,8 +5,7 @@
 //! device, type or name, and marks which the TV may control. The TV holds no address or token and cannot widen the list; it only chooses
 //! among what was shared, and a chosen thing that is no longer shared is said so on its tile. Until the owner chooses, Home shows all of it.
 //!
-//! Two tabs. *On Home*: where the link stands, the tiles by kind in the order Home has them (Left and Right move one earlier or later among
-//! its kind), a row to show everything shared again, and the way to put the card on Home. *Add*: the shared things (from the helper's
+//! Two tabs. *On Home*: where the link stands, the tiles by kind, a row to show everything shared again, and the way to put the card on Home. *Add*: the shared things (from the helper's
 //! `GET /v1/onhome/shared`), searched by name and narrowed by room or kind, grouped by kind, each a switch for whether Home shows it.
 
 use crate::home::grid;
@@ -133,14 +132,8 @@ fn rows(c: &Ctx) -> Vec<Row> {
         }
         let id = tile.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
         let text = |k: &str| tile.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
-        let mut r = Row::nudge(&format!("t:{id}")).tab(0).icon(&text("icon")).label(&text("name")).value(&text("words")).admin();
-        let area = text("area");
-        r.detail = if area.is_empty() { String::new() } else { area };
-        let up = id.clone();
-        r = r.act(move |a| match a {
-            Arg::Nudge(d) => vec![post_pick(json!({ if d < 0 { "up" } else { "down" }: up }))],
-            _ => Vec::new(),
-        });
+        let mut r = Row::info(&format!("t:{id}")).tab(0).icon(&text("icon")).label(&text("name")).value(&text("words"));
+        r.detail = text("area");
         rows.push(r);
     }
     if t.get("picked").is_some_and(|p| !p.is_null()) {
@@ -263,17 +256,14 @@ mod tests {
     }
 
     #[test]
-    fn the_tiles_are_listed_by_kind_and_move_among_their_kind() {
+    fn the_tiles_are_listed_by_kind() {
         let w = world(connected());
         let r = rows(&w.ctx());
         let heads: Vec<&str> = r.iter().filter(|x| x.tab == 0 && x.kind == Kind::Head).map(|x| x.text.as_str()).collect();
         assert_eq!(heads, ["Lights", "Sensors"]);
         let a = row(&r, "t:light.a");
-        assert_eq!((a.kind, a.label.as_str(), a.value.as_str(), a.detail.as_str()), (Kind::Nudge, "Lamp", "On", "Kitchen"));
-        let down = (a.act.as_ref().unwrap())(Arg::Nudge(1));
-        assert!(matches!(&down[..], [Op::Send { path, body: Some(b), .. }] if path == "/v1/onhome/picks" && b == &json!({"down": "light.a"})));
-        let up = (a.act.as_ref().unwrap())(Arg::Nudge(-1));
-        assert!(matches!(&up[..], [Op::Send { body: Some(b), .. }] if b == &json!({"up": "light.a"})));
+        assert_eq!((a.kind, a.label.as_str(), a.value.as_str(), a.detail.as_str()), (Kind::Value, "Lamp", "On", "Kitchen"));
+        assert!(a.act.is_none(), "the order is the card's: pins and the sorted order");
         // everything is shown until the owner chooses: no row to put it back
         assert!(r.iter().all(|x| x.id != "all"));
         let mut chosen = connected();
@@ -343,7 +333,9 @@ mod tests {
 
     #[test]
     fn the_page_says_whether_the_card_is_on_home_and_opens_the_widgets_page() {
-        let w = world(connected());
+        let mut w = world(connected());
+        assert_eq!(row(&rows(&w.ctx()), "card").value, "On Home", "the shipped layout has the card");
+        w.layout = grid::hide(&w.layout, "home").unwrap();
         let r = rows(&w.ctx());
         assert_eq!(row(&r, "card").value, "Not on Home");
         let ops = (row(&r, "card").act.as_ref().unwrap())(Arg::Press);

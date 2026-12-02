@@ -256,7 +256,7 @@ HA_ROUTES = {
     'GET /v1/plugins/home-assistant/choices/doorbells': choices([{'id': 'event.front_doorbell', 'label': 'Front doorbell'}, {'id': 'event.back_door', 'label': 'Back door'}]),
     'GET /v1/plugins/home-assistant/choices/presence': choices([]),
 }
-HA_CONSENT = 'Shows what Home Assistant shares with this TV: the Smart home card and its sheets, the room and doorbell of the At home card and Home Assistant\'s alerts.'
+HA_CONSENT = 'Shows what Home Assistant shares with this TV: the Smart home card and its sheets, the doorbell pop-up and Home Assistant\'s alerts.'
 
 
 def ha_switch(state):

@@ -7,7 +7,6 @@
 
 use super::clock::{self, Civil, Day, WeekStart};
 use crate::kit::Kit;
-use crate::panels::hub::Lane;
 use crate::kit::picture::{self, Fit, Picture};
 use crate::kit::text::role_style;
 use compositor_protocol::{Props, Rgba};
@@ -222,7 +221,6 @@ pub(super) fn warm(kit: &mut Kit, mut types: Vec<ui::text::Type>) {
     }
 }
 
-use crate::kit::button::faded;
 
 pub(super) fn art(kit: &mut Kit, f: Frame, z: i32) -> std::io::Result<ImageLayer> {
     let mut l = kit.ui.scene.image(f.w.max(1.0).round() as u32, f.h.max(1.0).round() as u32, z, HIDDEN)?;
@@ -237,8 +235,6 @@ pub enum Content {
     Clock(Clock),
     Weather(super::weather_card::Weather),
     News(News),
-    AtHome(AtHome),
-    Cameras(Cameras),
     OnHome(super::onhome::card::Card),
     Unknown(Words),
 }
@@ -250,8 +246,6 @@ impl Content {
             "clock" => Content::Clock(Clock::new(kit, w, h, z, theme, entry)?),
             "weather" => Content::Weather(super::weather_card::Weather::new(kit, w, h, z, theme)?),
             "news" => Content::News(News::new(kit, w, h, z)?),
-            "homeassistant" => Content::AtHome(AtHome::new(kit, w, h, z, entry)?),
-            "cameras" => Content::Cameras(Cameras::new(kit, w, h, z)?),
             "onhome" => Content::OnHome(super::onhome::card::Card::new(kit, w, h, z, entry)?),
             other => {
                 let ink2 = kit.ui.look.ink2();
@@ -267,8 +261,6 @@ impl Content {
             Content::Clock(c) => c.show(at),
             Content::Weather(c) => c.show(at),
             Content::News(c) => c.show(at),
-            Content::AtHome(c) => c.show(at),
-            Content::Cameras(c) => c.show(at),
             Content::OnHome(c) => c.show(at),
             Content::Unknown(b) => b.set_props(at),
         }
@@ -279,8 +271,6 @@ impl Content {
             Content::Clock(c) => c.block.is_glyph_run(),
             Content::Weather(c) => c.block.is_glyph_run(),
             Content::News(c) => c.block.is_glyph_run(),
-            Content::AtHome(c) => c.block.is_glyph_run(),
-            Content::Cameras(c) => c.block.is_glyph_run(),
             Content::OnHome(c) => c.is_glyph_run(),
             Content::Unknown(b) => b.is_glyph_run(),
         }
@@ -291,8 +281,6 @@ impl Content {
             Content::Clock(c) => &c.block,
             Content::Weather(c) => &c.block,
             Content::News(c) => &c.block,
-            Content::AtHome(c) => &c.block,
-            Content::Cameras(c) => &c.block,
             Content::OnHome(c) => &c.heading,
             Content::Unknown(b) => b,
         }
@@ -939,284 +927,6 @@ pub fn ago(ms: u64) -> String {
     }
 }
 
-// ---- at home: the Home Assistant plugin's cards as rows
-pub struct AtHome {
-    pub block: Words,
-    art: ImageLayer,
-    w: f32,
-    rows: Vec<(usize, usize)>,
-    title: usize,
-    row_h: f32,
-    row_top: f32,
-    at: Props,
-    shown: Option<(String, Option<usize>)>,
-}
-
-const ROW_H: f32 = 76.0;
-
-impl AtHome {
-    fn new(kit: &mut Kit, w: f32, h: f32, z: i32, entry: &Value) -> std::io::Result<Self> {
-        let ink = kit.ui.look.ink();
-        let ink2 = kit.ui.look.ink2();
-        let label = role_style(kit, TypeRole::Label, Some(Weight::SemiBold), ink, Align::Left);
-        let cap = role_style(kit, TypeRole::Caption, None, ink2, Align::Left);
-        let mut lines: Vec<Line> = Vec::new();
-        let title = lines.len();
-        let lh = kit.line(TypeRole::Label);
-        lines.push((Frame::new(0.0, 0.0, w, lh), label, entry.get("title").and_then(Value::as_str).unwrap_or("At home").to_owned()));
-        let row_top = lh + 12.0;
-        let row_h = ROW_H.max(kit.line(TypeRole::Label) + kit.line(TypeRole::Caption) + 12.0);
-        let n = (((h - row_top) / row_h).floor().max(0.0) as usize).min(8);
-        let mut rows = Vec::new();
-        for i in 0..n {
-            let y = row_top + i as f32 * row_h;
-            let a = lines.len();
-            lines.push((Frame::new(64.0, y + 6.0, w - 64.0, kit.line(TypeRole::Label)), label, String::new()));
-            let b = lines.len();
-            lines.push((Frame::new(64.0, y + 6.0 + kit.line(TypeRole::Label), w - 64.0, kit.line(TypeRole::Caption)), cap, String::new()));
-            rows.push((a, b));
-        }
-        let block = Words::new(kit, Frame::new(0.0, 0.0, w, h), z + 2, lines)?;
-        let art = art(kit, Frame::new(0.0, 0.0, w, h), z + 1)?;
-        Ok(Self { block, art, w, rows, title, row_h, row_top, at: HIDDEN, shown: None })
-    }
-
-    fn show(&mut self, at: Props) {
-        self.at = at;
-        self.block.set_props(at);
-        self.art.set(at);
-    }
-
-    pub fn rows(&self) -> usize {
-        self.rows.len()
-    }
-
-    /// The plugin's cards, `inner` the row the inner focus is on.
-    pub fn set(&mut self, kit: &mut Kit, items: &[Value], lane: &Lane, inner: Option<usize>, pictures: &mut Pictures) {
-        let key = (
-            items.iter().map(|i| format!("{}/{}:{}", i.get("pluginId").and_then(Value::as_str).unwrap_or(""), i.get("id").and_then(Value::as_str).unwrap_or(""), i.get("revision").and_then(Value::as_u64).unwrap_or(0))).collect::<Vec<_>>().join("|")
-                + if items.is_empty() { lane.sub } else { "" }
-                + if items.is_empty() { lane.role } else { "" },
-            inner,
-        );
-        if self.shown.as_ref() == Some(&key) {
-            return;
-        }
-        self.shown = Some(key);
-        let ink = kit.ui.look.ink();
-        let ink2 = kit.ui.look.ink2();
-        let look = &kit.ui.look;
-        let role_colour = |r: &str| match r {
-            "warning" => look.colour(ui::lucent::palette::PaletteRole::Warning),
-            "danger" => look.colour(ui::lucent::palette::PaletteRole::Danger),
-            "positive" => look.colour(ui::lucent::palette::PaletteRole::Positive),
-            "info" => look.colour(ui::lucent::palette::PaletteRole::Info),
-            "muted" => ink2,
-            _ => look.accent(),
-        };
-        let mut changes: Vec<(usize, String, Rgba)> = Vec::new();
-        let mut tiles: Vec<(f32, Rgba, String)> = Vec::new();
-        for (i, (a, b)) in self.rows.iter().enumerate() {
-            match items.get(i) {
-                Some(it) => {
-                    let c = it.get("card").and_then(|c| c.get("content")).cloned().unwrap_or(Value::Null);
-                    let title = c.get("title").and_then(Value::as_str).unwrap_or("").to_owned();
-                    let fact = c.pointer("/facts/0").map(|f| format!("{} {}", f.get("label").and_then(Value::as_str).unwrap_or(""), f.get("value").and_then(Value::as_str).unwrap_or(""))).unwrap_or_default();
-                    let focused = inner == Some(i);
-                    changes.push((*a, title, ink));
-                    changes.push((*b, fact.trim().to_owned(), if focused { ink } else { ink2 }));
-                    let role = c.get("role").and_then(Value::as_str).unwrap_or("accent");
-                    let icon = c.get("icon").and_then(Value::as_str).unwrap_or("").rsplit('/').next().unwrap_or("").to_owned();
-                    tiles.push((self.row_top + i as f32 * self.row_h, role_colour(role), icon));
-                }
-                None => {
-                    changes.push((*a, String::new(), ink));
-                    changes.push((*b, String::new(), ink2));
-                }
-            }
-        }
-        if items.is_empty()
-            && let Some((a, b)) = self.rows.first()
-        {
-            // no card: the one chip that says why (`HomeAssistantWidget.qml`), drawn with the glyph of the plugin
-            changes[0] = (*a, lane.title.into(), ink);
-            changes[1] = (*b, lane.sub.into(), ink2);
-            tiles.push((self.row_top, role_colour(lane.role), "house-wifi".into()));
-        }
-        let refs: Vec<(usize, &str, Rgba)> = changes.iter().map(|(i, s, c)| (*i, s.as_str(), *c)).collect();
-        self.block.set_many(kit, &refs);
-        let _ = self.title;
-        let (w, h) = (self.art.width(), self.art.height());
-        let radius = kit.tokens.radius(lumatv_tokens::Radius::Control);
-        let focus_ring = faded(ink, 0.14);
-        let mut icons: Vec<(f32, Rgba, Option<Vec<u8>>)> = Vec::new();
-        for (y, colour, icon) in &tiles {
-            let px = if icon.is_empty() { None } else { kit.icons.draw(icon, 28, *colour).or_else(|| pictures.get(&format!("base/{icon}")).map(|p| p.fitted(28, 28, Fit::Contain).rgba)) };
-            icons.push((*y, *colour, px));
-        }
-        // the chip that says why points on to the page
-        let chevron = if items.is_empty() { kit.icons.draw("chevron-right", 22, ink2) } else { None };
-        self.art.clear();
-        {
-            let mut canvas = Canvas { px: self.art.pixels_mut(), w, h };
-            for (i, (y, colour, px)) in icons.iter().enumerate() {
-                if let Some(px) = &chevron {
-                    let pic = Picture { width: 22, height: 22, rgba: px.clone() };
-                    canvas.picture(&pic, self.w as i32 - 22, (y + (self.row_h - 4.0 - 22.0) / 2.0).round() as i32, 22, 22);
-                }
-                if inner == Some(i) {
-                    canvas.rounded(Frame::new(-8.0, *y, self.w + 16.0, self.row_h - 4.0), radius, focus_ring);
-                }
-                canvas.rounded(Frame::new(0.0, y + (self.row_h - 4.0 - 48.0) / 2.0, 48.0, 48.0), 14.0, faded(*colour, 0.22));
-                if let Some(px) = px {
-                    let pic = Picture { width: 28, height: 28, rgba: px.clone() };
-                    canvas.picture(&pic, 10, (y + (self.row_h - 4.0 - 28.0) / 2.0).round() as i32, 28, 28);
-                } else {
-                    canvas.disc(24.0, y + (self.row_h - 4.0) / 2.0, 8.0, *colour);
-                }
-            }
-        }
-        self.art.damage(None);
-    }
-}
-
-// ---- the cameras
-pub struct Cameras {
-    pub block: Words,
-    art: ImageLayer,
-    w: f32,
-    rows: Vec<(usize, usize)>,
-    head: (usize, usize),
-    row_h: f32,
-    row_top: f32,
-    thumb_w: u32,
-    thumb_h: u32,
-    show_detail: bool,
-    at: Props,
-    shown: Option<String>,
-}
-
-impl Cameras {
-    fn new(kit: &mut Kit, w: f32, h: f32, z: i32) -> std::io::Result<Self> {
-        let ink = kit.ui.look.ink();
-        let ink2 = kit.ui.look.ink2();
-        let label = role_style(kit, TypeRole::Label, Some(Weight::SemiBold), ink, Align::Left);
-        let cap = role_style(kit, TypeRole::Caption, None, ink2, Align::Left);
-        let cap_r = role_style(kit, TypeRole::Caption, None, ink2, Align::Right);
-        let lh = kit.line(TypeRole::Label);
-        let mut lines: Vec<Line> = vec![(Frame::new(0.0, 0.0, w * 0.5, lh), label, "Cameras".into()), (Frame::new(w * 0.5, 0.0, w * 0.5, lh), cap_r, String::new())];
-        let row_top = lh + 12.0;
-        let available_h = (h - row_top).max(0.0);
-        let show_detail = available_h >= lh + kit.line(TypeRole::Caption) + 4.0;
-        let detail_h = if show_detail { kit.line(TypeRole::Caption) } else { 0.0 };
-        let row_h = (64.0 * kit.text_scale).min(available_h).max(lh + detail_h + 4.0);
-        let thumb_h = (row_h - 12.0).round().max(1.0) as u32;
-        let thumb_w = ((thumb_h as f32 * 16.0 / 9.0).min(w * 0.4)).round().max(1.0) as u32;
-        let text_x = thumb_w as f32 + 20.0;
-        let n = (((h - row_top) / row_h).floor().max(0.0) as usize).min(8);
-        let mut rows = Vec::new();
-        for i in 0..n {
-            let y = row_top + i as f32 * row_h;
-            let a = lines.len();
-            lines.push((Frame::new(text_x, y, w - text_x, lh), label, String::new()));
-            let b = lines.len();
-            lines.push((Frame::new(text_x, y + lh, w - text_x, detail_h), cap, String::new()));
-            rows.push((a, b));
-        }
-        let block = Words::new(kit, Frame::new(0.0, 0.0, w, h), z + 2, lines)?;
-        let art = art(kit, Frame::new(0.0, 0.0, w, h), z + 1)?;
-        Ok(Self { block, art, w, rows, head: (0, 1), row_h, row_top, thumb_w, thumb_h, show_detail, at: HIDDEN, shown: None })
-    }
-
-    fn show(&mut self, at: Props) {
-        self.at = at;
-        self.block.set_props(at);
-        self.art.set(at);
-    }
-
-    pub fn rows(&self) -> usize {
-        self.rows.len()
-    }
-
-    pub fn still_rows(&self, topic: &Value) -> Vec<(String, u32, u32, bool)> {
-        topic.get("cameras").and_then(Value::as_array).into_iter().flatten().take(self.rows.len())
-            .filter_map(|c| Some((c.get("id")?.as_str()?.to_owned(), self.thumb_w, self.thumb_h, c.get("online").and_then(Value::as_bool) == Some(true))))
-            .collect()
-    }
-
-    /// The link's state in words (`cameras-ui-spec.md`), never an address.
-    pub fn state_words(state: &str, n: usize) -> String {
-        match state {
-            "unlinked" => "Scrypted isn't linked".into(),
-            "connecting" => "Connecting to Scrypted".into(),
-            "refused" => "Scrypted refused this TV".into(),
-            "untrusted" => "Can't verify Scrypted".into(),
-            "offline" => "Can't reach Scrypted".into(),
-            _ if n == 0 => "No cameras shared".into(),
-            _ => format!("{n} camera{}", if n == 1 { "" } else { "s" }),
-        }
-    }
-
-    pub fn set(&mut self, kit: &mut Kit, topic: &Value, stills: &super::stills::Stills, inner: Option<usize>, now_ms: u64) {
-        let cams = topic.get("cameras").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-        let state = topic.get("state").and_then(Value::as_str).unwrap_or("unlinked");
-        let key = format!("{topic}|{inner:?}|{}|{}", stills.revision, now_ms / 60_000);
-        if self.shown.as_deref() == Some(key.as_str()) {
-            return;
-        }
-        self.shown = Some(key);
-        let ink = kit.ui.look.ink();
-        let ink2 = kit.ui.look.ink2();
-        let mut changes: Vec<(usize, String, Rgba)> = vec![(self.head.1, Self::state_words(state, cams.len()), ink2)];
-        let mut dots: Vec<(f32, bool)> = Vec::new();
-        for (i, (a, b)) in self.rows.iter().enumerate() {
-            match cams.get(i) {
-                Some(c) => {
-                    let name = c.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
-                    let online = c.get("online").and_then(Value::as_bool).unwrap_or(false);
-                    let since = c.get("since").and_then(Value::as_u64).map(|s| ago(now_ms.saturating_sub(s))).unwrap_or_default();
-                    let words = if online { c.get("room").and_then(Value::as_str).unwrap_or("").to_owned() } else if since.is_empty() { "Offline".into() } else { format!("Offline \u{b7} {since}") };
-                    let available = self.w - self.thumb_w as f32 - 20.0;
-                    let title_ty = role_style(kit, TypeRole::Label, Some(Weight::SemiBold), ink, Align::Left).ty;
-                    let detail_ty = role_style(kit, TypeRole::Caption, None, ink2, Align::Left).ty;
-                    changes.push((*a, ellipsise(&mut kit.ui.fonts, &name, title_ty, available), ink));
-                    changes.push((*b, if self.show_detail { ellipsise(&mut kit.ui.fonts, &words, detail_ty, available) } else { String::new() }, ink2));
-                    dots.push((self.row_top + i as f32 * self.row_h, online));
-                }
-                None => {
-                    changes.push((*a, String::new(), ink));
-                    changes.push((*b, String::new(), ink2));
-                }
-            }
-        }
-        let refs: Vec<(usize, &str, Rgba)> = changes.iter().map(|(i, s, c)| (*i, s.as_str(), *c)).collect();
-        self.block.set_many(kit, &refs);
-        let live = kit.ui.look.colour(ui::lucent::palette::PaletteRole::Live);
-        let positive = kit.ui.look.colour(ui::lucent::palette::PaletteRole::Positive);
-        let radius = kit.tokens.radius(lumatv_tokens::Radius::Control);
-        let ring = faded(ink, 0.14);
-        let (w, h) = (self.art.width(), self.art.height());
-        self.art.clear();
-        {
-            let mut canvas = Canvas { px: self.art.pixels_mut(), w, h };
-            for (i, (y, online)) in dots.iter().enumerate() {
-                if inner == Some(i) {
-                    canvas.rounded(Frame::new(-8.0, *y, self.w + 16.0, self.row_h - 4.0), radius, ring);
-                }
-                let frame = Frame::new(0.0, *y + 4.0, self.thumb_w as f32, self.thumb_h as f32);
-                canvas.rounded(frame, radius, ring);
-                if let Some(pic) = cams.get(i).and_then(|c| c.get("id")).and_then(Value::as_str).and_then(|id| stills.picture(id)) {
-                    let mut fitted = pic.fitted(self.thumb_w, self.thumb_h, Fit::Cover);
-                    fitted.round_corners(radius);
-                    canvas.picture(&fitted, 0, (*y + 4.0) as i32, self.thumb_w, self.thumb_h);
-                }
-                canvas.disc(self.thumb_w as f32 + 8.0, y + kit.line(TypeRole::Label) / 2.0, 4.0, if *online { positive } else { faded(live, 0.7) });
-            }
-        }
-        self.art.damage(None);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1275,8 +985,6 @@ mod tests {
         assert_eq!(ago(3 * 3_600_000), "3 h ago");
         assert_eq!(ago(30 * 3_600_000), "Yesterday");
         assert_eq!(ago(4 * 86_400_000), "4 days ago");
-        assert_eq!(Cameras::state_words("ready", 2), "2 cameras");
-        assert_eq!(Cameras::state_words("offline", 2), "Can't reach Scrypted");
     }
 
     /// A month grid that holds: every cell and the header inside the box it was given, in rows of 21 px or more.

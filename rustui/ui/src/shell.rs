@@ -762,14 +762,6 @@ impl Shell {
                         }
                         crate::home::model::Request::Settings => acts.push(Act::Log("home asks for settings".into())),
                         crate::home::model::Request::Notifications | crate::home::model::Request::NotificationsAt(_) => acts.push(Act::Log("home asks for notifications".into())),
-                        crate::home::model::Request::Cameras if self.kinds.cameras => {
-                            for e in self.cameras.open_grid(now) {
-                                self.carry(e, now, acts);
-                            }
-                            self.cameras_asks(now, acts);
-                            self.redraw = true;
-                        }
-                        crate::home::model::Request::Cameras => acts.push(Act::Log("home asks for cameras".into())),
                         // a camera item of the smart-home card: the viewer at full size, opened on the picture the card shows of it
                         crate::home::model::Request::CameraFull(id) if self.kinds.cameras => {
                             let pic = self.home.stills.picture(&id).cloned();
@@ -3395,38 +3387,6 @@ mod tests {
     }
 
     #[test]
-    fn ok_on_the_cameras_card_opens_the_grid_in_every_link_state_and_back_returns_to_the_card() {
-        let layout = json!({"grid": {"rows": 16}, "widgets": [
-            {"id": "clock", "type": "clock", "col": 0, "row": 0, "span": 4, "rows": 4}, {"id": "cameras", "type": "cameras", "col": 0, "row": 4, "span": 4, "rows": 5},
-            {"id": "news", "type": "news", "col": 4, "row": 0, "span": 5, "rows": 9}, {"id": "weather", "type": "weather", "col": 9, "row": 0, "span": 3, "rows": 9},
-            {"id": "dock", "type": "dock", "col": 0, "row": 9, "span": 12, "rows": 7, "tile": 120, "gap": 16, "padY": 40, "fade": 110}]});
-        let camera = json!({"id": "front", "name": "Front door", "room": "Porch", "online": true, "live": true, "recordings": true, "events": true, "clips": false, "since": 0,
-                            "native": {"codec": "h264", "width": 1920, "height": 1080, "fps": 15}, "prebuffered": true});
-        // the owner's layout is a file in the data directory, which Home reads when it comes to the front
-        let data = std::env::temp_dir().join(format!("lumatv-ui-cameras-card-{}", std::process::id()));
-        std::fs::create_dir_all(data.join("theme")).unwrap();
-        std::fs::write(data.join("theme/layout.json"), layout.to_string()).unwrap();
-        for (link, cameras) in [("ready", vec![camera]), ("unlinked", vec![])] {
-            let (_h, kit) = testkit::kit(1.0);
-            let theme = lumatv_tokens::Tokens::shipped().json().clone();
-            let mut shell = Shell::new(kit, Kinds::parse("home,cameras"), 2000, &testkit::module_dir().join("icons/audio"), &theme, &layout).expect("a shell");
-            shell.dirs(&testkit::module_dir(), &data);
-            shell.start();
-            shell.channel(&Event::Topic { topic: "foreground".into(), data: json!({"app": "com.webos.app.home", "home": true, "covered": false}) }, 1_000);
-            shell.helper(&Event::Topic { topic: "cameras".into(), data: json!({"state": link, "reason": "", "now_skew_ms": 0, "rev": 1, "cameras": cameras}) }, 1_100);
-            shell.home.walk_to_card("cameras", 2_000);
-            assert_eq!(shell.state()["home"]["widgetFocusId"], "cameras", "{link}");
-            key(&mut shell, "ok", 2_400);
-            assert_eq!(shell.state()["cameras"]["screen"]["mode"], "grid", "{link}");
-            assert_eq!(shell.state()["cameras"]["link"], link);
-            key(&mut shell, "back", 2_800);
-            assert_eq!(shell.state()["cameras"]["screen"]["mode"], "", "{link}");
-            assert_eq!(shell.state()["home"]["widgetFocusId"], "cameras", "Home is as it was left: {link}");
-        }
-        let _ = std::fs::remove_dir_all(&data);
-    }
-
-    #[test]
     fn while_the_ai_prompt_is_up_no_key_opens_anything_of_homes_extras_and_the_mic_key_is_swallowed() {
         let (_h, kit) = testkit::kit(1.0);
         let theme = lumatv_tokens::Tokens::shipped().json().clone();
@@ -4273,7 +4233,6 @@ mod tests {
         let theme = json!({"wallpaperMotion": {"enabled": false}, "weather": {"animated": false}});
         let layout = json!({"grid": {"rows": 16}, "widgets": [
             {"id": "clock", "type": "clock", "col": 0, "row": 0, "span": 7, "rows": 4},
-            {"id": "home", "type": "homeassistant", "col": 0, "row": 4, "span": 7, "rows": 5, "title": "At home", "hidden": true},
             {"id": "weather", "type": "weather", "col": 7, "row": 0, "span": 5, "rows": 9},
             {"id": "dock", "type": "dock", "col": 0, "row": 9, "span": 12, "rows": 7, "tile": 120, "gap": 16, "padY": 40, "fade": 110},
             {"id": "onhome", "type": "onhome", "col": 0, "row": 4, "span": 7, "rows": 5, "title": "Smart home"}]});

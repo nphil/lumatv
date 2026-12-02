@@ -685,7 +685,7 @@ owner's `layout.json` holds only what differs from the shipped file; Reset to de
 - Settings › Home & look › Home widgets: each card Off, Small, Half or Wide (4, 6 or 8 of the 12 columns; one that does not fit says
   what is in the way and stays as it was), their order, Edit on Home, Reset to default.
 - Edit on Home (that row, or OK held on a card): the cells where nothing is are drawn; the arrows choose a card, OK picks it up, the
-  arrows move it a cell, OK sizes it, OK puts it down; Add (Clock, At home, Weather, News), Remove, Undo, Cancel, Save; Back asks before
+  arrows move it a cell, OK sizes it, OK puts it down; Add (Clock, Weather, News, Smart home), Remove, Undo, Cancel, Save; Back asks before
   it throws a change away. The dock is moved and sized, never removed.
 - Each card draws for the room it has, with no void and no clipped word (`docs/research/widgets-result.md`).
 - From the workstation: the simulator's Save sends its layout to the TV over the SSH the workstation already has

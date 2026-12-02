@@ -113,17 +113,6 @@ pub(super) fn widgets(hub: &Hub) -> Value {
             }).collect();
             out.insert("news".into(), json!({"items": items}));
         }
-        if let Some(source) = topics.get(crate::scrypted::TOPIC) {
-            let cameras: Vec<Value> = rows(&source["cameras"], 16).filter_map(|camera| {
-                let mut data = texts(camera, &[("name", 64), ("room", 64)]);
-                data.get("name")?;
-                if let Some(online) = camera["online"].as_bool() {
-                    data["online"] = json!(online);
-                }
-                Some(data)
-            }).collect();
-            out.insert("cameras".into(), json!({"state": state(source), "cameras": cameras}));
-        }
         if let Some(source) = topics.get(crate::onhome::TOPIC) {
             let tiles: Vec<Value> = rows(&source["tiles"], 24).filter_map(|tile| {
                 let mut data = texts(tile, &[("name", 80), ("words", 120), ("icon", 32), ("tone", 24), ("size", 24), ("group", 24)]);
@@ -134,28 +123,6 @@ pub(super) fn widgets(hub: &Hub) -> Value {
                 Some(data)
             }).collect();
             out.insert("onhome".into(), json!({"state": state(source), "tiles": tiles}));
-        }
-        let link = topics.get("ha.link");
-        let cards = topics.get("plugin.home-assistant.cards");
-        if link.is_some() || cards.is_some() {
-            let items: Vec<Value> = rows(cards.map_or(&Value::Null, |v| &v["items"]), 8).filter_map(|item| {
-                let c = item.pointer("/card/content")?;
-                let mut data = texts(c, &[("title", 80), ("role", 24)]);
-                data.get("title")?;
-                if let Some(icon) = c["icon"].as_str().and_then(|s| s.rsplit('/').next()).filter(|s| word(s)) {
-                    data["icon"] = json!(icon);
-                }
-                if let Some(fact) = c.pointer("/facts/0") {
-                    let label = fact["label"].as_str().unwrap_or("");
-                    let value = fact["value"].as_str().unwrap_or("");
-                    let detail = json!(format!("{label} {value}").trim());
-                    if let Some(detail) = display_text(&detail, 96) {
-                        data["detail"] = detail;
-                    }
-                }
-                Some(data)
-            }).collect();
-            out.insert("homeassistant".into(), json!({"state": link.map_or(Value::Null, state), "items": items}));
         }
         Value::Object(out)
     })

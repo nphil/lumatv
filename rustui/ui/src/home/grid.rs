@@ -27,24 +27,13 @@ pub struct Type {
 
 pub const TYPES: &[Type] = &[
     Type { id: "clock", title: "Clock", icon: "clock", min: (2, 3), want: &[(4, 4), (3, 4), (3, 3), (2, 3)], first_id: "clock", fixed: false, default_title: None },
-    Type {
-        id: "homeassistant",
-        title: "At home",
-        icon: "house-wifi",
-        min: (2, 3),
-        want: &[(4, 5), (4, 4), (3, 4), (3, 3), (2, 3)],
-        first_id: "home",
-        fixed: false,
-        default_title: Some("At home"),
-    },
     Type { id: "weather", title: "Weather", icon: "sun", min: (2, 3), want: &[(4, 6), (3, 6), (3, 4), (2, 4), (2, 3)], first_id: "weather", fixed: false, default_title: None },
     Type { id: "news", title: "News", icon: "file-text", min: (3, 4), want: &[(5, 7), (4, 6), (4, 5), (3, 5), (3, 4)], first_id: "news", fixed: false, default_title: None },
-    Type { id: "cameras", title: "Cameras", icon: "camera", min: (3, 3), want: &[(6, 5), (4, 5), (4, 4), (3, 4), (3, 3)], first_id: "cameras", fixed: false, default_title: None },
     Type { id: "onhome", title: "Smart home", icon: "house-wifi", min: (3, 3), want: &[(6, 9), (6, 7), (6, 5), (4, 9), (4, 5), (4, 4), (3, 4), (3, 3)], first_id: "onhome", fixed: false, default_title: Some("Smart home") },
     Type { id: "dock", title: "Apps", icon: "layout-grid", min: (3, 3), want: &[(12, 4), (6, 4), (6, 3), (4, 3), (3, 3)], first_id: "dock", fixed: true, default_title: None },
 ];
 /// The types the add list offers, in its order. The dock is moved and resized, never added or removed.
-pub const ADDABLE: &[&str] = &["clock", "homeassistant", "weather", "news", "cameras", "onhome"];
+pub const ADDABLE: &[&str] = &["clock", "weather", "news", "onhome"];
 /// The widths Settings offers, in columns of the twelve.
 pub const SIZES: &[(&str, &str, i64)] = &[("small", "Small", 4), ("half", "Half", 6), ("wide", "Wide", 8)];
 
@@ -125,7 +114,7 @@ impl Entry {
     pub fn kind_of(&self) -> Option<&'static Type> {
         type_of(&self.kind)
     }
-    /// The name a card goes by: its own title (the At-home card's), else its type's.
+    /// The name a card goes by: its own title, else its type's.
     pub fn title(&self) -> String {
         self.title.clone().unwrap_or_else(|| self.kind_of().map_or(self.kind.clone(), |t| t.title.to_owned()))
     }

@@ -1,7 +1,7 @@
 //! The Home Assistant plugin: one switch in Settings for everything on the TV that exists only for Home Assistant. It asks first
 //! ([`OPT_IN`]), as the helper's own plugins do, and while it is off none of it runs:
 //! - On Home does not listen (`onhome`): no Smart home card and no sheets of it, nothing for Home Assistant's LumaShow integration to dial;
-//! - the packaged `home-assistant` program (the room and doorbell of the At home card, Home Assistant's alerts) is left off the roster
+//! - the packaged `home-assistant` program (the doorbell pop-up, Home Assistant's alerts) is left off the roster
 //!   (`plugins::roster`), so it is not started, or is stopped, and lets go of the Home Assistant lease;
 //! - the weather comes from the built-in source whatever `base.weather` says (`homefeeds`), and the entity list is refused.
 //!
@@ -26,7 +26,7 @@ pub const OPT_IN: OptIn = OptIn {
         version: "1",
         permissions: &[],
     },
-    consent: "Shows what Home Assistant shares with this TV: the Smart home card and its sheets, the room and doorbell of the At home card \
+    consent: "Shows what Home Assistant shares with this TV: the Smart home card and its sheets, the doorbell pop-up \
               and Home Assistant's alerts, and lets the weather come from a Home Assistant weather entity. Home Assistant's LumaShow \
               integration connects to the TV on port 6054. The TV uses the Home Assistant link made from a shell (lumatv-helper ha-link) \
               and keeps its token on the TV.",

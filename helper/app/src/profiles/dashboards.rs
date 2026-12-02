@@ -3,6 +3,8 @@
 
 mod layouts;
 mod preview;
+mod retire;
+pub(super) use retire::CARDS_VERSION;
 
 use super::{Error, FILE_MAX, MARK, Profiles, Store, sha_hex, write_atomic_inner};
 use crate::http::{CLIENT_HEADER, Request, Response, error_response};

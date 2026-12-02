@@ -530,6 +530,9 @@ struct Index {
     /// The version of the scope table the profiles' files were made for; an index from before the table had one reads as 0.
     #[serde(default)]
     scope: u32,
+    /// Whether the stored dashboards have been through the retirement of the At home and Cameras cards; an older index reads as 0.
+    #[serde(default)]
+    cards: u32,
 }
 
 fn read_text(path: &Path) -> Option<String> {
@@ -696,6 +699,7 @@ impl Store {
                 switching: None,
                 work: Work::default(),
                 scope: 0,
+                cards: 0,
             },
             records: BTreeMap::new(),
             fails: HashMap::new(),
@@ -745,6 +749,11 @@ impl Store {
         }
         if self.ready && self.index.switching.is_none() {
             let _ = self.finish_dashboard();
+            if self.index.cards < dashboards::CARDS_VERSION {
+                if let Err(e) = self.take_cards() {
+                    crate::log_warn!("profiles: the retired cards were not removed yet: {e:?}");
+                }
+            }
         }
     }
 
@@ -970,6 +979,7 @@ impl Store {
             switching: None,
             work: Work::default(),
             scope: SCOPE_VERSION,
+            cards: 0,
         };
         self.materialize(&owner_id)?;
         self.write_index()

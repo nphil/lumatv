@@ -8,7 +8,7 @@
 //! page shows the address and whether a token is kept, and can forget them: that only ever takes access away.
 //!
 //! The plugin asks first, as the cameras do: off, the page is its switch in the words of its entry under `firstParty` in the `plugins`
-//! topic, and the Smart home card, the At home card's room and doorbell, Home Assistant's alerts and the weather's entity are gone; off is
+//! topic, and the Smart home card, the doorbell pop-up, Home Assistant's alerts and the weather's entity are gone; off is
 //! one press. The link outlasts the switch: the TV's voice and its ESPHome device use it whatever the switch says.
 
 use crate::panels::hub;

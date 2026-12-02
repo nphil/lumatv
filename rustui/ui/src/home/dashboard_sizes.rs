@@ -96,28 +96,6 @@ pub(super) fn choices(layout: &Value, kind: &str, current: Option<&Entry>, theme
                     (0, "Quick controls")
                 }
             }
-            "homeassistant" => {
-                let room = h - metrics.label - 12.0;
-                let rows = (room / (metrics.label + metrics.caption + 12.0).max(76.0)).floor() as usize;
-                match rows {
-                    0 => return None,
-                    1 => (0, "One home update"),
-                    2..=3 => (1, "A few home updates"),
-                    _ => (2, "More home updates"),
-                }
-            }
-            "cameras" => {
-                let room = h - metrics.label - 12.0;
-                let details = metrics.label + metrics.caption + 4.0;
-                let minimum = if room >= details { details } else { metrics.label + 4.0 };
-                let rows = (room / (64.0 * scale).min(room).max(minimum)).floor() as usize;
-                match rows {
-                    0 => return None,
-                    1 => (0, "One camera preview"),
-                    2..=3 => (1, "A few camera previews"),
-                    _ => (2, "More camera previews"),
-                }
-            }
             "news" => {
                 let title_rows = if h >= 400.0 { 3.0 } else if h >= 200.0 { 2.0 } else { 1.0 };
                 let summary = h - 2.0 * metrics.caption - 22.0 - title_rows * metrics.body;

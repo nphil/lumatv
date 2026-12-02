@@ -1,4 +1,4 @@
-//! Still pictures for Home's cameras card, through the same helper frame route as CameraFrame.qml.
+//! Still pictures for the Smart home card's camera tiles, through the same helper frame route as CameraFrame.qml.
 //! The Cameras planner bounds concurrent asks and paces each next ask after its answer. Home uses a
 //! separate tag band so its answers cannot reach the full-screen viewer's picture store.
 use crate::cameras::pics::{Planner, Want};

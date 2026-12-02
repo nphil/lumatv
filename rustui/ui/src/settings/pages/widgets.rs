@@ -237,11 +237,10 @@ mod tests {
 
     #[test]
     fn a_width_set_on_home_marks_no_size_and_says_the_width_and_a_size_pressed_sets_it() {
-        // the owner's layout on the set (2026-11-06): Clock and Smart home 7 of the 12 columns, Weather 5, At home hidden, no News or Cameras
+        // the owner's layout on the set (2026-11-06): Clock and Smart home 7 of the 12 columns, Weather 5, no News
         let mut w = world();
         w.layout = grid::tidy_layout(&json!({"grid": {"rows": 16}, "widgets": [
             {"id": "clock", "type": "clock", "col": 0, "row": 0, "span": 7, "rows": 4},
-            {"id": "home", "type": "homeassistant", "col": 0, "row": 4, "span": 7, "rows": 5, "hidden": true},
             {"id": "weather", "type": "weather", "col": 7, "row": 0, "span": 5, "rows": 9},
             {"id": "dock", "type": "dock", "col": 0, "row": 9, "span": 12, "rows": 7},
             {"id": "onhome", "type": "onhome", "col": 0, "row": 4, "span": 7, "rows": 5}]}));
@@ -250,11 +249,9 @@ mod tests {
             r.iter().filter(|x| x.tab == 0 && x.kind == Kind::Seg && x.id != "reset").map(|x| (x.label.as_str(), x.index, x.detail.as_str())).collect();
         assert_eq!(shown, [
             ("Clock", None, "7 of 12 columns"),
-            ("At home", Some(0), ""),
             ("Weather", None, "5 of 12 columns"),
             ("Smart home", None, "7 of 12 columns"),
-            ("News", Some(0), ""),
-            ("Cameras", Some(0), "")
+            ("News", Some(0), "")
         ]);
         // Small sets Weather to 4 columns
         let ops = (row(&r, "w:weather").act.as_ref().unwrap())(Arg::Index(1));

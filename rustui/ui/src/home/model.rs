@@ -166,7 +166,6 @@ pub enum Request {
     Notifications,
     /// The drawer with the focus on the group of this source (OK on its glyph in the status bar's strip, or on the ticker's line).
     NotificationsAt(String),
-    Cameras,
     /// The camera viewer at full size, for the camera of the cameras topic with this id (OK on a camera item of the smart-home card), opened
     /// on the picture the card shows of it.
     CameraFull(String),
@@ -235,7 +234,7 @@ pub struct Home {
     /// What a layer's close asked of the helper, sent with the next update.
     deferred: Vec<Effect>,
     pub news: Value,
-    /// The helper's `plugins` roster, its `ha.link` and the plugins' `plugin.<id>.cards`: what the At-home card is drawn from.
+    /// The helper's `plugins` roster, its `ha.link` and the plugins' `plugin.<id>.cards`: what the Settings pages and the saver glance are drawn from.
     pub plugins: hub::Topics,
     pub cameras: Value,
     /// The helper's `onhome` topic: what Home Assistant shares with the TV, as tiles in words.
@@ -582,12 +581,12 @@ impl Home {
         self.theme_preview = preview;
     }
 
-    /// The cards on Home (not the dock, not hidden), in the layout's order; the cameras' card only while the Cameras plugin is on, the Smart home
-    /// and At home cards only while the Home Assistant plugin is.
+    /// The cards on Home (not the dock, not hidden), in the layout's order; the Smart home card only while the Home Assistant plugin is on.
     pub fn cards(&self) -> Vec<Entry> {
         let mut cards = self.laid_out();
-        let (cameras_off, ha_off) = (self.cameras_off(), self.ha_off());
-        cards.retain(|e| !(cameras_off && e.kind == "cameras") && !(ha_off && matches!(e.kind.as_str(), "onhome" | "homeassistant")));
+        if self.ha_off() {
+            cards.retain(|e| e.kind != "onhome");
+        }
         cards
     }
 
@@ -596,7 +595,7 @@ impl Home {
         grid::entries(&self.layout).into_iter().filter(|e| !e.is_dock() && !e.hidden).collect()
     }
 
-    /// The helper says the Cameras plugin is switched off; no word from it is not off.
+    /// The helper says the Cameras plugin is switched off (its status button goes); no word from it is not off.
     fn cameras_off(&self) -> bool {
         self.cameras.get("state").and_then(Value::as_str) == Some("off")
     }
@@ -1519,24 +1518,21 @@ impl Home {
                     self.redraw(out);
                 }
             }
-            "plugins" | "ha.link" => {
+            "plugins" => {
                 let was_off = self.ha_off();
                 self.plugins.insert(topic.to_owned(), data.clone());
-                // the Home Assistant plugin was switched: its cards come or go
+                // the Home Assistant plugin was switched: the Smart home card comes or goes
                 if self.ha_off() != was_off {
                     self.layout_rev += 1;
                     self.register();
                     self.redraw(out);
                 }
             }
-            t if t.starts_with("plugin.") && t.ends_with(".cards") => {
-                self.plugins.insert(topic.to_owned(), data.clone());
-            }
             "cameras" => {
                 let was_off = self.cameras_off();
                 self.cameras = data.clone();
                 self.feed_smarts();
-                // the Cameras plugin was switched: its status button and its card come or go
+                // the Cameras plugin was switched: its status button comes or goes
                 if self.cameras_off() != was_off {
                     self.layout_rev += 1;
                     self.register();
@@ -2229,8 +2225,6 @@ impl Home {
     // ---- cards
     fn has_inner(&self, wid: &str) -> bool {
         match self.cards().iter().find(|e| e.id == wid).map(|e| e.kind.as_str()) {
-            // the plugins' chips take the keys only while there are some; with none the card opens Home Assistant's page
-            Some("homeassistant") => !self.ha_items().is_empty(),
             Some("news") => true,
             Some("onhome") => self.smart_of(wid).is_some_and(|s| !s.items().is_empty()),
             // with a week it is entered; without one (no reading yet) OK opens the full-screen view
@@ -2720,7 +2714,6 @@ impl Home {
             return true;
         }
         let n = match kind.as_str() {
-            "homeassistant" => self.ha_items().len(),
             "news" => self.news_items().len(),
             _ => 0,
         };
@@ -2735,14 +2728,6 @@ impl Home {
             "up" => self.inner_index = Some(if i >= cols { i - cols } else { i }),
             "down" => self.inner_index = Some(if i + cols < n { i + cols } else { i }),
             "ok" => {
-                if kind == "homeassistant"
-                    && let Some(card) = self.ha_items().get(i)
-                    && let Some(a) = card.pointer("/card/actions/0/action").and_then(Value::as_str)
-                {
-                    let plugin = card.get("pluginId").and_then(Value::as_str).unwrap_or(hub::HA).to_owned();
-                    let target = card.pointer("/card/actions/0/target").and_then(Value::as_str);
-                    out.push(Effect::Post { path: format!("/v1/plugins/{plugin}/actions/{a}"), body: target.map_or_else(|| json!({}), |t| json!({"target": t})) });
-                }
                 if kind == "news"
                     && let Some(item) = self.news_items().get(i)
                 {
@@ -2776,14 +2761,8 @@ impl Home {
 
     fn activate_card(&mut self, wid: &str, out: &mut Vec<Effect>) {
         let kind = self.cards().iter().find(|e| e.id == wid).map(|e| e.kind.clone()).unwrap_or_default();
-        if kind == "homeassistant" {
-            self.requests.push(Request::SettingsPage("homeassistant".into()));
-        }
         if kind == "onhome" {
             self.requests.push(Request::SettingsPage("onhome".into()));
-        }
-        if kind == "cameras" {
-            self.requests.push(Request::Cameras);
         }
         if kind == "weather" {
             self.open_weather(out);
@@ -2798,22 +2777,8 @@ impl Home {
         self.redraw(out);
     }
 
-    /// The chips of the At-home card: every connected plugin's cards but those Home draws in full elsewhere, the most urgent first.
-    pub fn ha_items(&self) -> Vec<Value> {
-        hub::home_cards(&self.plugins)
-    }
-
-    /// What the At-home card says when there is no chip: Home Assistant's own state, from the same roster and lease as Settings' page.
-    pub fn ha_lane(&self) -> hub::Lane {
-        hub::lane_none(self.plugins.get("plugins").unwrap_or(&Value::Null), self.plugins.get("ha.link").unwrap_or(&Value::Null))
-    }
-
     pub fn news_items(&self) -> Vec<Value> {
         self.news.pointer("/doc/items").and_then(Value::as_array).cloned().unwrap_or_default()
-    }
-
-    pub fn camera_items(&self) -> Vec<Value> {
-        self.cameras.get("cameras").and_then(Value::as_array).cloned().unwrap_or_default()
     }
 
     // ---- the layers over Home
@@ -4008,12 +3973,6 @@ mod tests {
         }
     }
 
-    /// The helper's `plugins` topic as the TV answers it, with the roster of the helper's own plugins and the owner's.
-    fn roster(owner: Value) -> Value {
-        let own = |id: &str| json!({"class": "S", "firstParty": true, "id": id, "name": id, "registered": true, "state": "connected", "version": "1"});
-        json!({"firstParty": [own("weather"), own("news"), own("clock")], "plugins": owner, "problem": null})
-    }
-
     #[test]
     fn ok_on_the_weather_card_opens_the_weather_view_left_and_right_walk_it_and_back_closes() {
         let mut h = home();
@@ -4879,65 +4838,6 @@ mod tests {
         assert_eq!(h.take_requests(), vec![Request::SettingsPage("onhome".into())]);
     }
 
-    fn lane(h: &Home) -> (&'static str, &'static str, &'static str) {
-        let l = h.ha_lane();
-        (l.title, l.sub, l.role)
-    }
-
-    #[test]
-    fn the_at_home_card_with_no_chip_says_what_home_assistants_page_says_from_the_same_roster_and_lease() {
-        let mut h = home();
-        let helper = |h: &mut Home, topic: &str, data: Value| {
-            h.update(&Input::Helper { topic: topic.into(), data }, 1100);
-        };
-        helper(&mut h, "plugins", roster(json!([])));
-        assert_eq!(lane(&h), ("Home Assistant", "Not switched on", "muted"), "the TV's own answer: no owner plugins");
-        let plugin = |state: &str| json!([{"id": "home-assistant", "name": "Home Assistant", "state": state}]);
-        helper(&mut h, "plugins", roster(plugin("inert")));
-        assert_eq!(lane(&h), ("Home Assistant", "Cannot run", "warning"));
-        helper(&mut h, "plugins", roster(json!([{"id": "home-assistant", "state": "waiting", "reason": "crashed"}])));
-        assert_eq!(lane(&h), ("Home Assistant", "Not running", "warning"));
-        helper(&mut h, "plugins", roster(plugin("connected")));
-        assert_eq!(lane(&h), ("Home Assistant", "Not linked", "muted"), "no lease topic yet");
-        helper(&mut h, "ha.link", json!({"state": "auth_failed"}));
-        assert_eq!(lane(&h), ("Home Assistant", "Token refused", "danger"));
-        helper(&mut h, "ha.link", json!({"state": "offline"}));
-        assert_eq!(lane(&h), ("Home Assistant", "Offline", "warning"));
-        helper(&mut h, "ha.link", json!({"state": "connected"}));
-        assert_eq!(lane(&h), ("Home Assistant", "Nothing to show", "muted"));
-        assert!(h.ha_items().is_empty());
-    }
-
-    #[test]
-    fn the_at_home_chips_are_every_connected_plugins_cards_but_the_ones_home_draws_itself_the_most_urgent_first_and_a_tap_goes_to_the_plugin_that_owns_it() {
-        let mut h = home();
-        h.update(&Input::Helper { topic: "plugins".into(), data: roster(json!([{"id": "home-assistant", "state": "connected"}, {"id": "lock", "state": "waiting"}])) }, 1100);
-        let card = |id: &str, priority: &str, action: Option<&str>| {
-            let actions = action.map(|a| json!([{"id": "a", "label": "Do", "action": a, "target": "movie"}])).unwrap_or(json!([]));
-            json!({"id": id, "revision": 1, "card": {"size": "half", "priority": priority, "content": {"type": "facts", "title": id, "role": "accent", "facts": []}, "actions": actions}})
-        };
-        h.update(&Input::Helper { topic: "plugin.home-assistant.cards".into(), data: json!({"items": [card("room", "new", None), card("doorbell", "ringing", Some("answer"))]}) }, 1101);
-        h.update(&Input::Helper { topic: "plugin.weather.cards".into(), data: json!({"items": [card("now", "new", None)]}) }, 1102);
-        h.update(&Input::Helper { topic: "plugin.lock.cards".into(), data: json!({"items": [card("front", "new", None)]}) }, 1103);
-        let ids: Vec<(String, String)> = h.ha_items().iter().map(|c| (c["pluginId"].as_str().unwrap().into(), c["id"].as_str().unwrap().into())).collect();
-        assert_eq!(ids, vec![("home-assistant".to_string(), "doorbell".to_string()), ("home-assistant".to_string(), "room".to_string())], "ringing first; weather is Home's own card; lock is not connected");
-        let wid = h.cards().iter().find(|e| e.kind == "homeassistant").map(|e| e.id.clone()).expect("the card");
-        let mut out = Vec::new();
-        h.inner_index = Some(0);
-        assert!(h.inner_key(&wid, "ok", &mut out));
-        assert_eq!(out, vec![Effect::Post { path: "/v1/plugins/home-assistant/actions/answer".into(), body: json!({"target": "movie"}) }]);
-    }
-
-    #[test]
-    fn ok_on_the_at_home_card_with_no_chip_opens_home_assistants_page() {
-        let mut h = home();
-        let wid = h.cards().iter().find(|e| e.kind == "homeassistant").map(|e| e.id.clone()).expect("the card");
-        assert!(!h.has_inner(&wid), "no chip, no inner layer");
-        let mut out = Vec::new();
-        h.activate_card(&wid, &mut out);
-        assert_eq!(h.take_requests(), vec![Request::SettingsPage("homeassistant".into())]);
-    }
-
     #[test]
     fn camera_stills_pause_when_home_is_hidden_asleep_or_has_a_sheet() {
         let mut h = home();
@@ -5364,48 +5264,41 @@ mod tests {
     }
 
     #[test]
-    fn switched_off_the_cameras_lose_their_button_and_their_card_and_get_them_back_when_switched_on() {
+    fn switched_off_the_cameras_lose_their_button_and_get_it_back_when_switched_on() {
         let theme = lumatv_tokens::Tokens::shipped().json().clone();
         let shipped: Value = serde_json::from_str(include_str!("../../../../payload/theme/layout.json")).unwrap();
-        let layout = json!({"grid": {"rows": 16}, "widgets": [{"id": "cams", "type": "cameras", "col": 0, "row": 0, "span": 6, "rows": 4},
-                                         {"id": "dock", "type": "dock", "col": 0, "row": 9, "span": 12, "rows": 7, "tile": 120, "gap": 16, "padY": 40, "fade": 110}]});
+        let layout = json!({"grid": {"rows": 16}, "widgets": [{"id": "dock", "type": "dock", "col": 0, "row": 9, "span": 12, "rows": 7, "tile": 120, "gap": 16, "padY": 40, "fade": 110}]});
         let mut h = Home::new(theme, shipped, layout);
         h.start(1000);
         let kinds = |h: &Home| h.status_items().iter().map(|it| kind_of(it).to_owned()).collect::<Vec<_>>();
-        let cards = |h: &Home| h.cards().into_iter().map(|e| e.id).collect::<Vec<_>>();
-        assert_eq!((kinds(&h)[1].as_str(), cards(&h)), ("cameras", vec!["cams".to_owned()]), "no word from the helper is not off");
+        assert_eq!(kinds(&h)[1], "cameras", "no word from the helper is not off");
         let rev = h.chrome_rev();
         h.update(&Input::Helper { topic: "cameras".into(), data: json!({"state": "off", "cameras": []}) }, 1100);
         assert_eq!(kinds(&h), ["search", "notifications", "settings", "profile"]);
-        assert!(cards(&h).is_empty());
-        let card = h.widget_id("cams").unwrap();
-        assert!(h.focus.frame(card).is_none(), "nothing to reach");
-        assert_ne!(h.chrome_rev(), rev, "the cards are made again");
+        assert_ne!(h.chrome_rev(), rev, "the chrome is made again");
         h.update(&Input::Helper { topic: "cameras".into(), data: json!({"state": "unlinked", "cameras": []}) }, 1200);
-        assert_eq!((kinds(&h)[1].as_str(), cards(&h)), ("cameras", vec!["cams".to_owned()]));
-        assert!(h.focus.frame(card).is_some(), "the card is reached by the arrows again");
+        assert_eq!(kinds(&h)[1], "cameras");
     }
 
     #[test]
-    fn switched_off_home_assistant_loses_its_cards_and_gets_them_back_when_switched_on() {
+    fn switched_off_home_assistant_loses_its_card_and_gets_it_back_when_switched_on() {
         let theme = lumatv_tokens::Tokens::shipped().json().clone();
         let shipped: Value = serde_json::from_str(include_str!("../../../../payload/theme/layout.json")).unwrap();
         let layout = json!({"grid": {"rows": 16}, "widgets": [{"id": "smart", "type": "onhome", "col": 0, "row": 0, "span": 6, "rows": 4},
-                                         {"id": "athome", "type": "homeassistant", "col": 6, "row": 0, "span": 6, "rows": 4},
                                          {"id": "dock", "type": "dock", "col": 0, "row": 9, "span": 12, "rows": 7, "tile": 120, "gap": 16, "padY": 40, "fade": 110}]});
         let mut h = Home::new(theme, shipped, layout);
         h.start(1000);
         let cards = |h: &Home| h.cards().into_iter().map(|e| e.id).collect::<Vec<_>>();
-        assert_eq!(cards(&h), ["smart", "athome"], "no word from the helper is not off");
+        assert_eq!(cards(&h), ["smart"], "no word from the helper is not off");
         let switch = |state: &str| json!({"plugins": [], "firstParty": [{"id": "home-assistant", "state": state, "firstParty": true}]});
         let rev = h.chrome_rev();
         h.update(&Input::Helper { topic: "plugins".into(), data: switch("off") }, 1100);
         assert!(cards(&h).is_empty());
         let card = h.widget_id("smart").unwrap();
         assert!(h.focus.frame(card).is_none(), "nothing to reach");
-        assert_ne!(h.chrome_rev(), rev, "the cards are made again");
+        assert_ne!(h.chrome_rev(), rev, "the card is made again");
         h.update(&Input::Helper { topic: "plugins".into(), data: switch("on") }, 1200);
-        assert_eq!(cards(&h), ["smart", "athome"]);
+        assert_eq!(cards(&h), ["smart"]);
         assert!(h.focus.frame(card).is_some(), "the card is reached by the arrows again");
     }
 

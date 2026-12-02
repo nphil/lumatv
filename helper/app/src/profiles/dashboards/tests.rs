@@ -199,10 +199,8 @@ fn a_dock_only_home_can_add_every_kind_of_native_widget() {
     let layout = json!({"widgets": [
         dock(blank),
         {"id":"clock","type":"clock","col":0,"row":0,"span":2,"rows":3},
-        {"id":"home","type":"homeassistant","col":2,"row":0,"span":2,"rows":3},
         {"id":"weather","type":"weather","col":4,"row":0,"span":2,"rows":3},
         {"id":"news","type":"news","col":6,"row":0,"span":3,"rows":4},
-        {"id":"cameras","type":"cameras","col":9,"row":0,"span":3,"rows":3},
         {"id":"onhome","type":"onhome","col":0,"row":4,"span":3,"rows":3},
     ]});
     let (status, saved) = rig.post(blank, "save", id, json!({"layout":layout}));
@@ -211,8 +209,7 @@ fn a_dock_only_home_can_add_every_kind_of_native_widget() {
     for kind in grid::ADDABLE {
         assert!(saved.iter().any(|w| w["type"] == *kind));
     }
-    assert_eq!(saved[2]["title"], "At home");
-    assert_eq!(saved[6]["title"], "Smart home");
+    assert_eq!(saved[4]["title"], "Smart home");
 }
 
 #[test]
