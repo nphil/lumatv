@@ -20,6 +20,7 @@ pub mod pane;
 pub mod picture;
 pub mod pointer;
 pub mod screen;
+pub mod segmented;
 #[cfg(test)]
 pub mod testkit;
 pub mod text;
@@ -57,6 +58,7 @@ pub mod z {
 
 pub use flow::{Flow, Lifted, Spec};
 pub use focus::{Dir, Focus, Id, Moved, Region, Scope};
+pub use segmented::{Ask, Label, Segmented};
 
 /// What a screen is built with: the toolkit's context (scene, fonts, look) and the TV's tokens.
 pub struct Kit {
