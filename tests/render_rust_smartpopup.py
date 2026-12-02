@@ -11,6 +11,7 @@ them (dark/light, 100/200 %) beside the mock stills of the brief.
 """
 import argparse
 import json
+import time
 import os
 import sys
 import threading
@@ -62,8 +63,28 @@ def feeds(hidden):
     return {'onhome': dict(d['onhome'], tiles=tiles), 'onhome_arrange': arrange(hidden), 'cameras': d['cameras']}
 
 
+class Helper(B.FakeHelper):
+    """host_budget's helper, but a door's history is the states it was in (a bar of them), as the helper's is, and the cameras give their stills."""
+
+    def do_GET(self):
+        if self.path.startswith('/v1/onhome/history') and 'id=binary_sensor' in self.path:
+            query = dict(part.split('=', 1) for part in self.path.partition('?')[2].split('&') if '=' in part)
+            rng = query.get('range', '24h')
+            span = {'1h': 3600, '6h': 6 * 3600, '24h': 86400, '7d': 7 * 86400, '30d': 30 * 86400}.get(rng, 86400) * 1000
+            now = int(time.time() * 1000)
+            cuts = [now - span + span * k // 12 for k in range(13)]
+            states = ['off', 'off', 'on', 'off', 'off', 'off', 'on', 'on', 'off', 'off', 'off', 'off']
+            bands = [[cuts[k], cuts[k + 1], states[k]] for k in range(12)]
+            return self.reply({"history": {"id": query.get('id', ''), "range": rng, "from": now - span, "to": now, "source": "history", "kind": "binary",
+                                           "class": "door", "bands": bands, "changes": 4, "now": "off", "last_change": cuts[8]}})
+        return super().do_GET()
+
+
+B.OWNER = True
+
+
 def host(steps, wait, hidden, mode='dark', scale=None):
-    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), B.FakeHelper)
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Helper)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     port = server.server_address[1]
     try:

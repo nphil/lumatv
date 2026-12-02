@@ -438,6 +438,11 @@ fn stepper_h(m: &Metrics, under: &str) -> f32 {
     big(m) + if under.is_empty() { 0.0 } else { m.caption + 4.0 } + 24.0
 }
 
+/// A choice's caption: the big sizes leave it out, as its glyphs say what they are and the line it takes is the chart's.
+pub fn shown<'a>(m: &Metrics, title: &'a str) -> &'a str {
+    if m.scale > 1.5 { "" } else { title }
+}
+
 /// The pane for a spec: at a large text setting a tall one is laid out again with less air so that it fits the screen.
 pub fn layout(m: &Metrics, spec: &Spec) -> Layout {
     let l = lay_out(m, spec, false);
@@ -477,7 +482,7 @@ fn lay_out(m: &Metrics, spec: &Spec, tight: bool) -> Layout {
             Row::Action { .. } => action_h,
             Row::Bar { buttons, choice, rule, .. } => {
                 let lines = bar_lines(buttons, choice);
-                let line_h = btn_h.max(tray + choice.as_ref().map_or(0.0, |c| cap(&c.title)));
+                let line_h = btn_h.max(tray + choice.as_ref().map_or(0.0, |c| cap(shown(m, &c.title))));
                 lines as f32 * line_h + (lines - 1) as f32 * gap + if *rule { gap } else { 0.0 }
             }
             Row::Reading { .. } => big(m) + 4.0,
@@ -573,7 +578,7 @@ fn lay_out(m: &Metrics, spec: &Spec, tight: bool) -> Layout {
             Row::Bar { buttons, choice, rule, .. } => {
                 let top = y + if *rule { gap } else { 0.0 };
                 let lines = bar_lines(buttons, choice);
-                let line_h = btn_h.max(tray + choice.as_ref().map_or(0.0, |c| cap(&c.title)));
+                let line_h = btn_h.max(tray + choice.as_ref().map_or(0.0, |c| cap(shown(m, &c.title))));
                 let mut x = x0;
                 for b in buttons {
                     let w = button_w(m, b, u);
@@ -581,7 +586,7 @@ fn lay_out(m: &Metrics, spec: &Spec, tight: bool) -> Layout {
                     x += w + gap;
                 }
                 if let Some(c) = choice {
-                    let ct = cap(&c.title);
+                    let ct = cap(shown(m, &c.title));
                     let cell = tray.max((52.0 * u).round());
                     let w = cell * c.labels.len() as f32;
                     let cy = top + if lines == 2 { line_h + gap } else { 0.0 };

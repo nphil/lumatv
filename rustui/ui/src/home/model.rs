@@ -1268,7 +1268,7 @@ impl Home {
     }
 
     fn camera_stills_visible(&self) -> bool {
-        self.active && self.screen_on && self.layer == Layer::None && !self.calm && self.cameras.get("state").and_then(Value::as_str) == Some("ready")
+        self.active && self.screen_on && (self.layer == Layer::None || (self.layer == Layer::OnHome && self.popup_camera().is_some())) && !self.calm && self.cameras.get("state").and_then(Value::as_str) == Some("ready")
     }
 
     fn tick(&mut self, out: &mut Vec<Effect>) {
@@ -2531,6 +2531,11 @@ impl Home {
         let data = self.popup_data()?;
         let p = self.popup.as_ref()?;
         Some((p.spec(&data.ctx(), self.now), &p.state))
+    }
+
+    /// The camera whose view the open pop-up shows.
+    pub fn popup_camera(&self) -> Option<&str> {
+        self.popup.as_ref()?.camera()
     }
 
     /// Whether the thing the open pop-up is for has left Home.

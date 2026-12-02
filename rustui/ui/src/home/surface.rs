@@ -1545,7 +1545,9 @@ impl HomeSurface {
                     self.popup = Some(super::popup_surface::PopupSurface::new(kit, &spec, state, Z_LAYERS + 40)?);
                 }
                 if let Some(p) = &mut self.popup {
-                    p.update(kit, &spec, state)?;
+                    let cam = home.popup_camera();
+                    let still = cam.and_then(|c| Some((home.stills.picture(c)?, home.stills.revision_of(c))));
+                    p.update(kit, &spec, state, still)?;
                 }
             }
             None => self.popup = None,

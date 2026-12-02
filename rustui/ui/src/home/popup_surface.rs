@@ -14,7 +14,7 @@ use crate::kit::Kit;
 use crate::kit::button::{danger_ink, faded};
 use crate::kit::motion::Beat;
 use crate::kit::pane::{PaneKind, glass_of};
-use crate::kit::picture::Picture;
+use crate::kit::picture::{Fit, Picture};
 use crate::kit::segmented::{self, Label, Segmented};
 use crate::kit::text::role_style;
 use compositor_protocol::{Ease, Props, Rgba};
@@ -87,7 +87,9 @@ fn lines_of(m: &super::onhome::layout::Metrics, spec: &Spec, lay: &Layout) -> Ve
                 for (b, f) in buttons.iter().zip(&at.parts) {
                     out.push(said(rel(Frame::new(f.x, f.bottom() - m.caption - (f.h * 0.14).round(), f.w, m.caption)), TypeRole::Caption, None, Align::Centre, Ink::Main, &b.label));
                 }
-                if let (Some(c), Some(f)) = (choice, ex.first()) {
+                if let (Some(c), Some(f)) = (choice, ex.first())
+                    && !popup::shown(m, &c.title).is_empty()
+                {
                     out.push(cap(*f, &c.title, Align::Left));
                 }
             }
@@ -234,6 +236,8 @@ struct Look {
     cursor: usize,
     window: usize,
     hover: Option<(usize, Option<usize>)>,
+    /// How many stills the camera's picture is of (0: none).
+    still: u64,
 }
 
 pub struct PopupSurface {
@@ -288,7 +292,7 @@ impl PopupSurface {
         words.set_props(Props::at(lay.pane.x, lay.pane.y));
         let mut me = Self { _scrim: scrim, _pane: pane, pad: None, art, words, segments: Vec::new(), picture: None, ring: None, layout: lay, shape: spec.shape(), drawn: None, pal: Pal::of(kit), z, first: true };
         me.build_segments(kit, spec)?;
-        me.update(kit, spec, state)?;
+        me.update(kit, spec, state, None)?;
         Ok(me)
     }
 
@@ -330,8 +334,9 @@ impl PopupSurface {
     }
 
     /// Shows the spec's values and where the focus is: the words, the picture, the pad and the sliders.
-    pub fn update(&mut self, kit: &mut Kit, spec: &Spec, state: &State) -> std::io::Result<()> {
-        let look = Look { spec: spec.clone(), focus: state.at(spec), cursor: state.cursor, window: state.window, hover: state.hover };
+    /// `still` is the camera's picture with the count of stills it is of, for a camera's pop-up.
+    pub fn update(&mut self, kit: &mut Kit, spec: &Spec, state: &State, still: Option<(&Picture, u64)>) -> std::io::Result<()> {
+        let look = Look { spec: spec.clone(), focus: state.at(spec), cursor: state.cursor, window: state.window, hover: state.hover, still: still.map_or(0, |s| s.1) };
         if self.drawn.as_ref() == Some(&look) {
             return Ok(());
         }
@@ -341,7 +346,7 @@ impl PopupSurface {
         let said = lines_of(&m, spec, &lay);
         let changes: Vec<(usize, &str, Rgba)> = said.iter().enumerate().map(|(i, s)| (i, s.text.as_str(), Self::ink(kit, s.ink))).collect();
         self.words.set_many(kit, &changes);
-        self.paint(kit, spec, state, &look)?;
+        self.paint(kit, spec, state, &look, still.map(|s| s.0))?;
         self.glide(kit, spec, state)?;
         for (i, seg) in &mut self.segments {
             let (chosen, cells, row_cursor) = match &spec.rows[*i] {
@@ -386,7 +391,7 @@ impl PopupSurface {
         Ok(())
     }
 
-    fn paint(&mut self, kit: &mut Kit, spec: &Spec, state: &State, look: &Look) -> std::io::Result<()> {
+    fn paint(&mut self, kit: &mut Kit, spec: &Spec, state: &State, look: &Look, still: Option<&Picture>) -> std::io::Result<()> {
         let pal = self.pal;
         let lay = self.layout.clone();
         let pane = lay.pane;
@@ -563,6 +568,12 @@ impl PopupSurface {
                     Row::Preview => {
                         let f = rel(at.parts[0]);
                         canvas.rounded(f, radius, pal.wash(0.08));
+                        if let Some(pic) = still {
+                            let (w, h) = (f.w as u32, f.h as u32);
+                            let mut fitted = pic.fitted(w, h, Fit::Cover);
+                            fitted.round_corners(radius);
+                            canvas.picture(&fitted, f.x as i32, f.y as i32, w, h);
+                        }
                     }
                     Row::List { items, .. } => {
                         for (k, f) in at.parts.iter().enumerate() {

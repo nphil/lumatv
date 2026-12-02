@@ -18,8 +18,6 @@ use serde_json::Value;
 
 /// How long a refusal is said in the header.
 const NOTICE_MS: u64 = 4000;
-/// The glyph of Pin: the icon set has no pin of its own, so a star stands for it.
-const PIN: &str = "star";
 
 /// What the card's footer offers for the item in front.
 #[derive(Clone, Debug, PartialEq)]
@@ -114,7 +112,7 @@ fn footer(foot: &Foot) -> Row {
     let buttons = foot_acts(foot)
         .into_iter()
         .map(|a| match a {
-            Foot3::Pin => Btn { label: if foot.pinned { "Pinned" } else { "Pin" }.into(), glyph: PIN, on: foot.pinned },
+            Foot3::Pin => Btn { label: if foot.pinned { "Pinned" } else { "Pin" }.into(), glyph: "pin", on: foot.pinned },
             Foot3::Move => Btn { label: "Move".into(), glyph: "move", on: false },
             Foot3::Hide => Btn { label: "Hide".into(), glyph: "eye-off", on: false },
         })
@@ -221,6 +219,14 @@ fn speed_labels(n: usize) -> Vec<Label> {
 }
 
 impl Popup {
+    /// The camera this pop-up shows.
+    pub fn camera(&self) -> Option<&str> {
+        match &self.body {
+            Body::Camera(c) => Some(c),
+            _ => None,
+        }
+    }
+
     /// What kind of pop-up it is, for the state the harnesses read.
     pub fn kind(&self) -> &'static str {
         match self.body {
@@ -352,7 +358,7 @@ impl Popup {
         }
         let has = |r: CRow| s.rows.contains(&r);
         let full = self.wheel || !has(CRow::Hue);
-        let level = |name: &str| Row::Slider { id: name.into(), title: "Brightness".into(), text: format!("{}%", (s.level * 100.0).round() as i64), share: Some(s.level), tint: None, stops: None };
+        let level = |name: &str| Row::Slider { id: name.into(), title: "Brightness".into(), text: format!("{}%", (s.level * 100.0).round() as i64), share: Some(s.level), tint: Some(s.rgb()), stops: None };
         if full && has(CRow::Hue) {
             rows.push(Row::Ring { id: "hue".into(), hue: s.hue / 360.0, tint: s.rgb() });
             if has(CRow::Saturation) {
