@@ -25,6 +25,7 @@ use super::smart::{Smart, Swatch, swatches};
 use crate::home::stills::Stills;
 use crate::home::surface::{HIDDEN, Lift, Z_CARDS};
 use crate::kit::pane::glass_of;
+use crate::kit::reflow::Reflow;
 use crate::home::widgets::{Canvas, PAD_SIDE, PAD_TOP, Pictures, Words};
 use crate::kit::focus::{Id, Region};
 use crate::kit::motion::Beat;
@@ -200,6 +201,13 @@ struct ItemView {
     left_ms: Option<u64>,
     /// The box, in the scroller's space.
     rect: Frame,
+    /// The box in the space of the card's holder, whose origin is the box's centre.
+    local: Frame,
+    /// The key of the card in the structure's reflow.
+    key_n: u32,
+    /// Everything of the card hangs under this, inside its holder: it dims as a whole while another card is lifted.
+    dimmer: Option<Group>,
+    dim: bool,
     cell: parts::Cell,
     drawn: Option<Drawn>,
     glyph: Option<ImageLayer>,
@@ -231,8 +239,13 @@ struct Built {
     _fade: Option<Motion>,
     hover: Hover,
     views: Vec<ItemView>,
-    /// The structure these were made for: the grid and the items' ids and sizes.
-    shape: String,
+    /// The structure these were made for: the grid and the room. A change of the places the cards stand at is not one: they glide.
+    frame_key: String,
+    /// The cards glide to their places (a pin, a resize, a hide, the sorted order taken up).
+    reflow: Reflow,
+    next_key: u32,
+    /// How far the scroller runs.
+    extent: f32,
     /// The room these cards are of.
     view: String,
     /// The first row of the view the scroller was last sent to.
@@ -244,7 +257,7 @@ struct Built {
     from: usize,
     focus: Option<Id>,
     pressed: Option<usize>,
-    hovered: Option<usize>,
+    hovered: (Option<usize>, Option<Frame>),
 }
 
 /// Cards of the room just left, fading out.
@@ -317,6 +330,11 @@ impl Card {
     }
 
     /// How many cards are in view.
+    /// The room pills as drawn, in the card's space.
+    pub fn pills(&self) -> Vec<Frame> {
+        self.row.as_ref().map(|r| (0..r.seg.count()).filter_map(|i| r.seg.segment(i)).collect()).unwrap_or_default()
+    }
+
     pub fn visible(&self) -> usize {
         self.built.as_ref().map_or(0, |b| b.views.len())
     }
@@ -353,8 +371,8 @@ impl Card {
             return Ok(());
         }
         self.note = None;
-        let shape = shape_of(v.smart);
-        if self.built.as_ref().is_none_or(|b| b.shape != shape) {
+        let shape = frame_key_of(v.smart);
+        if self.built.as_ref().is_none_or(|b| b.frame_key != shape) {
             self.rebuild(cx, v, shape)?;
         }
         self.items(cx, v)?;
@@ -405,7 +423,7 @@ impl Card {
         let Some(row) = self.row.as_mut() else { return Ok(()) };
         let chosen = v.smart.room_index();
         let cursor = if v.entered && v.smart.room_focused() { chosen } else { None };
-        row.seg.set(kit, segmented::State { chosen, cursor, hover: None }, fresh)?;
+        row.seg.set(kit, segmented::State { chosen, cursor, hover: v.smart.hovered_room() }, fresh)?;
         Ok(())
     }
 
@@ -413,7 +431,7 @@ impl Card {
 
     /// The structure: the fader that cross-fades a room switch, the viewport that clips and feathers, the scroller that moves under it and the
     /// track that moves it. The views are made by [`Self::items`]. A room that was left fades out as the new one fades in.
-    fn rebuild(&mut self, cx: &mut Cx, v: &View, shape: String) -> std::io::Result<()> {
+    fn rebuild(&mut self, cx: &mut Cx, v: &View, frame_key: String) -> std::io::Result<()> {
         let fade_ms = cx.kit.beat_ms(Beat::Card);
         let switched = self.built.as_ref().is_some_and(|b| b.view != v.smart.view()) && fade_ms > 0;
         for f in self.fading.drain(..) {
@@ -450,7 +468,7 @@ impl Card {
         let extent = top_of(plan, plan.max_offset());
         cx.engine.flow.scroller(&scene, region, &scroller, GroupPose::IDENTITY, false, extent).map_err(other)?;
         let _ = cx.engine.flow.scroll_snap(region, top_of(plan, off));
-        self.built = Some(Built { fader, viewport, scroller, region, _fade: track, hover: Hover::new(Z_CUE), views: Vec::new(), shape, view: v.smart.view().to_owned(), off, feather, moved_ms: 0, from: off, focus: None, pressed: None, hovered: None });
+        self.built = Some(Built { fader, viewport, scroller, region, _fade: track, hover: Hover::new(Z_CUE), views: Vec::new(), frame_key, reflow: Reflow::new(&scene, cx.engine.flow.spec, GLIDES), next_key: 0, extent, view: v.smart.view().to_owned(), off, feather, moved_ms: 0, from: off, focus: None, pressed: None, hovered: (None, None) });
         Ok(())
     }
 
@@ -459,13 +477,24 @@ impl Card {
         let plan = v.smart.plan();
         let Some(built) = self.built.as_mut() else { return Ok(()) };
         let off = v.smart.offset();
-        if off != built.off {
-            built.from = built.off;
-            built.off = off;
-            built.moved_ms = cx.now_ms;
-            let _ = cx.engine.flow.scroll_to(built.region, top_of(plan, off));
-            built.feather = (off > 0, off < plan.max_offset());
-            let (clip, edges) = viewport_clip(plan, off, built.feather, self.w);
+        // the places changed (a pin, a resize, a hide): the scroller runs as far as the new rows go
+        let extent = top_of(plan, plan.max_offset());
+        if extent != built.extent {
+            built.extent = extent;
+            let scene = cx.kit.ui.scene.clone();
+            cx.engine.flow.scroller(&scene, built.region, &built.scroller, GroupPose::IDENTITY, false, extent).map_err(other)?;
+            let _ = cx.engine.flow.scroll_snap(built.region, top_of(plan, off));
+        }
+        let feather = (off > 0, off < plan.max_offset());
+        if off != built.off || feather != built.feather {
+            if off != built.off {
+                built.from = built.off;
+                built.off = off;
+                built.moved_ms = cx.now_ms;
+                let _ = cx.engine.flow.scroll_to(built.region, top_of(plan, off));
+            }
+            built.feather = feather;
+            let (clip, edges) = viewport_clip(plan, off, feather, self.w);
             built.viewport.set_clip_feathered(Some(clip), edges);
         }
         let mut want = plan.window(off);
@@ -480,12 +509,20 @@ impl Card {
         // views for cards that are not wanted, or whose layers were made for something else, go
         let sigs: Vec<(String, String)> = want.iter().filter_map(|&i| Some((v.smart.items()[i].id.clone(), sig_of(v.smart, i)?))).collect();
         let (keep, gone): (Vec<ItemView>, Vec<ItemView>) = std::mem::take(&mut built.views).into_iter().partition(|view| sigs.iter().any(|(k, s)| *k == view.key && *s == view.sig));
+        // a card whose layers are made again for its new box starts from the old one
+        let mut again: Vec<(String, u32, Frame)> = Vec::new();
         for view in gone {
             cx.engine.flow.drop_lift(view.id);
+            if sigs.iter().any(|(k, _)| *k == view.key) {
+                again.push((view.key.clone(), view.key_n, view.rect));
+            } else {
+                built.reflow.remove(view.key_n);
+            }
         }
         built.views = keep;
+        built.reflow.spec = cx.engine.flow.spec;
         let scene = cx.kit.ui.scene.clone();
-        let Built { scroller, views, hover, hovered: was_hovered, pressed: was_pressed, focus: front, .. } = built;
+        let Built { scroller, views, hover, hovered: was_hovered, pressed: was_pressed, focus: front, reflow, next_key, .. } = built;
         for &i in &want {
             let item = &v.smart.items()[i];
             if views.iter().any(|view| view.key == item.id) {
@@ -493,25 +530,46 @@ impl Card {
             }
             let (Some(rect), Some(cell)) = (plan.rect(i, 0), v.smart.cell(i)) else { continue };
             let Some(sig) = sig_of(v.smart, i) else { continue };
-            let view = make_view(cx, scroller, &scene, v, item, i, rect, cell, sig)?;
+            let (key_n, start) = match again.iter().position(|(k, ..)| *k == item.id) {
+                Some(p) => {
+                    let (_, k, from) = again.remove(p);
+                    (k, from)
+                }
+                None => {
+                    *next_key += 1;
+                    (*next_key, rect)
+                }
+            };
+            let holder = scene.group(Some(scroller.id()), GroupPose::IDENTITY).map_err(other)?;
+            let dimmer = scene.group(Some(holder.id()), GroupPose::IDENTITY).map_err(other)?;
+            reflow.add(key_n, holder, Some(scroller.id()), start);
+            let mut view = make_view(cx, &dimmer, &scene, v, item, i, rect, cell, sig, key_n)?;
+            view.dimmer = Some(dimmer);
             views.push(view);
         }
+        for (_, k, _) in again {
+            reflow.remove(k);
+        }
+        let mut glides: Vec<(u32, Frame)> = Vec::new();
         for view in views.iter_mut() {
             let Some(i) = v.smart.items().iter().position(|it| it.id == view.key) else { continue };
             let item = v.smart.items()[i].clone();
             let Some(rect) = plan.rect(i, 0) else { continue };
             // a card that moved (the grid was made again for the same items): its glass goes there
-            if view.rect != rect {
-                view.rect = rect;
-                let rest = GroupPose { x: rect.x, y: rect.y, pivot_x: rect.w / 2.0, pivot_y: rect.h / 2.0, ..GroupPose::IDENTITY };
-                let _ = cx.engine.flow.place(view.id, rest);
-                if view.lift.is_none() {
-                    view.flat.set(Props::at(rect.x, rect.y));
-                }
-                place_content(view);
+            view.rect = rect;
+            glides.push((view.key_n, rect));
+            let Some(dimmer) = view.dimmer.take() else { continue };
+            let done = update_view(cx, &dimmer, view, &item, i, v);
+            let dim = v.smart.dimmed(i);
+            if dim != view.dim {
+                view.dim = dim;
+                dimmer.set_pose(GroupPose { opacity: if dim { DIMMED } else { 1.0 }, ..GroupPose::IDENTITY });
             }
-            update_view(cx, scroller, view, &item, i, v)?;
+            view.dimmer = Some(dimmer);
+            done?;
         }
+        reflow.retarget(&glides);
+        reflow.tidy();
         // the lift of a card that has settled back goes: the glass at rest looks the same
         for view in views.iter_mut() {
             if view.lift.is_some() && Some(view.id) != *front && !view.pressed && view.left_ms.is_some_and(|at| cx.now_ms >= at + SETTLE_MS) {
@@ -520,9 +578,13 @@ impl Card {
         }
         // the pointer's cue and the press
         let hovered = v.smart.hovered();
-        if *was_hovered != hovered {
-            *was_hovered = hovered;
-            let target = hovered.and_then(|h| plan.rect(h, 0)).map(|r| (r, cx.kit.tokens.radius(Radius::Tile).min(r.h / 2.0)));
+        let spot = v.smart.hovered_control();
+        if *was_hovered != (hovered, spot) {
+            *was_hovered = (hovered, spot);
+            let target = hovered.and_then(|h| plan.rect(h, 0)).map(|r| {
+                let r = spot.map_or(r, |f| Frame::new(r.x + f.x, r.y + f.y, f.w, f.h));
+                (r, cx.kit.tokens.radius(Radius::Tile).min(r.h / 2.0))
+            });
             hover.show(cx.kit, scroller, target);
         }
         let pressed = v.smart.pressed().map(|(i, _)| i);
@@ -531,7 +593,10 @@ impl Card {
                 let is = pressed.is_some_and(|p| v.smart.items().get(p).is_some_and(|it| it.id == view.key));
                 if is != view.pressed {
                     let holds = v.smart.items().iter().find(|it| it.id == view.key).is_some_and(|it| it.hold != items::Hold::Nothing);
-                    press_view(cx, scroller, view, is, holds, v.hold_ms)?;
+                    let Some(dimmer) = view.dimmer.take() else { continue };
+                    let done = press_view(cx, &dimmer, view, is, holds, v.hold_ms);
+                    view.dimmer = Some(dimmer);
+                    done?;
                 }
             }
             *was_pressed = pressed;
@@ -545,9 +610,13 @@ impl Card {
         let Some(built) = self.built.as_mut() else { return Ok(()) };
         let want = v.entered.then(|| v.smart.focused()).flatten().and_then(|i| built.views.iter().find(|view| view.key == v.smart.items()[i].id).map(|view| view.id));
         if want != built.focus {
-            let Built { scroller, views, focus, .. } = built;
-            if let Some(view) = want.and_then(|id| views.iter_mut().find(|view| view.id == id)) {
-                raise(cx, scroller, view)?;
+            let Built { views, focus, .. } = built;
+            if let Some(view) = want.and_then(|id| views.iter_mut().find(|view| view.id == id))
+                && let Some(dimmer) = view.dimmer.take()
+            {
+                let done = raise(cx, &dimmer, view);
+                view.dimmer = Some(dimmer);
+                done?;
             }
             if let Some(view) = focus.and_then(|id| views.iter_mut().find(|view| view.id == id)) {
                 view.left_ms = Some(cx.now_ms);
@@ -629,7 +698,7 @@ impl Card {
             // what is seen of the glyph is its drawing, which stands in from its box ([`parts::optical`])
             let o = parts::optical(g.w);
             lint.word_at(&format!("{name}.{}.glyph", view.key), Frame::new(cell.x + g.x + o, cell.y + g.y + o, g.w - 2.0 * o, g.h - 2.0 * o), kit.ui.look.ink2(), g.h as u32, true, Some(panel));
-            view.words.lint(kit, lint, &format!("{name}.{}", view.key), (origin.0 - off.0, origin.1 - off.1), Some(panel));
+            view.words.lint(kit, lint, &format!("{name}.{}", view.key), (origin.0 - off.0 + view.rect.x - view.local.x, origin.1 - off.1 + view.rect.y - view.local.y), Some(panel));
         }
         if let Some(n) = &self.note {
             n.words.lint(kit, lint, &format!("{name}.note"), (card.x, card.y), None);
@@ -673,11 +742,9 @@ fn viewport_clip(plan: &Plan, _off: usize, feather: (bool, bool), w: f32) -> (Re
 }
 
 /// The structure the views are made for: the grid, the room, and every card's id, size and place.
-fn shape_of(smart: &Smart) -> String {
-    let plan = smart.plan();
-    let g = &plan.grid;
-    let placed: Vec<String> = smart.items().iter().zip(&plan.placed).map(|(i, p)| format!("{}:{}@{},{}", i.id, p.size.id(), p.col, p.row)).collect();
-    format!("{}x{} {:?}/{:?} {:?}|{}|{:?}|{}", g.cols, g.rows, g.cell, g.origin, g.heading, smart.view(), plan.heights, placed.join(","))
+fn frame_key_of(smart: &Smart) -> String {
+    let g = &smart.plan().grid;
+    format!("{} {:?}/{:?} {:?}|{}|{}", g.cols, g.cell, g.origin, g.heading, smart.view(), smart.items().is_empty())
 }
 
 /// What a card's layers are made for: its box, where its words and read-outs stand, and how many words the read-outs have.
@@ -785,48 +852,32 @@ fn title_case(word: &str) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn make_view(cx: &mut Cx, scroller: &Group, scene: &ui::scene::Scene, v: &View, item: &Item, index: usize, rect: Frame, cell: &parts::Cell, sig: String) -> std::io::Result<ItemView> {
+fn make_view(cx: &mut Cx, scroller: &Group, scene: &ui::scene::Scene, v: &View, item: &Item, index: usize, rect: Frame, cell: &parts::Cell, sig: String, key_n: u32) -> std::io::Result<ItemView> {
+    // the card's layers are drawn around its holder's origin, its centre, which is what lets the box glide
+    let local = Frame::new(-rect.w / 2.0, -rect.h / 2.0, rect.w, rect.h);
     let id = Id(ITEM_ID + index as u32);
     let kit = &mut *cx.kit;
-    let flat = scene.adopting(scroller, || kit.ui.scene.glass(rect.w as u32, rect.h as u32, Z_PANE, item_glass(kit, rect.h, Glassy::Rest, item.gone), Props::at(rect.x, rect.y)));
+    let flat = scene.adopting(scroller, || kit.ui.scene.glass(rect.w as u32, rect.h as u32, Z_PANE, item_glass(kit, rect.h, Glassy::Rest, item.gone), Props::at(local.x, local.y)));
     let m = metrics_of(kit);
     let caption = (v.smart.view() == ALL && !item.area.is_empty()).then_some(item.area.as_str());
     let specs = line_specs(kit, item, cell, caption, None, &m);
     let mut words = scene.adopting(scroller, || Words::new(kit, Frame::new(0.0, 0.0, rect.w, rect.h), Z_WORDS, specs.clone()))?;
-    words.set_props(Props::at(rect.x, rect.y));
+    words.set_props(Props::at(local.x, local.y));
     let toggle = cell.spots.iter().find(|s| s.kind == Readout::Switch).map(|s| {
-        let at = Frame::new(rect.x + s.shape.x, rect.y + s.shape.y, s.shape.w, s.shape.h);
+        let at = Frame::new(local.x + s.shape.x, local.y + s.shape.y, s.shape.w, s.shape.h);
         scene.adopting(scroller, || Toggle::new(kit, at, Z_SWITCH, item.on))
     });
-    Ok(ItemView { id, key: item.id.clone(), sig, flat, lift: None, left_ms: None, rect, cell: cell.clone(), drawn: None, glyph: None, glyph_px: Vec::new(), art: None, still: None, zoomed: None, zoomed_glyph: None, zoomed_words: None, lit: Vec::new(), retired: Vec::new(), words, specs, toggle, pressed: false, cue: None })
-}
-
-/// The layers that stand at the card's own place are put where its box moved to.
-fn place_content(view: &mut ItemView) {
-    let at = Props::at(view.rect.x, view.rect.y);
-    if view.zoomed_words.is_none() {
-        view.words.set_props(at);
-    }
-    if let Some(a) = &view.art {
-        a.set(at);
-    }
-    if let Some(s) = view.still.as_ref().filter(|_| view.zoomed.is_none()) {
-        s.set(at);
-    }
-    let g = view.cell.header.glyph;
-    if let Some(l) = view.glyph.as_ref().filter(|_| view.zoomed_glyph.is_none() && view.still.is_none()) {
-        l.set(Props::at(view.rect.x + g.x, view.rect.y + g.y));
-    }
-    if let Some(t) = &view.toggle {
-        let f = t.frame();
-        let _ = f;
-    }
+    Ok(ItemView { id, key: item.id.clone(), sig, flat, lift: None, left_ms: None, rect, local, key_n, dimmer: None, dim: false, cell: cell.clone(), drawn: None, glyph: None, glyph_px: Vec::new(), art: None, still: None, zoomed: None, zoomed_glyph: None, zoomed_words: None, lit: Vec::new(), retired: Vec::new(), words, specs, toggle, pressed: false, cue: None })
 }
 
 /// How long after a card left the front its lift is kept: the spring that puts it back settles in about 300 ms.
 const SETTLE_MS: u64 = 600;
 /// The most lifts the cards keep at once (each is two of the scene's groups): the card in front, those settling back, and one more.
 const MAX_LIFTS: usize = 5;
+/// The most cards that glide at once in a structure (each takes a group and two tracks of the engine's 64).
+const GLIDES: usize = 12;
+/// How much of a card shows while another is lifted and it cannot be a target.
+const DIMMED: f32 = 0.45;
 
 /// The look of the lit glass of a card in front: the raised glass of a card, but none for a picture (a camera's still), whose focus is its zoom
 /// alone, with no lighter plate or edge behind it.
@@ -894,7 +945,7 @@ fn raise(cx: &mut Cx, scroller: &Group, view: &mut ItemView) -> std::io::Result<
     }
     let kit = &mut *cx.kit;
     let gone = view.drawn.as_ref().is_some_and(|d| d.gone);
-    let lift = Lift::nested(kit, cx.engine, scroller, view.id, view.rect, Z_PANE, PaneKind::Card, lift_scale(view.rect.w, view.rect.h), LIFT_RISE)?;
+    let lift = Lift::nested(kit, cx.engine, scroller, view.id, view.local, Z_PANE, PaneKind::Card, lift_scale(view.rect.w, view.rect.h), LIFT_RISE)?;
     lift.pane.restyle(item_glass(kit, view.rect.h, Glassy::Rest, gone));
     lift.lit.restyle(item_glass(kit, view.rect.h, lit_look(view), gone));
     view.flat.set(HIDDEN);
@@ -910,7 +961,7 @@ fn lower(engine: &mut Engine, view: &mut ItemView) {
     if view.lift.take().is_some() {
         engine.flow.drop_lift(view.id);
     }
-    let at = Props::at(view.rect.x, view.rect.y);
+    let at = Props::at(view.local.x, view.local.y);
     if view.zoomed.take().is_some()
         && let Some(still) = &view.still
     {
@@ -920,7 +971,7 @@ fn lower(engine: &mut Engine, view: &mut ItemView) {
         && let Some(own) = &view.glyph
     {
         let g = view.cell.header.glyph;
-        own.set(Props::at(view.rect.x + g.x, view.rect.y + g.y));
+        own.set(Props::at(view.local.x + g.x, view.local.y + g.y));
     }
     if view.zoomed_words.take().is_some() {
         view.words.set_props(at);
@@ -1199,7 +1250,7 @@ fn update_view(cx: &mut Cx, scroller: &Group, view: &mut ItemView, item: &Item, 
     // the glyph: dim and neutral for a lamp that is off (the lit one is laid over it), the tone's colour for what is on, dimmer when gone
     let gl = view.cell.header.glyph;
     let g = gl.w as u32;
-    let glyph_at = Props::at(view.rect.x + gl.x, view.rect.y + gl.y);
+    let glyph_at = Props::at(view.local.x + gl.x, view.local.y + gl.y);
     let with_still = camera.is_some() && still.is_some();
     if before.as_ref().is_none_or(|b| (&b.icon, b.gone, b.on, &b.tone) != (&drawn.icon, drawn.gone, drawn.on, &drawn.tone)) || view.glyph.is_none() {
         let colour = if item.gone {
@@ -1226,7 +1277,7 @@ fn update_view(cx: &mut Cx, scroller: &Group, view: &mut ItemView, item: &Item, 
     // the camera's still
     if let (Some(pic), true) = (&still, camera.is_some()) {
         if view.still.is_none() {
-            view.still = Some(scene.adopting(scroller, || kit.ui.scene.image(w, h, Z_ART - 1, Props::at(view.rect.x, view.rect.y)))?);
+            view.still = Some(scene.adopting(scroller, || kit.ui.scene.image(w, h, Z_ART - 1, Props::at(view.local.x, view.local.y)))?);
         }
         if let Some(layer) = view.still.as_mut() {
             paint_still(kit, layer, pic, radius, label_top(&view.cell));
@@ -1241,7 +1292,7 @@ fn update_view(cx: &mut Cx, scroller: &Group, view: &mut ItemView, item: &Item, 
     let needs_art = pinned || view.cell.spots.iter().any(|s| matches!(s.kind, Readout::Brightness | Readout::Swatches | Readout::Speed | Readout::Modes | Readout::Trend | Readout::Chart));
     if needs_art {
         if view.art.is_none() {
-            view.art = Some(scene.adopting(scroller, || kit.ui.scene.image(w, h, Z_READ, Props::at(view.rect.x, view.rect.y)))?);
+            view.art = Some(scene.adopting(scroller, || kit.ui.scene.image(w, h, Z_READ, Props::at(view.local.x, view.local.y)))?);
         }
         if let Some(art) = view.art.as_mut() {
             paint_art(kit, art, item, &view.cell, series, pinned, &m);
@@ -1266,7 +1317,7 @@ fn set_lit(cx: &mut Cx, scroller: &Group, scene: &ui::scene::Scene, view: &mut I
     let now = cx.now_ms;
     let (fade_on, fade_colour) = (kit.beat_ms(Beat::Label), kit.beat_ms(Beat::Card));
     let cell = (view.rect.w, view.rect.h);
-    let origin = (view.rect.x, view.rect.y);
+    let origin = (view.local.x, view.local.y);
     let glyph = view.cell.header.glyph;
     // the lit layers fade out and are dropped once they are gone
     let retire = |view: &mut ItemView, ms: u32| {
@@ -1351,7 +1402,7 @@ fn press_view(cx: &mut Cx, scroller: &Group, view: &mut ItemView, pressed: bool,
         return Ok(());
     }
     let (pad, bar_h) = (kit.space(4), 4.0);
-    let (x, y) = (view.rect.x + pad, view.rect.y + view.rect.h - kit.space(3) - bar_h);
+    let (x, y) = (view.local.x + pad, view.local.y + view.rect.h - kit.space(3) - bar_h);
     let w = view.rect.w - 2.0 * pad;
     let full = Rect { x, y, w, h: bar_h };
     let start = Rect { w: 0.0, ..full };

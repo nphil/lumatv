@@ -421,6 +421,14 @@ SURFACES = [
              'RIGHTx3@0.12 s0.4 RIGHT:700 s0.4 DOWN s0.3 UP s0.3 LEFTx4@0.06 s0.4 BACK s0.6',
      'close': '@dock-move-close', 'settle_s': 0.6, 'close_settle_s': 0.5,
      'thresholds': {'burst_end_ms': None}},
+    # `smart-move`: the Smart home card (the first card, from Home's top) entered, a pinned card picked up (a long OK opens its pop-up, Down to its footer, Right to
+    # "Move", OK) and moved with taps, then put back by Back: the others glide at each step. Needs the first card of the profile's room to be pinned.
+    {'name': 'smart-move', 'default': False, 'transition': False,
+     'prep': HOME_TOP,
+     'open': '@smart-move-open DOWN s0.4 OK s0.5 OK:800 s0.6 DOWNx8@0.1 RIGHT s0.2 OK s0.6 '
+             'RIGHTx2@0.15 s0.4 DOWN s0.3 UP s0.3 LEFT s0.3 BACK s0.6 BACK s0.5',
+     'close': '@smart-move-close', 'settle_s': 0.6, 'close_settle_s': 0.5,
+     'thresholds': {'burst_end_ms': None}},
     # `weather-day`: the weather card from Home's top (Down to the clock's row, Right to the card): OK enters it, OK opens Today's by-time view, Back
     # closes it, Down x3 and OK open a day further on, Back, Back leaves the card. Each open and close is a morph of the card drawn in the window.
     {'name': 'weather-day', 'default': False, 'transition': False,

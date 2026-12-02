@@ -70,7 +70,7 @@ DETAIL = re.compile(r"^\[frame\] \d+ at (\d+) ms: .*? layers (\d+) culled \d+ cp
 DETAIL_FIELDS = ('ms', 'layers', 'cpu', 'ui', 'place', 'plan', 'draw', 'damage', 'step', 'finish', 'scope', 'scopes', 'draws', 'uniforms', 'programs', 'binds', 'states', 'skipped')
 #: where the dock tile `dock-drag` picks up sits on the 1920x1080 screen (the second row of the owner-less fixture's dock)
 DOCK_HELD = (1268, 900)
-SURFACES = ['quick', 'picker', 'settings-scroll', 'settings-pages', 'home-widgets', 'home-dpad', 'dock-move', 'dock-drag', 'apps-grid', 'toast', 'onhome', 'guide', 'banner', 'camera-popup', 'weather-zoom', 'sky', 'idle']
+SURFACES = ['quick', 'picker', 'settings-scroll', 'settings-pages', 'home-widgets', 'home-dpad', 'dock-move', 'dock-drag', 'apps-grid', 'toast', 'onhome', 'smart-move', 'guide', 'banner', 'camera-popup', 'weather-zoom', 'sky', 'idle']
 #: Home at rest with the sky moving: the surfaces `--frames` explains frame by frame
 AT_REST = ('sky', 'idle')
 #: when a walk starts: Home has drawn its feeds and rests
@@ -162,6 +162,16 @@ ONHOME_LAYOUT = {"grid": {"rows": 16}, "widgets": [
     {"id": "weather", "type": "weather", "col": 6, "row": 0, "span": 6, "rows": 9},
     {"id": "dock", "type": "dock", "col": 0, "row": 9, "span": 12, "rows": 7, "tile": 120, "gap": 16, "padY": 40, "fade": 110}]}
 HELPER_PORT = 18947
+
+
+#: what the helper's `onhome_arrange` says first, and the changes it then makes: a pin, a size, a hide, an unpin (each glides the cards)
+SMART_ARRANGE = {"profile": "walk", "rev": 1, "view": "All", "order": [], "pins": {}, "hidden": [], "sizes": {}}
+SMART_STEPS = [
+    ('pin two', {"pins": {"All": ["switch.fan", "light.strip"]}}),
+    ('resize', {"pins": {"All": ["switch.fan", "light.strip"]}, "sizes": {"light.strip": "wide"}}),
+    ('hide', {"pins": {"All": ["switch.fan", "light.strip"]}, "sizes": {"light.strip": "wide"}, "hidden": ["switch.heater"]}),
+    ('unpin', {"sizes": {"light.strip": "wide"}, "hidden": ["switch.heater"]}),
+]
 
 
 def onhome_doc():
@@ -400,6 +410,10 @@ class Walk:
             for k in range(1, n + 1):
                 self.pointer(x0 + (x1 - x0) * k / n, y0 + (y1 - y0) * k / n, 1)
                 self.at += step
+
+    def helper(self, topic, doc):
+        """A helper topic's next document, as the helper publishes it."""
+        self.args += ['--helper', '%d:%s:%s' % (self.at, topic, json.dumps(doc))]
 
     def push(self, topic, doc):
         self.args += ['--push', '%d:%s:%s' % (self.at, topic, json.dumps(doc))]
@@ -703,6 +717,29 @@ def walk_of(surface):
             w.kb('back')
             w.wait(1500)
         w.mark('end')
+    elif surface == 'smart-move':
+        # the Smart home card entered; the helper then pins, resizes, hides and unpins, a room is chosen and Back returns: the cards glide at each step
+        w.at = START_MS - 1500
+        w.taps('up', 8, 100)
+        w.at = START_MS
+        w.mark('enter the card')
+        w.taps('down', 1, 500)
+        w.press('ok')
+        w.wait(800)
+        for n, (label, change) in enumerate(SMART_STEPS):
+            w.mark(label)
+            w.helper('onhome_arrange', dict(SMART_ARRANGE, rev=n + 2, **change))
+            w.wait(1400)
+        w.mark('another room')
+        w.taps('back', 1, 400)
+        w.taps('right', 1, 800)
+        w.taps('right', 1, 800)
+        w.taps('left', 1, 800)
+        w.mark('scroll with the room row away')
+        w.taps('down', 1, 300)
+        w.hold('down', 1500)
+        w.wait(600)
+        w.mark('end')
     elif surface == 'onhome':
         # HOME_TOP, then into the Smart home card (the first card): a camera is in front; then Kitchen, TV strip, Desk lamp and Fan make a row of four
         w.at = START_MS - 1500
@@ -898,8 +935,10 @@ def run_walk(surface, refresh=120, binary=BIN, reference=False):
         # the set's Smart home card carries two cameras (`MAX_CAMERAS`), each asked for a still a second
         feeds['cameras'] = dict(home.CAMERAS, cameras=[dict(c, online=True) for c in home.CAMERAS['cameras']])
     extra, server = [], None
-    if surface == 'onhome':
+    if surface in ('onhome', 'smart-move'):
         feeds['onhome'] = onhome_doc()
+        if surface == 'smart-move':
+            feeds['onhome_arrange'] = SMART_ARRANGE
         with open(os.path.join(data, 'theme', 'layout.json'), 'w') as f:
             json.dump(ONHOME_LAYOUT, f)
         server = http.server.ThreadingHTTPServer(('127.0.0.1', HELPER_PORT), FakeHelper)
@@ -918,7 +957,7 @@ def run_walk(surface, refresh=120, binary=BIN, reference=False):
         feeds['cameras'] = cp.topic(8, offline=(2,))
         server = cp.serving(first_ms=60, later_ms=10)
         extra = ['--port', str(server.server_address[1]), '--helper-port', str(server.server_address[1])]
-    if OWNER.get('layout') and surface != 'onhome':
+    if OWNER.get('layout') and surface not in ('onhome', 'smart-move'):
         shutil.copy(OWNER['layout'], os.path.join(data, 'theme', 'layout.json'))
         with open(OWNER['layout']) as f:
             cards = json.load(f).get('widgets', [])

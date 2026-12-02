@@ -15,7 +15,7 @@ import gate  # noqa: E402
 import host_budget  # noqa: E402
 import rust_home_host as native_home  # noqa: E402
 
-NEW = ["settings-scroll", "apps-grid", "home-widgets", "dock-move", "switcher", "transitions-netflix", "transitions-settings", "keyboard"]
+NEW = ["settings-scroll", "apps-grid", "home-widgets", "dock-move", "smart-move", "switcher", "transitions-netflix", "transitions-settings", "keyboard"]
 WALKS = ["settings-scroll", "apps-grid", "home-widgets", "switcher", "keyboard"]
 LAUNCHES = ["transitions-netflix", "transitions-settings"]
 VALUES = {"INPUT": "241", "HDMI": "3"}

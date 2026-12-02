@@ -268,6 +268,8 @@ pub struct Home {
     item_press: Option<(String, usize, u64, bool)>,
     /// The smart-home card whose read-out the pointer is down on (a brightness bar being dragged, a swatch pressed).
     control_press: Option<String>,
+    /// The smart-home card whose lifted card the pointer is holding.
+    carry_press: Option<String>,
     /// The lock the person said to unlock, while the token to do it with is being read.
     unlock_of: Option<String>,
     pub stills: super::stills::Stills,
@@ -433,6 +435,7 @@ impl Home {
             act_tag: 0,
             item_press: None,
             control_press: None,
+            carry_press: None,
             unlock_of: None,
             stills: super::stills::Stills::default(),
             unread: Unread::default(),
@@ -1433,6 +1436,10 @@ impl Home {
                     } else {
                         self.reset_ok();
                         self.close_all();
+                        // a press or a lifted card does not wait for Home to come back
+                        for (_, s) in &mut self.smarts {
+                            s.leave();
+                        }
                     }
                     self.redraw(out);
                 }
@@ -1906,7 +1913,7 @@ impl Home {
     fn home_key(&mut self, name: &str, dir: Option<Dir>, out: &mut Vec<Effect>) {
         if name == "menu" {
             if let Some(wid) = self.onhome_inner() {
-                // the item in front has its own menu (size, place, hide)
+                // the item in front opens its pop-up, as a hold does
                 self.smart_key(&wid, name, out);
             } else if self.focus.current().is_some_and(|id| Self::dock_index_of(id).is_some()) {
                 self.open_tile_menu(out);
@@ -3546,9 +3553,12 @@ impl Home {
             self.dock_drag = None;
             self.item_press = None;
             self.control_press = None;
+            self.carry_press = None;
             for (_, s) in &mut self.smarts {
                 s.cancel_press();
                 s.hover_item(None);
+                s.hover_room_at(None);
+                s.hover_control(None);
             }
             return;
         }
@@ -3583,6 +3593,31 @@ impl Home {
             // a history or a colour sheet: a click is on a chip, the ring, a track or a swatch, and a click beside the sheet puts it away
             if self.layer == Layer::OnHome && (self.history.is_some() || self.colour.is_some() || self.thermostat.is_some()) {
                 self.sheet_pressed(x, y, out);
+                self.redraw(out);
+                return;
+            }
+            // a lifted card follows the pointer from its press on; the press is not the card's own
+            if self.layer == Layer::None
+                && let Some(wid) = self.smarts.iter().find(|(_, s)| s.is_moving()).map(|(id, _)| id.clone())
+            {
+                self.inner = Some(wid.clone());
+                self.carry_press = Some(wid);
+                self.redraw(out);
+                return;
+            }
+            // a room pill of a smart-home card chooses that room
+            if self.layer == Layer::None
+                && let Some((wid, i)) = self.smarts.iter().find_map(|(id, s)| s.room_at(x, y).map(|i| (id.clone(), i)))
+            {
+                let now = self.now;
+                let done = self.smart_mut(&wid).map(|s| s.click_room(i, now));
+                self.inner = Some(wid.clone());
+                if let Some(id) = self.widget_id(&wid) {
+                    self.focus.focus(id);
+                }
+                if let Some(done) = done {
+                    self.smart_out(&wid, done, out);
+                }
                 self.redraw(out);
                 return;
             }
@@ -3632,6 +3667,15 @@ impl Home {
             // the picked-up tile let go: it is put down where the pointer left it in the order
             if self.dock_drag.take().is_some() {
                 self.action("ok", out);
+                self.redraw(out);
+                return;
+            }
+            if let Some(wid) = self.carry_press.take() {
+                let now = self.now;
+                let done = self.smart_mut(&wid).map(|s| s.drop_lifted(now));
+                if let Some(done) = done {
+                    self.smart_out(&wid, done, out);
+                }
                 self.redraw(out);
                 return;
             }
@@ -3701,6 +3745,12 @@ impl Home {
             }
             return;
         }
+        if let Some(wid) = self.carry_press.clone() {
+            if self.smart_mut(&wid).is_some_and(|s| s.drag_over(x, y)) {
+                self.redraw(out);
+            }
+            return;
+        }
         if let Some(wid) = self.control_press.clone() {
             let now = self.now;
             let done = self.smart_mut(&wid).map(|s| s.control_move(x, now));
@@ -3729,6 +3779,10 @@ impl Home {
             for (_, s) in &mut self.smarts {
                 let at = s.hit(x, y);
                 moved |= s.hover_item(at);
+                let ctl = s.control_at(x, y);
+                moved |= s.hover_control(ctl);
+                let pill = s.room_at(x, y);
+                moved |= s.hover_room_at(pill);
             }
         }
         if moved {

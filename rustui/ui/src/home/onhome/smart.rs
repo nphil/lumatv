@@ -122,6 +122,11 @@ pub struct Smart {
     view: String,
     /// The focus is on the room row.
     room_focus: bool,
+    /// The room pills' places in the card's space, as the card drew them (it publishes them after each sync), and the pill the pointer is on.
+    pills: std::cell::RefCell<Vec<Frame>>,
+    hover_room: Option<usize>,
+    /// The read-out the pointer is on, in its card's space.
+    hover_ctl: Option<Frame>,
     /// The widget is entered: a card or the row has the focus.
     entered: bool,
     metrics: Metrics,
@@ -169,6 +174,9 @@ impl Smart {
             rooms: Vec::new(),
             view: ALL.to_owned(),
             room_focus: false,
+            pills: std::cell::RefCell::new(Vec::new()),
+            hover_room: None,
+            hover_ctl: None,
             entered: false,
             metrics,
             card: None,
@@ -476,6 +484,43 @@ impl Smart {
         let Some(at) = self.room_index() else { return Out::Nothing };
         let to = (at as i64 + i64::from(by)).clamp(0, self.rooms.len() as i64 - 1) as usize;
         if to == at { Out::Nothing } else { self.set_room(to, now) }
+    }
+
+    /// The card's room pills, as drawn, for the pointer.
+    pub fn publish_pills(&self, pills: Vec<Frame>) {
+        *self.pills.borrow_mut() = pills;
+    }
+
+    /// The room pill under the point (`x`, `y`) of the screen.
+    pub fn room_at(&self, x: f32, y: f32) -> Option<usize> {
+        let card = self.card?;
+        self.pills.borrow().iter().position(|f| Frame::new(card.x + f.x, card.y + f.y, f.w, f.h).contains(x, y))
+    }
+
+    /// The pointer is on pill `i`, or on none. Whether the cue moved.
+    pub fn hover_room_at(&mut self, i: Option<usize>) -> bool {
+        std::mem::replace(&mut self.hover_room, i) != i
+    }
+
+    /// The pointer is on read-out `c`, or on none. Whether the cue moved.
+    pub fn hover_control(&mut self, c: Option<Control>) -> bool {
+        let local = c.zip(c.and_then(|c| self.screen_rect(c.item))).map(|(c, r)| Frame::new(c.hit.x - r.x, c.hit.y - r.y, c.hit.w, c.hit.h));
+        std::mem::replace(&mut self.hover_ctl, local) != local
+    }
+
+    pub fn hovered_control(&self) -> Option<Frame> {
+        self.hover_ctl
+    }
+
+    pub fn hovered_room(&self) -> Option<usize> {
+        self.hover_room
+    }
+
+    /// A click on room pill `i` chooses that room, and the focus is on the row.
+    pub fn click_room(&mut self, i: usize, now: u64) -> Out {
+        self.entered = true;
+        self.room_focus = true;
+        if self.room_index() == Some(i) || i >= self.rooms.len() { Out::Nothing } else { self.set_room(i, now) }
     }
 
     // ---- keys
@@ -1000,6 +1045,11 @@ impl Smart {
         Some((self.items.iter().position(|i| i.id == d.id)?, f32::from(d.value) / 100.0))
     }
 
+    /// A card is lifted to be moved.
+    pub fn is_moving(&self) -> bool {
+        self.arr.moving().is_some()
+    }
+
     /// With the pointer a lifted card is dragged: where it is, the pinned card under it makes way (the others part around it).
     pub fn drag_over(&mut self, x: f32, y: f32) -> bool {
         let Some(from) = self.focused().filter(|_| self.arr.moving().is_some()) else { return false };
@@ -1059,6 +1109,12 @@ impl Smart {
             }
             "back" => None,
             "ok" => Some(if self.pressed.is_some() { self.press_up(now) } else { self.press_up_now(now) }),
+            // the Menu key is a hold on the item in front: the same pop-up
+            "menu" => Some(match self.focused().map(|i| &self.items[i]) {
+                Some(item) if item.press == Press::Refused => Out::Said(item.why.clone()),
+                Some(item) => Out::Popup(item.id.clone()),
+                None => Out::Nothing,
+            }),
             _ => {
                 self.go(dir?);
                 Some(Out::Nothing)
@@ -1139,6 +1195,13 @@ mod tests {
         assert_eq!(s.due_at(), Some(1100 + CONFIRM_MS));
         assert!(s.tick(1100 + CONFIRM_MS));
         assert!(!s.item("light.a").unwrap().on, "eased back to what Home Assistant says");
+    }
+
+    #[test]
+    fn the_menu_key_opens_the_pop_up_of_the_card_in_front_as_a_hold_does() {
+        let mut s = smart(json!([lamp("light.a", true)]), Value::Null);
+        s.enter();
+        assert_eq!(s.key("menu", 1000), Some(Out::Popup("light.a".into())));
     }
 
     #[test]

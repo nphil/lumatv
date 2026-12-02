@@ -1300,6 +1300,7 @@ impl HomeSurface {
                     let entered = mine && home.layer == Layer::None && !self.shed;
                     let view = super::onhome::card::View { smart, topic: &home.onhome, entered, notice: home.onhome_notice(), hold_ms: home.hold_ms() };
                     let _ = oh.sync(&mut cx, &view);
+                    smart.publish_pills(oh.pills());
                 }
                 Content::Unknown(_) => {}
             }
@@ -2647,6 +2648,28 @@ mod tests {
             let now = room(&kit);
             assert!(now.0 + 2 >= dark.0 && now.1 + 2 >= dark.1 && now.2 + 2 >= dark.2, "{mode:?}: layers, groups and tracks left {now:?}, were {dark:?}: something leaked");
         }
+        std::mem::forget(h);
+    }
+
+    /// A long card with every kind, walked down to its end and back, stays inside what the scene may hold (512 layers, 256 groups, 64 tracks).
+    #[test]
+    fn a_full_smart_home_card_walked_to_its_end_stays_inside_the_scene_limits() {
+        let (h, mut kit) = testkit::kit_in(Mode::Dark, 1.0);
+        let mut engine = Engine::new(&kit).expect("an engine");
+        let mut home = smart_home(json!({"state": "connected", "words": "60 things", "tiles": smart_tiles(60)}));
+        let mut s = HomeSurface::new(1000);
+        s.dirs(&testkit::module_dir(), std::path::Path::new("/nonexistent"));
+        s.apply(&mut kit, &mut engine, &mut home, 2300).expect("Home drawn");
+        let mut at = enter_smart_card_at(&mut home, "light.lamp", 2400);
+        let mut most = (0, 0, 0);
+        for key in std::iter::repeat_n("down", 40).chain(std::iter::repeat_n("up", 40)) {
+            press(&mut home, key, at);
+            at += 60;
+            s.apply(&mut kit, &mut engine, &mut home, at).expect("the card drawn");
+            let r = kit.room();
+            most = (most.0.max(r.layers), most.1.max(r.groups), most.2.max(r.tracks));
+        }
+        assert!(most.0 <= 512 && most.1 <= 256 && most.2 <= 64, "layers, groups, tracks at most {most:?}");
         std::mem::forget(h);
     }
 
