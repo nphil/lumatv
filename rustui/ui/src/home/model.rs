@@ -89,8 +89,8 @@ pub const SWITCH_TAG: u64 = 320;
 pub const ONHOME_TAG: u64 = 330;
 /// The read of the token the helper keeps for the shell to unlock with (`onhome/shell.json`), asked only after the person pressed Unlock.
 pub const UNLOCK_TAG: u64 = 331;
-/// The answer of a change of the owner's list (`POST /v1/onhome/picks`: a size, a place, hide).
-pub const PICKS_TAG: u64 = 332;
+/// The answer of a change of the profile's arrangement (`POST /v1/onhome/arrange`: pin, place, hide, size, room).
+pub const ARRANGE_TAG: u64 = 332;
 /// The read of a sensor's history (`GET /v1/onhome/history`).
 pub const HISTORY_TAG: u64 = 333;
 /// The answers of the controls an item sends: the number says which, so that a refusal takes back that item's state and no other's.
@@ -239,6 +239,8 @@ pub struct Home {
     pub cameras: Value,
     /// The helper's `onhome` topic: what Home Assistant shares with the TV, as tiles in words.
     pub onhome: Value,
+    /// The signed-in profile's arrangement of the smart-home cards (`onhome_arrange`).
+    onhome_arrange: Value,
     /// What the last refused control said, and until when the card shows it.
     onhome_said: Option<(String, u64)>,
     /// The controls of the tile that is open, while its sheet is.
@@ -262,6 +264,8 @@ pub struct Home {
     act_tag: u64,
     /// OK went down with the pointer on an item: the card, the item, when, and whether the hold has already done what it does.
     item_press: Option<(String, usize, u64, bool)>,
+    /// The smart-home card whose read-out the pointer is down on (a brightness bar being dragged, a swatch pressed).
+    control_press: Option<String>,
     /// The lock the person said to unlock, while the token to do it with is being read.
     unlock_of: Option<String>,
     pub stills: super::stills::Stills,
@@ -413,6 +417,7 @@ impl Home {
             voice_ready: false,
             cameras: Value::Null,
             onhome: Value::Null,
+            onhome_arrange: Value::Null,
             onhome_said: None,
             sheet: None,
             history: None,
@@ -425,6 +430,7 @@ impl Home {
             acts: Vec::new(),
             act_tag: 0,
             item_press: None,
+            control_press: None,
             unlock_of: None,
             stills: super::stills::Stills::default(),
             unread: Unread::default(),
@@ -1542,6 +1548,13 @@ impl Home {
                     self.redraw(out);
                 }
             }
+            "onhome_arrange" => {
+                self.onhome_arrange = data.clone();
+                for (_, s) in &mut self.smarts {
+                    s.set_arrangement(data);
+                }
+                self.redraw(out);
+            }
             "onhome" => {
                 self.onhome = data.clone();
                 self.feed_smarts();
@@ -1693,12 +1706,12 @@ impl Home {
                 self.redraw(out);
             }
             t if (ACT_TAG..ACT_TAG + 0x1_0000).contains(&t) => self.act_answered(t, status, data, out),
-            PICKS_TAG if status != 200 => {
-                // the arrangement that was shown at once is not the owner's: the list comes back as the helper has it
+            ARRANGE_TAG if status != 200 => {
+                // the arrangement that was shown at once is not the profile's: it comes back as the helper has it
                 for (_, s) in &mut self.smarts {
                     s.forget_arrangement();
                 }
-                let words = data.pointer("/error/message").and_then(Value::as_str).filter(|w| !w.is_empty()).unwrap_or("The list was not changed").to_owned();
+                let words = data.pointer("/error/message").and_then(Value::as_str).filter(|w| !w.is_empty()).unwrap_or("The arrangement was not changed").to_owned();
                 self.onhome_said = Some((words, self.now + 4000));
                 self.redraw(out);
             }
@@ -2386,6 +2399,7 @@ impl Home {
         for (id, frame) in boxes {
             if self.smart_of(&id).is_none() {
                 let mut s = Smart::new();
+                s.set_arrangement(&self.onhome_arrange);
                 s.set_topics(&self.onhome, &self.cameras);
                 self.smarts.push((id.clone(), s));
             }
@@ -2444,7 +2458,7 @@ impl Home {
         self.redraw(out);
     }
 
-    /// What the card asks for: a control to send, a sheet, the camera viewer, a change of the owner's list.
+    /// What the card asks for: a control to send, a pop-up, a change of the profile's arrangement.
     fn smart_out(&mut self, wid: &str, done: SmartOut, out: &mut Vec<Effect>) {
         match done {
             SmartOut::Nothing => {}
@@ -2455,15 +2469,33 @@ impl Home {
                 self.acts.push((tag, wid.to_owned(), seq));
                 out.push(Effect::Request { tag, method: "POST".into(), path: "/v1/onhome/act".into(), body: Some(json!({"id": act.id, "verb": act.verb, "value": act.value})) });
             }
-            SmartOut::Controls(id) => self.open_controls(&id, false, out),
+            SmartOut::Popup(id) => self.open_popup(wid, &id, out),
             SmartOut::Said(words) => self.onhome_said = Some((words, self.now + 4000)),
             SmartOut::Unlock(id) => self.open_controls(&id, true, out),
-            SmartOut::History(id) => self.open_history(&id, out),
-            SmartOut::Colour(id) => self.open_colour(&id, out),
-            SmartOut::Camera(id) => self.requests.push(Request::CameraFull(id)),
-            SmartOut::Pick(body) => out.push(Effect::Request { tag: PICKS_TAG, method: "POST".into(), path: "/v1/onhome/picks".into(), body: Some(body) }),
+            SmartOut::Arrange(body) => out.push(Effect::Request { tag: ARRANGE_TAG, method: "POST".into(), path: "/v1/onhome/arrange".into(), body: Some(body) }),
         }
         self.redraw(out);
+    }
+
+    /// The pop-up of a card: a camera's view, a sensor's history, a lamp's colours, the controls of the rest; for the entry "Hidden" the
+    /// names of what the profile hid.
+    fn open_popup(&mut self, wid: &str, id: &str, out: &mut Vec<Effect>) {
+        let Some(smart) = self.smart_of(wid) else { return };
+        let Some(item) = smart.item(id).cloned() else { return };
+        match item.kind {
+            super::onhome::items::Kind::Camera => {
+                if let Some(cam) = super::onhome::items::camera_of(&item.id) {
+                    self.requests.push(Request::CameraFull(cam.to_owned()));
+                }
+            }
+            super::onhome::items::Kind::Sensor | super::onhome::items::Kind::Binary => self.open_history(id, out),
+            super::onhome::items::Kind::Light => self.open_colour(id, out),
+            super::onhome::items::Kind::Hidden => {
+                let names: Vec<String> = smart.hidden_list().into_iter().map(|h| h.name).collect();
+                self.onhome_said = Some((format!("Hidden: {}", names.join(", ")), self.now + 4000));
+            }
+            _ => self.open_controls(id, false, out),
+        }
     }
 
     /// The controls of the tile `id` over Home; with `asking` the question "Unlock <name>?" with Cancel in front.
@@ -3537,6 +3569,7 @@ impl Home {
             self.click_press = None;
             self.dock_drag = None;
             self.item_press = None;
+            self.control_press = None;
             for (_, s) in &mut self.smarts {
                 s.cancel_press();
                 s.hover_item(None);
@@ -3577,6 +3610,20 @@ impl Home {
                 self.redraw(out);
                 return;
             }
+            // a read-out of a smart-home card (a brightness bar, a swatch, a speed): it acts on the control and never switches the card
+            if self.layer == Layer::None
+                && let Some((wid, c)) = self.smarts.iter().find_map(|(id, s)| s.control_at(x, y).map(|c| (id.clone(), c)))
+            {
+                let now = self.now;
+                let done = self.smart_mut(&wid).map(|s| s.control_down(&c, x, now));
+                self.control_press = Some(wid.clone());
+                self.inner = Some(wid.clone());
+                if let Some(done) = done {
+                    self.smart_out(&wid, done, out);
+                }
+                self.redraw(out);
+                return;
+            }
             // an item of a smart-home card: the card is entered with the item in front, and the press lands when the button is let go over it
             if self.layer == Layer::None
                 && let Some((wid, i)) = self.smart_hit(x, y)
@@ -3609,6 +3656,15 @@ impl Home {
             // the picked-up tile let go: it is put down where the pointer left it in the order
             if self.dock_drag.take().is_some() {
                 self.action("ok", out);
+                self.redraw(out);
+                return;
+            }
+            if let Some(wid) = self.control_press.take() {
+                let now = self.now;
+                let done = self.smart_mut(&wid).map(|s| s.control_up(x, now));
+                if let Some(done) = done {
+                    self.smart_out(&wid, done, out);
+                }
                 self.redraw(out);
                 return;
             }
@@ -3667,6 +3723,15 @@ impl Home {
                 self.moved_at = self.now;
                 self.action("ok", out);
             }
+            return;
+        }
+        if let Some(wid) = self.control_press.clone() {
+            let now = self.now;
+            let done = self.smart_mut(&wid).map(|s| s.control_move(x, now));
+            if let Some(done) = done {
+                self.smart_out(&wid, done, out);
+            }
+            self.redraw(out);
             return;
         }
         if let Some(ed) = &mut self.editor
@@ -4774,7 +4839,7 @@ mod tests {
         // Right picks the next size and OK keeps it: the owner's change goes to the helper
         press(&mut h, "right", 2300);
         let out = press(&mut h, "ok", 2400);
-        assert!(out.iter().any(|e| matches!(e, Effect::Request { path, body: Some(b), .. } if path == "/v1/onhome/picks" && b.get("size").is_some())), "{out:?}");
+        assert!(out.iter().any(|e| matches!(e, Effect::Request { path, body: Some(b), .. } if path == "/v1/onhome/arrange" && b.get("size").is_some())), "{out:?}");
         assert!(h.smart_of("smart").is_some_and(|s| s.arrange.is_none()));
         // Back leaves the items for the bar, on the button that brought it here; Back from the bar asks nothing (nothing changed on the layout)
         press(&mut h, "back", 2500);

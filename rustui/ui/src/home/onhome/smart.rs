@@ -1,12 +1,14 @@
-//! The card's behaviour, apart from how it is drawn: which item is in front, what a press does with it, the state the person asked for that
-//! is shown before Home Assistant confirms it, the size and the place the owner gives an item.
+//! The card's behaviour, apart from how it is drawn: which room and which item is in front, what a key or a press does with it, the state the
+//! person asked for that is shown before Home Assistant confirms it, and the arrangement the profile gives the cards (pins, hidden, sizes, the
+//! order of the rest; [`super::arrange`]).
 //!
-//! The model of Home owns one [`Smart`] and gives it the topics, the card's box and the keys; what comes out ([`Out`]) is what the model asks
-//! of the rest: a control to send, a sheet to open, the camera viewer, a change of the owner's list. Nothing here draws or reads a clock: the
-//! time is given.
+//! The model of Home owns one [`Smart`] and gives it the topics, the card's box and the keys; what comes out ([`Out`]) is what the model asks of
+//! the rest: a control to send, the pop-up of a card, a change of the arrangement. Nothing here draws or reads a clock: the time is given.
 
-use super::items::{self, Hold, Item, Kind, Press};
+use super::arrange::{ALL, Arrangement, Card};
+use super::items::{self, Item, Kind, Press};
 use super::layout::{self, Grid, Metrics, Plan, Size};
+use super::parts::{self, Cell, Measure, Readout, Words};
 use super::Act;
 use crate::home::widgets::{PAD_SIDE, PAD_TOP};
 use crate::kit::focus::Dir;
@@ -21,6 +23,32 @@ pub const CONFIRM_MS: u64 = 3000;
 pub const AWAIT_MS: u64 = 17_000;
 /// A lamp that has no colour of its own shows a warm white: 3000 K.
 pub const WARM_WHITE: [u8; 3] = [255, 177, 110];
+/// How often a drag on a brightness bar sends its value (the colour sheet's pace).
+pub const DRAG_EVERY_MS: u64 = 250;
+
+/// The colours a large lamp card offers as swatches: the whites (where the lamp has a white range) and the colours (where it has colour), as the
+/// colour sheet has them.
+pub const WHITES: [u32; 3] = [2700, 4000, 6500];
+pub const COLOURS: [[u8; 3]; 5] = [[255, 60, 48], [255, 159, 10], [48, 209, 88], [10, 132, 255], [191, 90, 242]];
+
+/// A swatch of a lamp's row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Swatch {
+    White(u32),
+    Colour([u8; 3]),
+}
+
+/// The swatches the lamp `item` has, in the order of its row.
+pub fn swatches(item: &Item) -> Vec<Swatch> {
+    let mut out = Vec::new();
+    if item.ctl.kelvin_range.is_some() {
+        out.extend(WHITES.iter().map(|k| Swatch::White(*k)));
+    }
+    if item.ctl.colour {
+        out.extend(COLOURS.iter().map(|c| Swatch::Colour(*c)));
+    }
+    out
+}
 
 /// What the person asked for, shown at once.
 #[derive(Clone, Debug, PartialEq)]
@@ -38,20 +66,15 @@ pub enum Out {
     Leave,
     /// A control to send now; `seq` names it, for the answer.
     Act { seq: u64, act: Act },
-    /// The sheet of controls of a tile.
-    Controls(String),
+    /// The pop-up of the card with this id (a lamp's colours, a thermostat, a sensor's history, a camera's view; "hidden" for the list of
+    /// what the profile hid).
+    Popup(String),
     /// Words to say for a few seconds: why a press did nothing.
     Said(String),
     /// The question "Unlock <name>?".
     Unlock(String),
-    /// The history of a sensor.
-    History(String),
-    /// The colour sheet of a lamp.
-    Colour(String),
-    /// The camera viewer, for the camera of the topic with this id.
-    Camera(String),
-    /// A change of the owner's list (`POST /v1/onhome/picks`).
-    Pick(Value),
+    /// A change of the profile's arrangement: the body of `POST /v1/onhome/arrange`.
+    Arrange(Value),
 }
 
 /// The strip of an item's own menu: its size, where it goes, whether it stays.
@@ -85,29 +108,78 @@ pub struct Arrange {
     pub was: Size,
 }
 
+/// A read-out of a card the pointer is on, in the coordinates of the screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Control {
+    /// Its card: a place in [`Smart::items`].
+    pub item: usize,
+    pub kind: Readout,
+    pub shape: Frame,
+    pub hit: Frame,
+}
+
+/// A drag on a brightness bar.
+#[derive(Clone, Debug, PartialEq)]
+struct Drag {
+    id: String,
+    shape: Frame,
+    value: u8,
+    sent: Option<u64>,
+    /// The value shown has not been sent.
+    dirty: bool,
+}
+
+/// A thing this profile has hidden: what the list of "Hidden" shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hidden {
+    pub id: String,
+    pub name: String,
+    pub room: String,
+}
+
+fn cards_of(all: &[Item]) -> Vec<Card<'_>> {
+    all.iter().map(|i| Card { id: i.card_id(), room: &i.area }).collect()
+}
+
 pub struct Smart {
+    /// The cards of the topics, in the base order, as they are (a camera or a tile).
     base: Vec<Item>,
+    /// The cards with what the person asked for shown over them and the sizes the profile gave.
+    all: Vec<Item>,
+    /// What is in the view: the pinned cards, the rest, and at the end of All the entry "Hidden · N".
     items: Vec<Item>,
+    arr: Arrangement,
+    rooms: Vec<String>,
+    view: String,
+    /// The focus is on the room row.
+    room_focus: bool,
+    /// The widget is entered: a card or the row has the focus.
+    entered: bool,
     metrics: Metrics,
     card: Option<Frame>,
     content: (f32, f32),
     plan: Plan,
     off: usize,
+    /// The height each card has asked of its row (what its words need, `fit_words`).
+    need: HashMap<String, f32>,
+    /// The read-outs of each card in `items`, where `fit_words` has placed them.
+    cells: Vec<Option<Cell>>,
     focus: Option<String>,
     /// OK is down on this item since this time.
     pressed: Option<(String, u64)>,
     hover: Option<String>,
     over: Vec<Over>,
+    /// Brightness the person set: the card, the percent, until when.
+    levels: Vec<(String, u8, u64)>,
+    drag: Option<Drag>,
     /// Controls on their way: the number, the item.
     acts: Vec<(u64, String)>,
     seq: u64,
     /// The colour each lamp last showed lit, for one that is switched on again before the topic says.
     colours: HashMap<String, [u8; 3]>,
     pub arrange: Option<Arrange>,
-    /// A size shown while the menu is on it, or until the topic has it: the id, the size, until when (none: while the menu is up).
-    sized: Vec<(String, Size, Option<u64>)>,
-    /// The list's order the owner has made since the topic last said: shown at once.
-    ordered: Option<(Vec<String>, u64)>,
+    /// A size shown while the item menu is on a card.
+    trying: Option<(String, Size)>,
 }
 
 impl Default for Smart {
@@ -119,25 +191,34 @@ impl Default for Smart {
 impl Smart {
     pub fn new() -> Self {
         let metrics = Metrics::nominal(1.0);
-        let grid = layout::grid(1.0, 1.0, true, &metrics);
+        let grid = layout::grid(1.0, 1.0, false, &metrics);
         Self {
             base: Vec::new(),
+            all: Vec::new(),
             items: Vec::new(),
+            arr: Arrangement::new(),
+            rooms: Vec::new(),
+            view: ALL.to_owned(),
+            room_focus: false,
+            entered: false,
             metrics,
             card: None,
             content: (0.0, 0.0),
             plan: layout::plan(grid, &[]),
             off: 0,
+            need: HashMap::new(),
+            cells: Vec::new(),
             focus: None,
             pressed: None,
             hover: None,
             over: Vec::new(),
+            levels: Vec::new(),
+            drag: None,
             acts: Vec::new(),
             seq: 0,
             colours: HashMap::new(),
             arrange: None,
-            sized: Vec::new(),
-            ordered: None,
+            trying: None,
         }
     }
 
@@ -163,9 +244,29 @@ impl Smart {
         &self.metrics
     }
 
-    /// The first stride (column or row) of the view.
+    /// The first row of the view.
     pub fn offset(&self) -> usize {
         self.off
+    }
+
+    /// The rooms of the row: "All" and then the rooms; none where there is no row.
+    pub fn rooms(&self) -> &[String] {
+        &self.rooms
+    }
+
+    /// The view that is shown: "All" or a room of the row.
+    pub fn view(&self) -> &str {
+        &self.view
+    }
+
+    /// The place of the view in the room row.
+    pub fn room_index(&self) -> Option<usize> {
+        self.rooms.iter().position(|r| *r == self.view)
+    }
+
+    /// Whether the room row is a place focus is on.
+    pub fn room_focused(&self) -> bool {
+        self.room_focus && self.entered
     }
 
     /// The item in front: its place in the list.
@@ -190,14 +291,14 @@ impl Smart {
         self.items.iter().position(|i| i.id == id)
     }
 
-    /// Whether a held OK on the item in front does something (a lamp's colours, a fan's speed).
+    /// Whether a held OK on the item in front does something: it opens the card's pop-up. Not while a card is lifted.
     pub fn can_hold(&self) -> bool {
-        self.focused().and_then(|i| self.items.get(i)).is_some_and(|i| i.hold != Hold::Nothing)
+        self.arr.moving().is_none() && self.focused().is_some()
     }
 
-    /// The size an item is drawn at: what the list says unless the owner is trying one.
+    /// The size an item is drawn at: the profile's, or the kind's, unless the item menu is trying one.
     fn size_of(&self, item: &Item) -> Size {
-        self.sized.iter().find(|(id, ..)| *id == item.id).map_or(item.size, |(_, s, _)| *s)
+        self.trying.as_ref().filter(|(id, _)| *id == item.id).map_or(item.size, |(_, s)| *s)
     }
 
     /// The size an item has in the grid, which may be less than it wants.
@@ -205,12 +306,48 @@ impl Smart {
         self.plan.placed.get(index).map(|p| p.size)
     }
 
+    /// The sizes the card at `index` offers: those that have something to add to what it shows.
+    pub fn sizes_of(&self, index: usize) -> &'static [Size] {
+        self.items.get(index).map_or(&[], |i| i.face().offers())
+    }
+
+    /// Whether the widget is in use: a card has the focus or the pointer is over one. The sorted order does not change then.
+    pub fn in_use(&self) -> bool {
+        self.entered || self.hover.is_some() || self.arr.moving().is_some() || self.drag.is_some()
+    }
+
+    /// The card that is lifted (Move), for the drawing: it lifts, and the others that are not pinned dim.
+    pub fn lifted(&self) -> Option<&str> {
+        self.arr.moving()
+    }
+
+    /// Whether the card at `index` dims while another is lifted: a card that is not pinned cannot be a target.
+    pub fn dimmed(&self, index: usize) -> bool {
+        self.arr.moving().is_some() && self.items.get(index).is_none_or(|i| !self.is_pinned(i))
+    }
+
+    /// Whether the item is pinned in the view that is shown.
+    pub fn is_pinned(&self, item: &Item) -> bool {
+        item.kind != Kind::Hidden && self.arr.is_pinned(&self.view, item.card_id())
+    }
+
+    /// What the profile has hidden, in the base order: the list the entry "Hidden · N" opens.
+    pub fn hidden_list(&self) -> Vec<Hidden> {
+        let cards = self.cards();
+        let hidden = self.arr.hidden_of(&cards);
+        hidden.iter().filter_map(|id| self.all.iter().find(|i| i.card_id() == id)).map(|i| Hidden { id: i.card_id().to_owned(), name: i.title(), room: i.area.clone() }).collect()
+    }
+
+    fn cards(&self) -> Vec<Card<'_>> {
+        cards_of(&self.all)
+    }
+
     // ---- the data
 
     /// The topics changed: the items are made again. Whether anything changed.
     pub fn set_topics(&mut self, onhome: &Value, cameras: &Value) -> bool {
         let base = items::of_topics(onhome, cameras);
-        if base == self.base && self.ordered.is_none() {
+        if base == self.base {
             return false;
         }
         for i in &base {
@@ -220,15 +357,19 @@ impl Smart {
         }
         // what the person asked for that the topic now says is done is no longer needed
         self.over.retain(|o| base.iter().find(|i| i.id == o.id).is_some_and(|i| i.on != o.on));
-        self.sized.retain(|(id, size, until)| until.is_none() || base.iter().find(|i| i.id == *id).is_some_and(|i| i.size != *size));
-        if let Some((order, _)) = &self.ordered
-            && base.iter().map(|i| i.id.as_str()).eq(order.iter().map(String::as_str))
-        {
-            self.ordered = None;
-        }
+        self.levels.retain(|(id, v, _)| base.iter().find(|i| i.id == *id).is_some_and(|i| i.ctl.brightness != Some(*v)));
         self.base = base;
         self.rebuild();
         true
+    }
+
+    /// The profile's arrangement (topic `onhome_arrange`) changed, or is another profile's. Whether anything changed.
+    pub fn set_arrangement(&mut self, doc: &Value) -> bool {
+        let changed = self.arr.set_topic(doc, self.in_use());
+        if changed {
+            self.rebuild();
+        }
+        changed
     }
 
     /// The card is `card` on the screen, at a text size and with these measures (those of the kit, once the surface has them).
@@ -244,38 +385,133 @@ impl Smart {
         true
     }
 
-    /// The items as the list says, with what the person asked for put over them.
+    /// The cards as the topics say, with what the person asked for put over them, the room and the order the arrangement gives, and the entry
+    /// for what is hidden.
     fn rebuild(&mut self) {
-        let mut items = self.base.clone();
-        if let Some((order, _)) = &self.ordered {
-            items.sort_by_key(|i| order.iter().position(|o| *o == i.id).unwrap_or(usize::MAX));
-        }
+        let mut all = self.base.clone();
         for o in &self.over {
-            if let Some(i) = items.iter_mut().find(|i| i.id == o.id) {
+            if let Some(i) = all.iter_mut().find(|i| i.id == o.id) {
                 i.on = o.on;
                 i.words = if o.on { "On" } else { "Off" }.into();
                 i.tone = if o.on { "on" } else { "off" }.into();
                 i.rgb = (o.on && i.is_lamp()).then(|| i.rgb.or_else(|| self.colours.get(&i.id).copied()).unwrap_or(WARM_WHITE));
             }
         }
-        for (id, size, _) in &self.sized {
-            if let Some(i) = items.iter_mut().find(|i| i.id == *id) {
-                i.size = *size;
+        let shown = self.drag.as_ref().map(|d| (d.id.clone(), d.value));
+        for (id, v) in self.levels.iter().map(|(id, v, _)| (id.clone(), *v)).chain(shown) {
+            if let Some(i) = all.iter_mut().find(|i| i.id == id) {
+                i.ctl.brightness = Some(v);
+                i.level = (f32::from(v) / 100.0).clamp(0.05, 1.0);
+                i.on = true;
+                i.words = format!("On \u{b7} {v}%");
+                i.tone = "on".into();
+                i.rgb = i.rgb.or_else(|| self.colours.get(&i.id).copied()).or(Some(WARM_WHITE));
             }
         }
+        for i in &mut all {
+            let own = self.arr.size_of(i.card_id()).filter(|s| i.face().offers().contains(s));
+            i.size = own.unwrap_or_else(|| i.face().default_size());
+        }
+        self.all = all;
+        let cards = cards_of(&self.all);
+        self.rooms = self.arr.rooms(&cards);
+        self.view = self.arr.view(&self.rooms);
+        let ids = self.arr.visible(&cards, &self.view);
+        let hidden = self.arr.hidden_of(&cards).len();
+        let mut items: Vec<Item> = ids.iter().filter_map(|id| self.all.iter().find(|i| i.card_id() == id)).cloned().collect();
+        if self.view == ALL && hidden > 0 {
+            items.push(items::of_hidden(hidden));
+        }
         self.items = items;
+        if self.focus.as_ref().is_some_and(|f| !self.items.iter().any(|i| i.id == *f)) {
+            self.focus = if self.entered { self.items.first().map(|i| i.id.clone()) } else { None };
+        }
         self.relayout();
     }
 
     fn relayout(&mut self) {
-        let wanted: Vec<Size> = self.items.iter().map(|i| i.size).collect();
-        // No heading: the owner wants the room for the items; notices are said on the item in front instead.
-        self.plan = layout::plan_for(self.content.0, self.content.1, false, &self.metrics, &wanted, &|_, _, _| 0.0);
+        let wanted: Vec<Size> = self.items.iter().map(|i| self.size_of(i)).collect();
+        let need: Vec<f32> = self.items.iter().map(|i| self.need.get(&i.id).copied().unwrap_or(0.0)).collect();
+        self.plan = layout::plan_for(self.content.0, self.content.1, !self.rooms.is_empty(), &self.metrics, &wanted, &|i, _, _| need[i]);
+        self.cells.clear();
         if let Some(i) = self.focused() {
             self.off = self.plan.offset_for(i, self.off);
         } else {
             self.off = self.off.min(self.plan.max_offset());
         }
+    }
+
+    /// The words of the card at `index` as its cell has them: the room as a caption in All, the name, the state.
+    fn words_of<'a>(&self, item: &'a Item, name: &'a str) -> Words<'a> {
+        Words { caption: (self.view == ALL && !item.area.is_empty()).then_some(item.area.as_str()), name, state: &item.words }
+    }
+
+    /// The surface measured the words (`measure`): rows are made as high as the cards in them need and the read-outs have their places. Whether
+    /// the rows changed. Called when the items, the text size or the card's box changed, before drawing.
+    pub fn fit_words(&mut self, measure: Measure) -> bool {
+        let view_h = self.plan.view_h();
+        let need: HashMap<String, f32> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| {
+                let size = self.plan.placed.get(i)?.size;
+                let (w, h) = self.plan.grid.cell_of(size);
+                let title = item.title();
+                let c = parts::cell(item.face(), size, self.words_of(item, &title), w, h, view_h, &self.metrics, measure);
+                (c.height > h + 0.01).then(|| (item.id.clone(), c.height))
+            })
+            .collect();
+        let changed = need != self.need;
+        if changed {
+            self.need = need;
+            self.relayout();
+        }
+        let cells: Vec<Option<Cell>> = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let (r, p) = (self.plan.rect(i, 0)?, self.plan.placed.get(i)?);
+                let title = item.title();
+                Some(parts::cell(item.face(), p.size, self.words_of(item, &title), r.w, r.h, view_h, &self.metrics, measure))
+            })
+            .collect();
+        self.cells = cells;
+        changed
+    }
+
+    /// The read-outs of the card at `index`, in the card's own coordinates, once `fit_words` has placed them.
+    pub fn cell(&self, index: usize) -> Option<&Cell> {
+        self.cells.get(index)?.as_ref()
+    }
+
+    // ---- the room row
+
+    /// A room is chosen: the cards are those of the room, from the top, and the sorted part takes up the order it has. The body that keeps the
+    /// choice for the profile.
+    pub fn set_room(&mut self, index: usize, now: u64) -> Out {
+        let Some(room) = self.rooms.get(index).cloned() else { return Out::Nothing };
+        if room == self.view {
+            return Out::Nothing;
+        }
+        let body = self.arr.set_view(&room, now);
+        self.off = 0;
+        self.rebuild();
+        // the card in front is the first of the new view, unless it is in it
+        if self.entered && !self.room_focus && self.focus.is_none() {
+            self.focus = self.items.first().map(|i| i.id.clone());
+        }
+        self.off = 0;
+        self.relayout();
+        Out::Arrange(body)
+    }
+
+    /// The next room (`by` 1) or the one before (-1); the ends hold.
+    fn step_room(&mut self, by: i32, now: u64) -> Out {
+        let Some(at) = self.room_index() else { return Out::Nothing };
+        let to = (at as i64 + i64::from(by)).clamp(0, self.rooms.len() as i64 - 1) as usize;
+        if to == at { Out::Nothing } else { self.set_room(to, now) }
     }
 
     // ---- keys
@@ -285,8 +521,10 @@ impl Smart {
         // nothing is still pressed and no menu is still open from a visit that was cut short (a sheet over it, the layout changed)
         self.pressed = None;
         self.close_arrange();
-        let keep = self.focused().is_some();
-        if !keep {
+        self.arr.cancel_move();
+        self.entered = true;
+        self.room_focus = false;
+        if self.focused().is_none() {
             self.focus = self.items.first().map(|i| i.id.clone());
         }
         if let Some(i) = self.focused() {
@@ -294,10 +532,22 @@ impl Smart {
         }
     }
 
-    /// The card is left: nothing is pressed, no menu is open.
+    /// The card is left: nothing is pressed, no menu is open, nothing is lifted, and the sorted part may take up its order.
     pub fn leave(&mut self) {
         self.pressed = None;
+        self.drag = None;
         self.close_arrange();
+        self.arr.cancel_move();
+        self.entered = false;
+        self.room_focus = false;
+        self.release();
+    }
+
+    /// The sorted order is taken up if the widget is not in use.
+    fn release(&mut self) {
+        if !self.in_use() && self.arr.apply_order() {
+            self.rebuild();
+        }
     }
 
     fn focus_index(&mut self, i: usize) {
@@ -305,8 +555,11 @@ impl Smart {
         self.off = self.plan.offset_for(i, self.off);
     }
 
-    /// A D-pad key moves to the item that lies that way. Whether it moved.
+    /// A D-pad key moves to the item that lies that way; Up from the top row goes to the room row. Whether it moved.
     pub fn go(&mut self, dir: Dir) -> bool {
+        if self.room_focus {
+            return false;
+        }
         let Some(from) = self.focused() else {
             self.enter();
             return self.focused().is_some();
@@ -316,13 +569,17 @@ impl Smart {
                 self.focus_index(to);
                 true
             }
+            None if dir == Dir::Up && !self.rooms.is_empty() => {
+                self.room_focus = true;
+                true
+            }
             None => false,
         }
     }
 
     /// OK went down on the item in front. While its menu is open the menu has the keys: nothing under it is pressed.
     pub fn press_down(&mut self, now: u64) {
-        if self.pressed.is_none() && self.arrange.is_none()
+        if self.pressed.is_none() && self.arrange.is_none() && self.arr.moving().is_none() && !self.room_focus
             && let Some(id) = self.focus.clone().filter(|id| self.items.iter().any(|i| i.id == *id))
         {
             self.pressed = Some((id, now));
@@ -336,7 +593,8 @@ impl Smart {
         self.press(i, now)
     }
 
-    /// The press of OK on the item `i`.
+    /// The press of OK on the item `i`: it switches a light, a switch, a plug or a fan, runs a scene, locks a lock (an unlock asks first); on
+    /// everything else it opens the pop-up.
     pub fn press(&mut self, i: usize, now: u64) -> Out {
         self.focus_index(i);
         let item = self.items[i].clone();
@@ -345,21 +603,19 @@ impl Smart {
             Press::Run => self.act(&item, "run", Value::Null, now),
             Press::Lock => self.act(&item, "lock", Value::Null, now),
             Press::Unlock => Out::Unlock(item.id),
-            Press::Controls => Out::Controls(item.id),
             Press::Refused => Out::Said(item.why),
-            Press::History => Out::History(item.id),
-            Press::Camera => Out::Camera(items::camera_of(&item.id).unwrap_or("").to_owned()),
+            Press::Popup => Out::Popup(item.id),
         }
     }
 
-    /// OK held as long as a hold is: what the item has under it, if anything.
+    /// OK held as long as a hold is: the pop-up of the item in front, whatever it is.
     pub fn hold(&mut self) -> Out {
         let Some((id, _)) = self.pressed.take() else { return Out::Nothing };
-        let Some(item) = self.item(&id).cloned() else { return Out::Nothing };
-        match item.hold {
-            Hold::Colour => Out::Colour(item.id),
-            Hold::Controls => Out::Controls(item.id),
-            Hold::Nothing => Out::Nothing,
+        match self.item(&id) {
+            // a thing the TV may not control has nothing for a pop-up to show: the held OK says why, as the short one does
+            Some(item) if item.press == Press::Refused => Out::Said(item.why.clone()),
+            Some(item) => Out::Popup(item.id.clone()),
+            None => Out::Nothing,
         }
     }
 
@@ -371,7 +627,7 @@ impl Smart {
     fn act(&mut self, item: &Item, verb: &'static str, value: Value, _now: u64) -> Out {
         self.seq += 1;
         self.acts.push((self.seq, item.id.clone()));
-        Out::Act { seq: self.seq, act: Act { id: item.id.clone(), verb, value } }
+        Out::Act { seq: self.seq, act: Act { id: item.card_id().to_owned(), verb, value } }
     }
 
     /// Switches a lamp, a switch or a fan: the new state is shown at once and stands until the topic says it, or the control fails.
@@ -394,9 +650,13 @@ impl Smart {
                 for o in self.over.iter_mut().filter(|o| o.id == id) {
                     o.until = now + CONFIRM_MS;
                 }
+                for l in self.levels.iter_mut().filter(|l| l.0 == id) {
+                    l.2 = now + CONFIRM_MS;
+                }
             }
             Some(_) => {
                 self.over.retain(|o| o.id != id);
+                self.levels.retain(|l| l.0 != id);
                 self.rebuild();
             }
         }
@@ -405,40 +665,206 @@ impl Smart {
 
     /// OK went down on the item `i` with the pointer: it is in front and pressed.
     pub fn press_item(&mut self, i: usize, now: u64) {
+        self.entered = true;
+        self.room_focus = false;
         self.focus_index(i);
         self.pressed = self.items.get(i).map(|it| (it.id.clone(), now));
     }
 
-    /// The owner's change was refused: the size and the place that were shown at once are not kept.
+    /// The change that was shown at once was refused: the topic's arrangement is shown again.
     pub fn forget_arrangement(&mut self) {
-        self.sized.retain(|(_, _, until)| until.is_none());
-        self.ordered = None;
-        self.rebuild();
+        if self.arr.forget_local() {
+            self.rebuild();
+        }
     }
 
     /// Time passes: what was shown in place of the topic and has outlasted its time goes. Whether anything changed.
     pub fn tick(&mut self, now: u64) -> bool {
-        let mut changed = false;
-        let before = self.over.len() + self.sized.iter().filter(|(.., u)| u.is_some()).count() + usize::from(self.ordered.is_some());
+        let before = self.over.len() + self.levels.len();
         self.over.retain(|o| now < o.until);
-        self.sized.retain(|(.., until)| until.is_none_or(|u| now < u));
-        if self.ordered.as_ref().is_some_and(|(_, until)| now >= *until) {
-            self.ordered = None;
-        }
-        let after = self.over.len() + self.sized.iter().filter(|(.., u)| u.is_some()).count() + usize::from(self.ordered.is_some());
-        if after != before {
+        self.levels.retain(|(.., until)| now < *until);
+        let local = self.arr.tick(now);
+        if local || self.over.len() + self.levels.len() != before {
             self.rebuild();
-            changed = true;
+            return true;
         }
-        changed
+        false
     }
 
     /// When the next thing that is shown for a time ends.
     pub fn due_at(&self) -> Option<u64> {
         let over = self.over.iter().map(|o| o.until);
-        let sized = self.sized.iter().filter_map(|(.., u)| *u);
-        let ordered = self.ordered.iter().map(|(_, u)| *u);
-        over.chain(sized).chain(ordered).min()
+        let levels = self.levels.iter().map(|l| l.2);
+        over.chain(levels).chain(self.arr.due_at()).min()
+    }
+
+    // ---- the profile's arrangement
+
+    /// The card at `index`, when the arrangement can act on it (not the entry "Hidden · N").
+    fn card_at(&self, index: usize) -> Option<&Item> {
+        self.items.get(index).filter(|i| i.kind != Kind::Hidden)
+    }
+
+    /// The card is pinned: it goes to the end of the pinned cards of the view that is shown.
+    pub fn pin(&mut self, index: usize, now: u64) -> Out {
+        let Some(id) = self.card_at(index).map(|i| i.card_id().to_owned()) else { return Out::Nothing };
+        let body = self.arr.pin(&id, &self.view.clone(), now);
+        self.changed_arrangement();
+        Out::Arrange(body)
+    }
+
+    /// The card goes back to the sorted part of the view.
+    pub fn unpin(&mut self, index: usize, now: u64) -> Out {
+        let Some(id) = self.card_at(index).map(|i| i.card_id().to_owned()) else { return Out::Nothing };
+        let body = self.arr.unpin(&id, &self.view.clone(), now);
+        self.changed_arrangement();
+        Out::Arrange(body)
+    }
+
+    /// The card is out of every view for this profile; the focus goes to the card that takes its place.
+    pub fn hide(&mut self, index: usize, now: u64) -> Out {
+        let Some(id) = self.card_at(index).map(|i| i.card_id().to_owned()) else { return Out::Nothing };
+        let body = self.arr.hide(&id, now);
+        self.focus = None;
+        self.rebuild();
+        if self.entered && !self.room_focus {
+            self.focus_index(index.min(self.items.len().saturating_sub(1)));
+            if self.items.is_empty() {
+                self.focus = None;
+            }
+        }
+        Out::Arrange(body)
+    }
+
+    /// A card of the list of "Hidden" shows again.
+    pub fn show(&mut self, id: &str, now: u64) -> Out {
+        if !self.arr.hidden_of(&self.cards()).iter().any(|h| h == id) {
+            return Out::Nothing;
+        }
+        let body = self.arr.show(id, now);
+        self.rebuild();
+        Out::Arrange(body)
+    }
+
+    /// The card's size, as it is offered (`sizes_of`); the default size is no choice, it clears it. The grid repacks at once.
+    pub fn resize(&mut self, index: usize, size: Size, now: u64) -> Out {
+        let Some(item) = self.card_at(index) else { return Out::Nothing };
+        if !item.face().offers().contains(&size) {
+            return Out::Nothing;
+        }
+        let (id, default) = (item.card_id().to_owned(), item.face().default_size());
+        let body = self.arr.size(&id, (size != default).then_some(size), now);
+        self.changed_arrangement();
+        Out::Arrange(body)
+    }
+
+    /// The arrangement changed under the card in front: the cards are made again and the view keeps it in sight.
+    fn changed_arrangement(&mut self) {
+        self.rebuild();
+        if let Some(i) = self.focused() {
+            self.off = self.plan.offset_for(i, self.off);
+        }
+    }
+
+    /// The pinned card at `index` is lifted. Not a card that is not pinned.
+    pub fn begin_move(&mut self, index: usize) -> bool {
+        let Some(item) = self.card_at(index) else { return false };
+        let id = item.card_id().to_owned();
+        self.pressed = None;
+        if !self.arr.begin_move(&self.view, &id) {
+            return false;
+        }
+        self.entered = true;
+        self.focus_index(index);
+        self.rebuild();
+        true
+    }
+
+    /// How many of the cards in the view are pinned (they stand first).
+    fn pinned(&self) -> usize {
+        self.items.iter().take_while(|i| self.is_pinned(i)).count()
+    }
+
+    /// The pinned card to take the place of when the lifted one goes `dir` by geometry: the nearest in that direction by how far it overlaps the
+    /// lifted card across, then by the distance of the centres.
+    fn pinned_target(&self, from: usize, dir: Dir) -> Option<usize> {
+        let me = self.plan.rect(from, 0)?;
+        let mut best: Option<((f32, f32, f32), usize)> = None;
+        for to in (0..self.pinned()).filter(|t| *t != from) {
+            let Some(r) = self.plan.rect(to, 0) else { continue };
+            let gap = match dir {
+                Dir::Up => me.y - r.bottom(),
+                Dir::Down => r.y - me.bottom(),
+                _ => continue,
+            };
+            if gap < -0.5 {
+                continue;
+            }
+            let overlap = (me.right().min(r.right()) - me.x.max(r.x)).max(0.0);
+            let centres = ((r.x + r.w / 2.0) - (me.x + me.w / 2.0)).abs();
+            // straight above or below first, then the nearest row, the widest overlap, the nearest centre
+            let key = (if overlap > 0.0 { 0.0 } else { 1.0 }, gap.max(0.0) * 1000.0 - overlap, centres);
+            if best.is_none_or(|(k, _)| key < k) {
+                best = Some((key, to));
+            }
+        }
+        best.map(|(_, to)| to)
+    }
+
+    /// The lifted card takes the place of the pinned card at `to` of the list.
+    fn move_onto(&mut self, to: usize) -> bool {
+        let Some(id) = self.items.get(to).map(|i| i.card_id().to_owned()) else { return false };
+        let Some(at) = self.arr.pins_of(&self.view).iter().position(|p| *p == id) else { return false };
+        let moved = self.arr.move_to(at);
+        if moved {
+            let keep = self.focus.clone();
+            self.rebuild();
+            self.focus = keep;
+            if let Some(i) = self.focused() {
+                self.off = self.plan.offset_for(i, self.off);
+            }
+        }
+        moved
+    }
+
+    /// A key while a card is lifted: Left and Right take it to the place before or after among the pinned cards, Up and Down to the pinned card
+    /// straight above or below on the screen; OK puts it down, Back puts the order back as it was.
+    fn move_key(&mut self, name: &str, now: u64) -> Out {
+        let Some(from) = self.focused() else {
+            self.arr.cancel_move();
+            return Out::Nothing;
+        };
+        let target = match name {
+            "left" => from.checked_sub(1),
+            "right" => Some(from + 1).filter(|t| *t < self.pinned()),
+            "up" => self.pinned_target(from, Dir::Up),
+            "down" => self.pinned_target(from, Dir::Down),
+            "ok" => {
+                let body = self.arr.drop_move(now);
+                self.moved_on();
+                return body.map_or(Out::Nothing, Out::Arrange);
+            }
+            "back" | "menu" => {
+                self.arr.cancel_move();
+                self.moved_on();
+                return Out::Nothing;
+            }
+            _ => None,
+        };
+        if let Some(to) = target {
+            self.move_onto(to);
+        }
+        Out::Nothing
+    }
+
+    /// The card is put down, or put back: the item menu that began it is over, and the cards stand where the arrangement says.
+    fn moved_on(&mut self) {
+        self.arrange = None;
+        self.trying = None;
+        let keep = self.focus.clone();
+        self.rebuild();
+        self.focus = keep;
+        self.release();
     }
 
     // ---- the pointer
@@ -463,10 +889,13 @@ impl Smart {
         let id = index.and_then(|i| self.items.get(i)).map(|i| i.id.clone());
         let changed = id != self.hover;
         self.hover = id;
+        if changed {
+            self.release();
+        }
         changed
     }
 
-    /// The wheel: the view moves a stride without moving the item in front.
+    /// The wheel: the view moves a row without moving the item in front.
     pub fn scroll(&mut self, by: i32) -> bool {
         let max = self.plan.max_offset();
         let to = (self.off as i64 + i64::from(by)).clamp(0, max as i64) as usize;
@@ -482,35 +911,145 @@ impl Smart {
         Some(Frame::new(ox + r.x, oy + r.y, r.w, r.h))
     }
 
-    // ---- the item menu
+    /// The read-out under the point (`x`, `y`) of the screen whose hit area holds it: a press that starts there acts on the control and never
+    /// toggles the card or opens its pop-up. Needs `fit_words`; not while a card is lifted or for a card that cannot be reached.
+    pub fn control_at(&self, x: f32, y: f32) -> Option<Control> {
+        if self.arr.moving().is_some() || self.arrange.is_some() {
+            return None;
+        }
+        let i = self.hit(x, y)?;
+        let (item, cell, r) = (self.items.get(i)?, self.cell(i)?, self.screen_rect(i)?);
+        if item.gone {
+            return None;
+        }
+        let at = |f: Frame| Frame::new(r.x + f.x, r.y + f.y, f.w, f.h);
+        cell.spots.iter().find_map(|s| {
+            let hit = at(s.hit?);
+            hit.contains(x, y).then(|| Control { item: i, kind: s.kind, shape: at(s.shape), hit })
+        })
+    }
+
+    /// The pointer went down on the read-out `c` at `x`: a bar starts a drag (the value shown at once, sent while it moves and on release), a
+    /// swatch, a speed, a mode or a switch acts. The card is in front.
+    pub fn control_down(&mut self, c: &Control, x: f32, now: u64) -> Out {
+        let Some(item) = self.items.get(c.item).cloned() else { return Out::Nothing };
+        self.entered = true;
+        self.room_focus = false;
+        self.focus_index(c.item);
+        let along = parts::level_at(c.shape, x);
+        let n = |count: usize| parts::segment_at(c.shape, count, x);
+        match c.kind {
+            Readout::Brightness => {
+                let value = (along * 100.0).round().clamp(1.0, 100.0) as u8;
+                self.drag = Some(Drag { id: item.id.clone(), shape: c.shape, value, sent: None, dirty: true });
+                self.rebuild();
+                Out::Nothing
+            }
+            Readout::Switch => self.toggle(&item, now),
+            Readout::Swatches => match n(swatches(&item).len()).map(|i| swatches(&item)[i]) {
+                Some(Swatch::White(k)) => self.act(&item, "kelvin", json!(k), now),
+                Some(Swatch::Colour(rgb)) => self.act(&item, "colour", json!({"rgb": rgb}), now),
+                None => Out::Nothing,
+            },
+            Readout::Speed => match n(item.ctl.steps.len()).map(|i| item.ctl.steps[i]) {
+                Some(p) => self.act(&item, "percentage", json!(p), now),
+                None => Out::Nothing,
+            },
+            Readout::Modes => match n(item.ctl.modes.len()).map(|i| item.ctl.modes[i].clone()) {
+                Some(mode) => self.act(&item, "hvac_mode", json!(mode), now),
+                None => Out::Nothing,
+            },
+            _ => Out::Nothing,
+        }
+    }
+
+    /// The pointer moved to `x` during a drag: the value is shown at once and sent at most every [`DRAG_EVERY_MS`].
+    pub fn control_move(&mut self, x: f32, now: u64) -> Out {
+        let Some(d) = self.drag.as_mut() else { return Out::Nothing };
+        let value = (parts::level_at(d.shape, x) * 100.0).round().clamp(1.0, 100.0) as u8;
+        if value != d.value {
+            d.value = value;
+            d.dirty = true;
+            self.rebuild();
+        }
+        self.send_level(now, false)
+    }
+
+    /// The pointer was let go: the value it ended on is sent.
+    pub fn control_up(&mut self, x: f32, now: u64) -> Out {
+        let Some(d) = self.drag.as_ref() else { return Out::Nothing };
+        let value = (parts::level_at(d.shape, x) * 100.0).round().clamp(1.0, 100.0) as u8;
+        if let Some(d) = self.drag.as_mut() {
+            d.value = value;
+            d.dirty = true;
+        }
+        let out = self.send_level(now, true);
+        self.drag = None;
+        self.release();
+        out
+    }
+
+    fn send_level(&mut self, now: u64, last: bool) -> Out {
+        let Some(d) = self.drag.as_mut() else { return Out::Nothing };
+        if !d.dirty || (!last && d.sent.is_some_and(|at| now < at + DRAG_EVERY_MS)) {
+            return Out::Nothing;
+        }
+        d.sent = Some(now);
+        d.dirty = false;
+        let (id, value) = (d.id.clone(), d.value);
+        self.levels.retain(|l| l.0 != id);
+        self.levels.push((id.clone(), value, now + AWAIT_MS));
+        self.rebuild();
+        let Some(item) = self.item(&id).cloned() else { return Out::Nothing };
+        self.act(&item, "brightness", json!(value), now)
+    }
+
+    /// The card whose brightness bar is dragged, and its level now (0 to 1), for the drawing.
+    pub fn dragging(&self) -> Option<(usize, f32)> {
+        let d = self.drag.as_ref()?;
+        Some((self.items.iter().position(|i| i.id == d.id)?, f32::from(d.value) / 100.0))
+    }
+
+    /// With the pointer a lifted card is dragged: where it is, the pinned card under it makes way (the others part around it).
+    pub fn drag_over(&mut self, x: f32, y: f32) -> bool {
+        let Some(from) = self.focused().filter(|_| self.arr.moving().is_some()) else { return false };
+        match self.hit(x, y).filter(|to| *to != from && *to < self.pinned()) {
+            Some(to) => self.move_onto(to),
+            None => false,
+        }
+    }
+
+    /// The lifted card is let go (the pointer): put down where it is. The body for the arrangement, if it moved.
+    pub fn drop_lifted(&mut self, now: u64) -> Out {
+        if self.arr.moving().is_none() {
+            return Out::Nothing;
+        }
+        self.move_key("ok", now)
+    }
+
+    // ---- the item menu (until the card's own pop-up has these)
 
     /// The menu of the item in front: its size, its place, whether it stays.
     pub fn open_arrange(&mut self) -> bool {
         let Some(i) = self.focused() else { return false };
-        // a camera is chosen where the cameras are, not on the owner's list of things
-        if self.items[i].kind == Kind::Camera {
-            return false;
-        }
-        let item = &self.items[i];
+        let Some(item) = self.card_at(i) else { return false };
         let size = self.size_of(item);
+        let id = item.id.clone();
         self.pressed = None;
-        self.arrange = Some(Arrange { id: item.id.clone(), at: Strip::Size(size), moving: false, was: size });
+        self.arrange = Some(Arrange { id, at: Strip::Size(size), moving: false, was: size });
         true
     }
 
-    /// The menu goes: a size that was only being tried goes with it (one that was chosen has its own entry).
+    /// The menu goes: a size that was only being tried goes with it.
     pub fn close_arrange(&mut self) {
-        if let Some(a) = self.arrange.take() {
-            self.sized.retain(|(id, _, until)| !(*id == a.id && until.is_none()));
+        if self.arrange.take().is_some() {
+            self.trying = None;
             self.rebuild();
         }
     }
 
     fn arrange_key(&mut self, name: &str, now: u64) -> Option<Out> {
         let a = self.arrange.clone()?;
-        if a.moving {
-            return Some(self.moving_key(&a, name, now));
-        }
         let at = STRIP.iter().position(|s| *s == a.at).unwrap_or(0);
         match name {
             "left" | "right" => {
@@ -519,10 +1058,10 @@ impl Smart {
                     if let Some(arr) = self.arrange.as_mut() {
                         arr.at = STRIP[to];
                     }
-                    // a size is tried as soon as it is in front
+                    // a size is tried as soon as it is in front, if the card offers it
                     if let Strip::Size(s) = STRIP[to] {
-                        self.sized.retain(|(id, ..)| *id != a.id);
-                        self.sized.push((a.id.clone(), s, None));
+                        let offered = self.items.iter().find(|i| i.id == a.id).is_some_and(|i| i.face().offers().contains(&s));
+                        self.trying = offered.then(|| (a.id.clone(), s));
                         self.rebuild();
                     }
                 }
@@ -533,81 +1072,70 @@ impl Smart {
                 self.close_arrange();
                 Some(Out::Nothing)
             }
-            "ok" => Some(match a.at {
-                Strip::Size(s) => {
-                    self.sized.retain(|(id, ..)| *id != a.id);
-                    self.sized.push((a.id.clone(), s, Some(now + AWAIT_MS)));
-                    self.arrange = None;
-                    self.rebuild();
-                    Out::Pick(json!({"size": a.id, "to": s.id()}))
-                }
-                Strip::Move => {
-                    // picked up at the size it has, not the one that was in front of the menu
-                    self.sized.retain(|(id, _, until)| !(*id == a.id && until.is_none()));
-                    if let Some(arr) = self.arrange.as_mut() {
-                        arr.moving = true;
-                    }
-                    self.rebuild();
-                    Out::Nothing
-                }
-                Strip::Hide => {
-                    let id = a.id.clone();
-                    let at = self.focused().unwrap_or(0);
-                    self.close_arrange();
-                    self.base.retain(|i| i.id != id);
-                    self.rebuild();
-                    let next = at.min(self.items.len().saturating_sub(1));
-                    self.focus_index(next);
-                    if self.items.is_empty() {
-                        self.focus = None;
-                    }
-                    Out::Pick(json!({"hide": id}))
-                }
-            }),
+            "ok" => Some(self.arrange_ok(&a, now)),
             _ => Some(Out::Nothing),
         }
     }
 
-    /// The item is picked up: Left and Up take it one place earlier, Right and Down one later; OK and Back put it down where it is.
-    fn moving_key(&mut self, a: &Arrange, name: &str, now: u64) -> Out {
-        let Some(from) = self.items.iter().position(|i| i.id == a.id) else {
-            self.arrange = None;
+    fn arrange_ok(&mut self, a: &Arrange, now: u64) -> Out {
+        let Some(index) = self.items.iter().position(|i| i.id == a.id) else {
+            self.close_arrange();
             return Out::Nothing;
         };
-        let cols = self.plan.grid.cols.max(1);
-        let step: i64 = match name {
-            "left" => -1,
-            "right" => 1,
-            "up" => -(cols as i64),
-            "down" => cols as i64,
-            "ok" | "back" | "menu" => {
-                self.close_arrange();
-                return Out::Nothing;
+        match a.at {
+            Strip::Size(s) => {
+                self.trying = None;
+                self.arrange = None;
+                self.resize(index, s, now)
             }
-            _ => return Out::Nothing,
-        };
-        let to = (from as i64 + step).clamp(0, self.items.len() as i64 - 1) as usize;
-        if to == from {
-            return Out::Nothing;
+            Strip::Move => {
+                self.trying = None;
+                if self.begin_move(index) {
+                    if let Some(arr) = self.arrange.as_mut() {
+                        arr.moving = true;
+                    }
+                    Out::Nothing
+                } else {
+                    self.close_arrange();
+                    Out::Said("Pin the card to move it".into())
+                }
+            }
+            Strip::Hide => {
+                self.close_arrange();
+                self.hide(index, now)
+            }
         }
-        // the list the owner has is the tiles' only: the cameras at its head are not in it
-        let cameras = self.items.iter().take_while(|i| i.kind == Kind::Camera).count();
-        if from < cameras || to < cameras {
-            return Out::Nothing;
-        }
-        let mut order: Vec<String> = self.items.iter().map(|i| i.id.clone()).collect();
-        let moved = order.remove(from);
-        order.insert(to, moved);
-        self.ordered = Some((order, now + AWAIT_MS));
-        self.rebuild();
-        self.focus_index(to);
-        Out::Pick(json!({"move": a.id, "to": to - cameras}))
     }
 
     /// A key while the card is entered. `None` when it is not one the card has, which leaves the card.
     pub fn key(&mut self, name: &str, now: u64) -> Option<Out> {
+        if self.arr.moving().is_some() {
+            return Some(self.move_key(name, now));
+        }
         if self.arrange.is_some() {
             return self.arrange_key(name, now);
+        }
+        // the channel keys change the room from anywhere in the widget, the list back at its top
+        match name {
+            "chup" => return Some(self.step_room(1, now)),
+            "chdown" => return Some(self.step_room(-1, now)),
+            _ => {}
+        }
+        if self.room_focus {
+            return match name {
+                "left" => Some(self.step_room(-1, now)),
+                "right" => Some(self.step_room(1, now)),
+                "down" | "ok" => {
+                    self.room_focus = false;
+                    if self.focused().is_none() {
+                        self.focus = self.items.first().map(|i| i.id.clone());
+                    }
+                    Some(Out::Nothing)
+                }
+                "up" => Some(Out::Nothing),
+                "back" => None,
+                _ => None,
+            };
         }
         let dir = match name {
             "up" => Some(Dir::Up),
@@ -617,6 +1145,11 @@ impl Smart {
             _ => None,
         };
         match name {
+            // Back from a card puts the focus on the room row; on the row it leaves
+            "back" if !self.rooms.is_empty() => {
+                self.room_focus = true;
+                Some(Out::Nothing)
+            }
             "back" => None,
             "menu" => {
                 self.open_arrange();
@@ -726,15 +1259,15 @@ mod tests {
         let lock = json!({"id": "lock.f", "name": "Front", "group": "locks", "words": "Locked", "tone": "ok", "icon": "lock", "available": true, "can": ["unlock"], "verbs": ["lock"], "ctl": {"state": "locked"}});
         let mut s = smart(json!([sensor(), lock, lamp("light.a", true)]), cams);
         s.enter();
-        assert_eq!(s.key("ok", 10), Some(Out::Camera("front".into())), "the camera opens the viewer");
+        assert_eq!(s.key("ok", 10), Some(Out::Popup("camera:front".into())), "the camera opens its pop-up");
         s.focus_index(1);
-        assert_eq!(s.key("ok", 20), Some(Out::History("sensor.t".into())), "a sensor opens its history");
+        assert_eq!(s.key("ok", 20), Some(Out::Popup("sensor.t".into())), "a sensor opens its pop-up");
         s.focus_index(2);
         assert_eq!(s.key("ok", 30), Some(Out::Unlock("lock.f".into())), "a locked lock asks first");
         s.focus_index(3);
-        // a held OK on a lamp opens its colour sheet, and its release is not a toggle
+        // a held OK on a lamp opens its pop-up, and its release is not a toggle
         s.press_down(100);
-        assert_eq!(s.hold(), Out::Colour("light.a".into()));
+        assert_eq!(s.hold(), Out::Popup("light.a".into()));
         assert_eq!(s.press_up(900), Out::Nothing);
         assert!(s.item("light.a").unwrap().on, "the hold did not switch it");
     }
@@ -798,13 +1331,26 @@ mod tests {
         s.key("menu", 3);
         s.key("right", 4);
         let out = s.key("ok", 5).unwrap();
-        assert_eq!(out, Out::Pick(json!({"size": "light.a", "to": "wide"})));
+        assert_eq!(out, Out::Arrange(json!({"size": "light.a", "to": "wide"})));
         assert_eq!(s.plan().placed[0].size, Size::Wide, "kept until the topic says it");
-        let mut wide = lamp("light.a", true);
-        wide["size"] = json!("wide");
-        s.set_topics(&json!({"tiles": [wide, lamp("light.b", false)]}), &Value::Null);
+        assert!(s.due_at().is_some());
+        s.set_arrangement(&arrangement(json!({"sizes": {"light.a": "wide"}})));
         assert_eq!(s.plan().placed[0].size, Size::Wide);
-        assert!(s.sized.is_empty(), "the topic has it now");
+        assert_eq!(s.due_at(), None, "the topic has it now");
+        // the kind's own size clears the choice
+        s.key("menu", 6);
+        s.key("ok", 7);
+        assert_eq!(s.resize(0, Size::Small, 8), Out::Arrange(json!({"size": "light.a", "to": null})));
+    }
+
+    #[test]
+    fn a_size_the_card_does_not_offer_is_refused() {
+        let scene = json!({"id": "scene.m", "name": "Movie", "group": "scenes", "words": "Scene", "tone": "muted", "icon": "sparkles", "available": true, "can": ["run"], "verbs": ["turn_on"], "ctl": {}});
+        let mut s = smart(json!([scene]), Value::Null);
+        assert_eq!(s.sizes_of(0), &[Size::Small]);
+        assert_eq!(s.resize(0, Size::Large, 0), Out::Nothing);
+        s.set_arrangement(&arrangement(json!({"sizes": {"scene.m": "large"}})));
+        assert_eq!(s.items()[0].size, Size::Small, "a size the card does not offer is not shown");
     }
 
     #[test]
@@ -826,53 +1372,304 @@ mod tests {
         assert_eq!(s.press_up(14), Out::Nothing, "nothing is pressed: no stale press toggles the lamp that was in front");
     }
 
-    #[test]
-    fn a_picked_up_item_goes_from_place_to_place_and_hide_takes_it_off_the_card() {
-        let mut s = smart(json!([lamp("light.a", true), lamp("light.b", false), lamp("light.c", false)]), Value::Null);
-        s.enter();
-        s.key("menu", 0);
-        for _ in 0..3 {
-            s.key("right", 1);
+    fn arrangement(extra: Value) -> Value {
+        let mut t = json!({"rev": 1, "view": "All", "pins": {}, "hidden": [], "sizes": {}, "order": []});
+        for (k, v) in extra.as_object().unwrap() {
+            t[k] = v.clone();
         }
-        assert_eq!(s.arrange.as_ref().map(|a| a.at), Some(Strip::Move));
-        s.key("ok", 2);
-        assert!(s.arrange.as_ref().is_some_and(|a| a.moving));
-        assert_eq!(s.key("right", 3), Some(Out::Pick(json!({"move": "light.a", "to": 1}))));
-        assert_eq!(s.items().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["light.b", "light.a", "light.c"], "at once");
-        assert_eq!(s.focused(), Some(1), "the focus goes with it");
-        assert_eq!(s.key("right", 4), Some(Out::Pick(json!({"move": "light.a", "to": 2}))));
-        assert_eq!(s.key("right", 5), Some(Out::Nothing), "the end holds");
-        assert_eq!(s.key("ok", 6), Some(Out::Nothing));
-        assert!(s.arrange.is_none(), "put down where it is");
-        // hide
-        s.key("menu", 7);
-        for _ in 0..4 {
-            s.key("right", 8);
-        }
-        assert_eq!(s.arrange.as_ref().map(|a| a.at), Some(Strip::Hide));
-        assert_eq!(s.key("ok", 9), Some(Out::Pick(json!({"hide": "light.a"}))));
-        assert_eq!(s.items().len(), 2);
-        assert!(s.focused().is_some(), "the focus lands on a neighbour");
+        t
+    }
+
+    /// A card with room for three rows of three small cards and the room row.
+    fn tall(tiles: Value, cameras: Value, arr: Value) -> Smart {
+        let mut s = Smart::new();
+        s.set_geometry(Some(Frame::new(100.0, 100.0, 886.0, 493.0)), Metrics::nominal(1.0));
+        s.set_arrangement(&arr);
+        s.set_topics(&json!({"state": "connected", "tiles": tiles}), &cameras);
+        s
+    }
+
+    fn lamps(n: usize) -> Value {
+        Value::Array((0..n).map(|i| lamp(&format!("light.l{i}"), false)).collect())
+    }
+
+    fn in_room(mut tile: Value, room: &str) -> Value {
+        tile["area"] = json!(room);
+        tile
+    }
+
+    fn ids(s: &Smart) -> Vec<String> {
+        s.items().iter().map(|i| i.id.clone()).collect()
     }
 
     #[test]
-    fn the_cameras_at_the_head_are_not_in_the_owners_list_and_are_not_moved() {
-        let cams = json!({"cameras": [{"id": "front", "online": true}]});
-        let mut s = smart(json!([lamp("light.a", true), lamp("light.b", false)]), cams);
+    fn the_cards_stand_pinned_first_then_sorted_and_a_pin_goes_to_the_end_and_back_to_the_sorted_part() {
+        let mut s = tall(lamps(5), Value::Null, arrangement(json!({"pins": {"All": ["light.l3", "light.l1"]}, "order": ["light.l4", "light.l0", "light.l2"]})));
+        assert_eq!(ids(&s), ["light.l3", "light.l1", "light.l4", "light.l0", "light.l2"]);
+        let at = s.items().iter().position(|i| i.id == "light.l4").unwrap();
+        assert_eq!(s.pin(at, 10), Out::Arrange(json!({"pin": "light.l4", "view": "All"})));
+        assert_eq!(ids(&s), ["light.l3", "light.l1", "light.l4", "light.l0", "light.l2"], "the end of the pins");
+        assert_eq!(s.unpin(0, 11), Out::Arrange(json!({"unpin": "light.l3", "view": "All"})));
+        assert_eq!(ids(&s), ["light.l1", "light.l4", "light.l0", "light.l2", "light.l3"], "an unpinned card goes back among the sorted ones, after those the order knows");
+    }
+
+    #[test]
+    fn the_sorted_order_waits_while_the_card_is_in_use_and_is_taken_up_when_it_is_left() {
+        let mut s = tall(lamps(3), Value::Null, arrangement(json!({"order": ["light.l0", "light.l1", "light.l2"]})));
         s.enter();
-        s.go(Dir::Right);
+        s.set_arrangement(&arrangement(json!({"rev": 2, "order": ["light.l2", "light.l1", "light.l0"]})));
+        assert_eq!(ids(&s), ["light.l0", "light.l1", "light.l2"], "held while a card is in front");
+        s.leave();
+        assert_eq!(ids(&s), ["light.l2", "light.l1", "light.l0"]);
+        // the pointer over a card holds it too
+        s.hover_item(Some(0));
+        s.set_arrangement(&arrangement(json!({"rev": 3, "order": ["light.l0", "light.l1", "light.l2"]})));
+        assert_eq!(ids(&s)[0], "light.l2");
+        s.hover_item(None);
+        assert_eq!(ids(&s)[0], "light.l0");
+    }
+
+    #[test]
+    fn hiding_leaves_one_entry_at_the_end_of_all_that_lists_them_and_show_brings_a_card_back() {
+        let mut s = tall(lamps(3), Value::Null, arrangement(json!({})));
+        s.enter();
+        assert_eq!(s.hide(1, 5), Out::Arrange(json!({"hide": "light.l1"})));
+        assert_eq!(ids(&s), ["light.l0", "light.l2", "hidden"]);
+        assert_eq!(s.items()[2].name, "Hidden \u{b7} 1");
+        assert_eq!(s.focus_id(), Some("light.l2"), "the focus lands on the card that took its place");
+        assert_eq!(s.hidden_list(), [Hidden { id: "light.l1".into(), name: "light.l1".into(), room: String::new() }]);
+        s.focus_index(2);
+        assert_eq!(s.key("ok", 6), Some(Out::Popup("hidden".into())));
+        assert_eq!(s.hide(2, 7), Out::Nothing, "the entry cannot be hidden, pinned or sized");
+        assert_eq!(s.show("light.l1", 8), Out::Arrange(json!({"show": "light.l1"})));
+        assert_eq!(ids(&s), ["light.l0", "light.l1", "light.l2"], "no entry when nothing is hidden");
+        assert_eq!(s.show("light.l1", 9), Out::Nothing);
+    }
+
+    #[test]
+    fn the_room_row_lists_the_rooms_and_the_keys_choose_among_them() {
+        let tiles = json!([in_room(lamp("light.k1", false), "Kitchen"), in_room(lamp("light.k2", false), "Kitchen"), in_room(lamp("light.b1", false), "Bedroom"), lamp("light.x", false)]);
+        let mut s = tall(tiles, Value::Null, arrangement(json!({})));
+        assert_eq!(s.rooms(), ["All", "Bedroom", "Kitchen"]);
+        s.enter();
+        assert!(!s.room_focused());
+        assert_eq!(s.key("up", 0), Some(Out::Nothing));
+        assert!(s.room_focused(), "Up from the top row goes to the row");
+        assert_eq!(s.key("right", 1), Some(Out::Arrange(json!({"view": "Bedroom"}))), "a room is chosen as soon as it is in front");
+        assert_eq!(ids(&s), ["light.b1"]);
+        assert_eq!(s.key("right", 2), Some(Out::Arrange(json!({"view": "Kitchen"}))));
+        assert_eq!(s.key("right", 3), Some(Out::Nothing), "the end holds");
+        assert_eq!(s.key("up", 4), Some(Out::Nothing));
+        assert_eq!(s.key("down", 5), Some(Out::Nothing));
+        assert!(!s.room_focused() && s.focus_id() == Some("light.k1"));
+        // Back from a card is the row, Back on the row leaves the card
+        assert_eq!(s.key("back", 6), Some(Out::Nothing));
+        assert!(s.room_focused());
+        assert_eq!(s.key("back", 7), None);
+        // left and right at a card's edge never change the room
+        s.enter();
+        s.key("right", 8);
+        s.key("right", 9);
+        assert_eq!(s.view(), "Kitchen");
+        // the channel keys change the room from a card, at once, and hold at the ends
+        assert_eq!(s.key("chdown", 10), Some(Out::Arrange(json!({"view": "Bedroom"}))));
+        assert_eq!(s.offset(), 0);
+        assert_eq!(s.key("chdown", 11), Some(Out::Arrange(json!({"view": "All"}))));
+        assert_eq!(s.key("chdown", 12), Some(Out::Nothing));
+        assert_eq!(ids(&s).len(), 4);
+        assert_eq!(s.key("chup", 13), Some(Out::Arrange(json!({"view": "Bedroom"}))));
+    }
+
+    #[test]
+    fn no_room_row_when_no_card_has_a_room_and_the_room_the_profile_chose_comes_back() {
+        let s = tall(lamps(2), Value::Null, arrangement(json!({"view": "Kitchen"})));
+        assert!(s.rooms().is_empty());
+        let mut s = tall(json!([in_room(lamp("light.k1", false), "Kitchen"), in_room(lamp("light.b1", false), "Bedroom")]), Value::Null, arrangement(json!({"view": "Kitchen"})));
+        assert_eq!((s.view(), ids(&s)), ("Kitchen", vec!["light.k1".to_owned()]));
+        s.enter();
+        assert_eq!(s.key("up", 0), Some(Out::Nothing));
+        assert!(s.room_focused());
+        let mut none = tall(lamps(2), Value::Null, arrangement(json!({})));
+        none.enter();
+        none.key("up", 0);
+        assert!(!none.room_focused(), "no row, nowhere to go");
+        assert_eq!(none.key("back", 1), None);
+    }
+
+    #[test]
+    fn another_profile_swaps_the_rooms_pins_hidden_and_sizes_at_once() {
+        let tiles = json!([in_room(lamp("light.a", false), "Kitchen"), in_room(lamp("light.b", false), "Bedroom"), lamp("light.c", false)]);
+        let mut s = tall(tiles, Value::Null, arrangement(json!({"rev": 9, "view": "Kitchen", "hidden": ["light.c"], "sizes": {"light.a": "large"}})));
+        assert_eq!((s.view(), ids(&s)), ("Kitchen", vec!["light.a".to_owned()]));
+        s.pin(0, 1);
+        assert!(s.due_at().is_some());
+        s.set_arrangement(&arrangement(json!({"rev": 2, "view": "Bedroom", "pins": {"All": ["light.c"]}})));
+        assert_eq!((s.view(), ids(&s)), ("Bedroom", vec!["light.b".to_owned()]));
+        assert_eq!(s.due_at(), None, "what the last profile changed is not shown to this one");
+        assert_eq!(s.key("chdown", 2), Some(Out::Arrange(json!({"view": "All"}))));
+        assert_eq!(ids(&s), ["light.c", "light.a", "light.b"]);
+        assert_eq!(s.items()[1].size, Size::Small);
+    }
+
+    /// Nine small lamps in a 3 by 3 view, all pinned in the order of their numbers, then `sizes` as given.
+    fn pinned_grid(n: usize, sizes: Value) -> Smart {
+        let pins: Vec<String> = (0..n).map(|i| format!("light.l{i}")).collect();
+        tall(lamps(n), Value::Null, arrangement(json!({"pins": {"All": pins}, "sizes": sizes})))
+    }
+
+    fn lift(s: &mut Smart, id: &str) {
+        s.enter();
+        let at = s.items().iter().position(|i| i.id == id).unwrap();
+        s.focus_index(at);
+        assert!(s.begin_move(at));
+    }
+
+    #[test]
+    fn a_lifted_card_moves_in_four_directions_over_small_wide_and_large_cards() {
+        let mut s = pinned_grid(7, json!({"light.l0": "wide"}));
+        let at = |s: &Smart, id: &str| s.plan().rect(s.items().iter().position(|i| i.id == id).unwrap(), 0).unwrap();
+        // the wide card has two columns, the rest follow; the geometry the keys read
+        let (w, a, b) = (at(&s, "light.l0"), at(&s, "light.l1"), at(&s, "light.l3"));
+        assert!(w.w > a.w && (a.y - w.y).abs() < 1.0, "l1 is beside the wide card");
+        assert!(b.y > w.y, "l3 is on the next row");
+        // Down from l1 goes onto the card below it, taking its place
+        lift(&mut s, "light.l1");
+        s.key("down", 1);
+        assert!(at(&s, "light.l1").y > a.y, "l1 is a row lower, in the place of the card that was under it");
+        // Up takes it back to the row it was in
+        s.key("up", 2);
+        assert!((at(&s, "light.l1").y - a.y).abs() < 1.0);
+        // Left and Right: the place before and after among the pinned cards
+        s.key("right", 3);
+        assert_eq!(ids(&s)[..3], ["light.l0", "light.l2", "light.l1"]);
+        s.key("left", 4);
+        s.key("left", 5);
+        assert_eq!(ids(&s)[..2], ["light.l1", "light.l0"]);
+        assert_eq!(s.key("left", 6), Some(Out::Nothing), "the first place holds");
+        assert_eq!(s.focus_id(), Some("light.l1"), "the focus goes with the card");
+        // OK puts it down: one place for where it ended
+        assert_eq!(s.key("ok", 7), Some(Out::Arrange(json!({"place": "light.l1", "view": "All", "at": 0}))));
+        assert!(s.lifted().is_none());
+    }
+
+    #[test]
+    fn back_puts_the_order_back_and_a_card_put_down_where_it_was_posts_nothing() {
+        let mut s = pinned_grid(4, json!({}));
+        lift(&mut s, "light.l0");
+        s.key("right", 1);
+        s.key("right", 2);
+        assert_eq!(ids(&s), ["light.l1", "light.l2", "light.l0", "light.l3"]);
+        assert_eq!(s.key("back", 3), Some(Out::Nothing));
+        assert_eq!(ids(&s), ["light.l0", "light.l1", "light.l2", "light.l3"]);
+        assert!(s.lifted().is_none() && s.due_at().is_none());
+        lift(&mut s, "light.l0");
+        s.key("right", 4);
+        s.key("left", 5);
+        assert_eq!(s.key("ok", 6), Some(Out::Nothing), "nothing moved: nothing to say");
+    }
+
+    #[test]
+    fn a_card_that_is_not_pinned_is_never_a_target_and_cannot_be_moved() {
+        let pins = json!({"pins": {"All": ["light.l0", "light.l1"]}});
+        let mut s = tall(lamps(6), Value::Null, arrangement(pins));
+        s.enter();
+        s.focus_index(3);
+        assert!(!s.begin_move(3), "Move is refused for a card that is not pinned");
+        assert!(s.lifted().is_none());
+        assert!(s.begin_move(0));
+        assert!(s.dimmed(3) && !s.dimmed(1) && !s.dimmed(0), "the cards that are not pinned dim");
+        s.key("down", 1);
+        assert_eq!(ids(&s)[..2], ["light.l0", "light.l1"], "nothing pinned lies below: it stays");
+        s.key("right", 2);
+        s.key("right", 3);
+        assert_eq!(ids(&s)[..2], ["light.l1", "light.l0"], "right goes to the next pinned card and stops there");
+        assert_eq!(ids(&s)[2], "light.l2");
+        // the pointer too: dragging over a card that is not pinned does nothing
+        let r = s.screen_rect(3).unwrap();
+        assert!(!s.drag_over(r.x + 5.0, r.y + 5.0));
+        let r = s.screen_rect(0).unwrap();
+        assert!(s.drag_over(r.x + 5.0, r.y + 5.0));
+        assert_eq!(s.drop_lifted(9), Out::Nothing, "back where it was");
+        assert!(s.begin_move(0));
+        let r = s.screen_rect(1).unwrap();
+        assert!(s.drag_over(r.x + 5.0, r.y + 5.0));
+        assert_eq!(s.drop_lifted(10), Out::Arrange(json!({"place": "light.l0", "view": "All", "at": 1})));
+    }
+
+    #[test]
+    fn the_menus_move_pins_first() {
+        let mut s = tall(lamps(3), Value::Null, arrangement(json!({})));
+        s.enter();
         s.key("menu", 0);
         for _ in 0..3 {
             s.key("right", 1);
         }
-        s.key("ok", 2);
-        assert_eq!(s.key("left", 3), Some(Out::Nothing), "a lamp does not go before the camera");
-        s.key("back", 4);
-        s.key("menu", 5);
-        for _ in 0..3 {
-            s.key("right", 6);
-        }
-        s.key("ok", 7);
-        assert_eq!(s.key("right", 8), Some(Out::Pick(json!({"move": "light.a", "to": 1}))), "a place in the tiles' list, which has no camera in it");
+        assert_eq!(s.key("ok", 2), Some(Out::Said("Pin the card to move it".into())));
+        assert!(s.arrange.is_none() && s.lifted().is_none());
+    }
+
+    #[test]
+    fn the_cameras_head_the_list_without_a_cap_and_a_room_row_follows_their_rooms() {
+        let cams = json!({"cameras": [{"id": "a", "online": true, "room": "Garden"}, {"id": "b", "online": true, "room": "Garden"}, {"id": "c", "online": true, "room": "Garden"}]});
+        let s = tall(json!([lamp("light.k", false)]), cams, arrangement(json!({})));
+        assert_eq!(ids(&s), ["camera:a", "camera:b", "camera:c", "light.k"]);
+        assert_eq!(s.rooms(), ["All", "Garden"]);
+        let hidden = tall(json!([lamp("light.k", false)]), json!({"cameras": [{"id": "a", "online": true, "room": "Garden"}]}), arrangement(json!({"hidden": ["a"]})));
+        assert!(hidden.rooms().is_empty(), "a room of hidden cards only is not listed");
+        assert_eq!(hidden.hidden_list().len(), 1);
+    }
+
+    fn wide_text(_: parts::Line, _: bool, t: &str) -> f32 {
+        t.chars().count() as f32 * 14.0
+    }
+
+    #[test]
+    fn rows_grow_to_the_words_their_cards_need_and_the_read_outs_are_placed() {
+        let mut long = lamp("light.l0", true);
+        long["name"] = json!("The very long name of the lamp over the dining table");
+        let mut s = tall(json!([long, lamp("light.l1", false)]), Value::Null, arrangement(json!({"sizes": {"light.l1": "large"}})));
+        let base = s.plan().heights.clone();
+        let grew = s.fit_words(&wide_text);
+        assert!(grew, "a name of that length needs more than a row has");
+        assert!(s.plan().heights[0] > base[0]);
+        assert!(!s.fit_words(&wide_text), "the second pass finds the rows as they are");
+        assert!(s.cell(0).is_some() && s.cell(1).is_some());
+    }
+
+    #[test]
+    fn a_press_on_a_read_out_acts_on_it_a_brightness_drag_shows_at_once_and_is_sent_at_a_pace() {
+        let mut s = tall(json!([lamp("light.l0", true)]), Value::Null, arrangement(json!({"sizes": {"light.l0": "large"}})));
+        s.fit_words(&wide_text);
+        let cell = s.cell(0).unwrap().clone();
+        let spot = cell.spots.iter().find(|p| p.kind == Readout::Brightness).expect("a large lamp has a brightness bar");
+        let r = s.screen_rect(0).unwrap();
+        let (shape, y) = (Frame::new(r.x + spot.shape.x, r.y + spot.shape.y, spot.shape.w, spot.shape.h), r.y + spot.shape.y + spot.shape.h / 2.0);
+        let at = |f: f32| shape.x + shape.w * f;
+        let c = s.control_at(at(0.5), y).expect("the bar is under the pointer");
+        assert_eq!((c.item, c.kind), (0, Readout::Brightness));
+        assert_eq!(s.control_down(&c, at(0.5), 0), Out::Nothing);
+        assert_eq!(s.dragging().map(|(i, v)| (i, (v * 100.0).round() as u32)), Some((0, 50)), "shown at once");
+        assert_eq!(s.item("light.l0").unwrap().ctl.brightness, Some(50));
+        let Out::Act { act, .. } = s.control_move(at(0.8), 10) else { panic!("the first value goes at once") };
+        assert_eq!((act.verb, act.value), ("brightness", json!(80)));
+        assert_eq!(s.control_move(at(0.85), 100), Out::Nothing, "at most one in 250 ms");
+        let Out::Act { act, .. } = s.control_up(at(0.9), 120) else { panic!("the last value is always sent") };
+        assert_eq!((act.verb, act.value), ("brightness", json!(90)));
+        assert!(s.dragging().is_none());
+        assert_eq!(s.item("light.l0").unwrap().ctl.brightness, Some(90), "stays until the topic says it");
+        assert!(s.control_at(r.x - 5.0, r.y - 5.0).is_none());
+    }
+
+    #[test]
+    fn a_lifted_card_has_no_read_outs_to_press() {
+        let mut s = pinned_grid(2, json!({"light.l0": "large"}));
+        s.fit_words(&wide_text);
+        let r = s.screen_rect(0).unwrap();
+        let spot = s.cell(0).unwrap().spots.iter().copied().find(|p| p.hit.is_some()).unwrap();
+        let h = spot.hit.unwrap();
+        let (x, y) = (r.x + h.x + h.w / 2.0, r.y + h.y + h.h / 2.0);
+        assert!(s.control_at(x, y).is_some());
+        assert!(s.begin_move(0));
+        assert!(s.control_at(x, y).is_none());
     }
 }

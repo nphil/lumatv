@@ -42,7 +42,7 @@ use ui::scene::{Scene, SceneOptions};
 
 /// The helper's topics the shell follows besides its plugins' (`kit/Helper.qml` `subscribed`, and the sheets of the cameras).
 const HELPER_TOPICS: &str =
-    "screen,prewarm,weather,weather.more,news,receiver,ai,ai.prompt,plugins,ha.link,updateblock,openapps,panel,cameras,cameras.popup,cameras.live,cameras.events,onhome,profiles,voice,voice.assistant,saver,plex.account,dnd,phone-remote,media.audio,picture,autobright";
+    "screen,prewarm,weather,weather.more,news,receiver,ai,ai.prompt,plugins,ha.link,updateblock,openapps,panel,cameras,cameras.popup,cameras.live,cameras.events,onhome,onhome_arrange,profiles,voice,voice.assistant,saver,plex.account,dnd,phone-remote,media.audio,picture,autobright";
 
 struct Options {
     host: bool,

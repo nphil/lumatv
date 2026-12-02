@@ -15,6 +15,7 @@
 //! Left and Right changing the value of the row in front. A slider is sent once the key rests (a held key is one call, not forty), and
 //! what the person set is shown until Home Assistant's own answer is. A refusal comes back in words and is said for a few seconds.
 
+pub mod arrange;
 pub mod card;
 pub mod chart;
 pub mod colour;

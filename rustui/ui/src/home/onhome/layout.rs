@@ -21,11 +21,10 @@ pub const MAX_ROWS: usize = 4;
 /// Strides built beyond the view on each side while the grid scrolls: the next row is made before it is wanted.
 pub const PEEK: usize = 1;
 
-/// The vertical padding of a room's pill inside its tray, and of the tray around the pills.
-pub const ROOM_PILL_PAD: f32 = 10.0;
-pub const ROOM_TRAY_PAD: f32 = 5.0;
-/// What the raised, lifted pill needs above and below the tray so that nothing is cut: its lift and scale when focused, and its shadow.
-pub const ROOM_CLEARANCE: f32 = 14.0;
+/// The least a segmented tray is high: the theme's `target`. The tray is as high as `kit::segmented::Dims::of` makes it, the label's line and
+/// the segment's padding (`space(2)`) and the tray's inset (`space(1)`) each side, where that is more.
+pub const TRAY_TARGET: f32 = 64.0;
+const TRAY_AROUND: f32 = 2.0 * (8.0 + 4.0);
 /// The least a control answering the pointer is, along each axis: what the Magic Remote's pointer hits comfortably.
 pub const HIT_MIN: f32 = 44.0;
 /// The air between a card's words and the read-outs under them, and between those read-outs.
@@ -182,15 +181,14 @@ impl Metrics {
         self.label + self.gap
     }
 
-    /// The recessed tray of the room row: a label, the pill's padding and the tray's.
+    /// The glass slider of the room row, as `kit::segmented` makes it at the label's type. The pill's lift is held inside the tray.
     pub fn room_tray_h(&self) -> f32 {
-        self.label + 2.0 * (ROOM_PILL_PAD + ROOM_TRAY_PAD)
+        (self.label + TRAY_AROUND).max(TRAY_TARGET).ceil()
     }
 
-    /// What the room row takes at the top of the card: its tray and the clearance the raised pill needs above and below it. The cards start
-    /// under it. The one number for the drawing to correct when `kit::segmented` measures otherwise.
+    /// What the room row takes at the top of the card: its tray and the gap the cards start under.
     pub fn room_row_h(&self) -> f32 {
-        self.room_tray_h() + 2.0 * ROOM_CLEARANCE
+        self.room_tray_h() + self.gap
     }
 
     /// The thickness of a brightness bar.
