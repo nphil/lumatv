@@ -131,7 +131,11 @@ impl Clock {
 /// Everything the block is made of, for one look of what it says.
 struct Built {
     key: String,
+    /// The tight bounds of what is drawn (the clock's ring, the words' ink), in whole pixels: the box that glides, and that touches the screen's
+    /// edges when it turns.
     block: (f32, f32),
+    /// Where that box's corner is in the layout the layers are placed in.
+    origin: (f32, f32),
     clock: Clock,
     parts: Vec<(Part, (f32, f32))>,
     words: Vec<Spoken>,
@@ -326,7 +330,6 @@ impl SaverSurface {
         }
         let col_h = y;
         let block_h = (d as f32).max(col_h);
-        let block_w = d as f32 + GAP + col_w;
         let clock_at = (0.0, ((block_h - d as f32) / 2.0).round());
         let col_x = d as f32 + GAP;
         let col_y = ((block_h - col_h) / 2.0).round();
@@ -377,7 +380,25 @@ impl SaverSurface {
         if kit.ui.scene.take_overflow() {
             return Err(std::io::Error::other("the scene is full: the saver could not be drawn whole"));
         }
-        Ok(Built { key: String::new(), block: (block_w.ceil(), block_h.ceil()), clock, parts, words, rows: rows_shown })
+        // the tight bounds: the circle of the ring, the words' width and their ink's height (a line's box has air over and under its letters),
+        // the glyphs' squares
+        let inset = clock::ring_inset(d);
+        let (mut x0, mut y0) = (clock_at.0 + inset, clock_at.1 + inset);
+        let (mut x1, mut y1) = (clock_at.0 + d as f32 - inset, clock_at.1 + d as f32 - inset);
+        for w in &words {
+            let air = (w.frame.h * 0.15).round();
+            (x0, x1) = (x0.min(w.frame.x), x1.max(w.frame.x + w.frame.w));
+            (y0, y1) = (y0.min(w.frame.y + air), y1.max(w.frame.y + w.frame.h - air));
+        }
+        for (part, at) in &parts {
+            if matches!(part, Part::Image(_)) {
+                (x0, x1) = (x0.min(at.0), x1.max(at.0 + gs));
+                (y0, y1) = (y0.min(at.1), y1.max(at.1 + gs));
+            }
+        }
+        let origin = (x0.round(), y0.round());
+        let block = (x1.round() - origin.0, y1.round() - origin.1);
+        Ok(Built { key: String::new(), block, origin, clock, parts, words, rows: rows_shown })
     }
 
     fn put_plate(&mut self, kit: &Kit) {
@@ -388,10 +409,11 @@ impl SaverSurface {
         }
     }
 
-    /// Every layer of the block with its place in the block.
+    /// Every layer of the block with its place from the block's tight corner.
     fn each(b: &Built) -> Vec<(&ui::scene::Layer, (f32, f32))> {
-        let mut out: Vec<(&ui::scene::Layer, (f32, f32))> = b.clock.layers().into_iter().map(|l| (l, b.clock.at)).collect();
-        out.extend(b.parts.iter().map(|(p, at)| (p.layer(), *at)));
+        let from_corner = |at: (f32, f32)| (at.0 - b.origin.0, at.1 - b.origin.1);
+        let mut out: Vec<(&ui::scene::Layer, (f32, f32))> = b.clock.layers().into_iter().map(|l| (l, from_corner(b.clock.at))).collect();
+        out.extend(b.parts.iter().map(|(p, at)| (p.layer(), from_corner(*at))));
         out
     }
 
@@ -407,7 +429,10 @@ impl SaverSurface {
         if rebuilt {
             let mut built = Self::build(kit, self.z + 1, glance, view.cap)?;
             built.key = key;
-            saver.set_geometry(SCREEN, built.block);
+            // the clock stays where it is on the screen when what is said changes: the block's corner moves by the difference of their places
+            let anchor = |b: &Built| (b.origin.0 - b.clock.at.0, b.origin.1 - b.clock.at.1);
+            let shift = self.built.as_ref().map_or((0.0, 0.0), |old| (anchor(&built).0 - anchor(old).0, anchor(&built).1 - anchor(old).1));
+            saver.set_geometry(SCREEN, built.block, shift, now_ms);
             self.built = Some(built);
             view = saver.view(now_ms);
         }
@@ -557,11 +582,11 @@ impl SaverSurface {
     pub fn geometry(&self) -> Value {
         let Some(b) = &self.built else { return json!({"up": false}) };
         let pos = self.last.map_or((0.0, 0.0), |(p, _)| p);
-        let r = |f: Frame| json!({"x": f.x + pos.0, "y": f.y + pos.1, "w": f.w, "h": f.h});
+        let r = |f: Frame| json!({"x": f.x + pos.0 - b.origin.0, "y": f.y + pos.1 - b.origin.1, "w": f.w, "h": f.h});
         json!({
             "up": self.shown,
             "block": {"x": pos.0, "y": pos.1, "w": b.block.0, "h": b.block.1},
-            "clock": {"x": pos.0 + b.clock.at.0, "y": pos.1 + b.clock.at.1, "d": b.clock.d},
+            "clock": {"x": pos.0 + b.clock.at.0 - b.origin.0, "y": pos.1 + b.clock.at.1 - b.origin.1, "d": b.clock.d},
             "level": self.last.map(|(_, l)| l),
             "rows": b.rows,
             "words": b.words.iter().map(|w| {
@@ -583,7 +608,7 @@ impl SaverSurface {
         // audited at the whole pixel the block rests on: it glides between pixels, but the words are laid out on whole ones
         let pos = (pos.0.round(), pos.1.round());
         for w in &b.words {
-            let f = Frame::new(w.frame.x + pos.0, w.frame.y + pos.1, w.frame.w, w.frame.h);
+            let f = Frame::new(w.frame.x + pos.0 - b.origin.0, w.frame.y + pos.1 - b.origin.1, w.frame.w, w.frame.h);
             lint.word_at(&w.name, f, w.ink, w.px, true, None);
         }
     }
@@ -626,28 +651,41 @@ mod tests {
     }
 
     #[test]
-    fn the_block_is_a_clock_and_a_column_that_fits_the_safe_area_at_every_spot_and_both_text_sizes() {
+    fn the_block_is_a_clock_and_a_column_that_fits_the_screen_at_every_spot_and_both_text_sizes() {
         for scale in [1.0, 2.0] {
             let (_h, mut kit, mut saver, mut s) = rig(scale);
             let g = glance_of(4, true);
             assert!(s.apply(&mut kit, &mut saver, &g, NOW).unwrap());
             let geo = s.geometry();
             let (bx, by, bw, bh) = rect(&geo["block"]);
-            assert!(bw > 700.0 && bh >= 340.0, "a block of a clock and words at {scale}: {geo}");
-            assert!(
-                bx >= 96.0 - 31.0 && by >= 54.0 - 21.0 && bx + bw <= 1920.0 - 96.0 + 31.0 && by + bh <= 1080.0 - 54.0 + 21.0,
-                "in the safe area (less its drift) at {scale}: {geo}"
-            );
+            assert!(bw > 700.0 && bh >= 330.0, "a block of a clock and words at {scale}: {geo}");
+            assert!(bx >= 0.0 && by >= 0.0 && bx + bw <= 1920.0 && by + bh <= 1080.0, "on the screen at {scale}: {geo}");
             let (cx, cy, d) = (geo["clock"]["x"].as_f64().unwrap(), geo["clock"]["y"].as_f64().unwrap(), geo["clock"]["d"].as_f64().unwrap());
-            assert!(cx >= bx && cy >= by && cx + d <= bx + bw + 0.5 && cy + d <= by + bh + 0.5, "the clock is in the block: {geo}");
+            assert!(cx >= bx - 1.5 && cy >= by - 1.5 && cx + d <= bx + bw + 1.5 && cy + d <= by + bh + 1.5, "the clock is in the block (its ring is a pixel in from its layer's edge): {geo}");
             for w in geo["words"].as_array().unwrap() {
                 let (x, y, ww, hh) = rect(w);
-                assert!(x >= cx + d && x + ww <= bx + bw + 0.5 && y >= by - 0.5 && y + hh <= by + bh + 0.5, "{} is in the column at {scale}: {geo}", w["name"]);
+                assert!(x >= cx + d && x + ww <= bx + bw + 0.5 && y >= by - 0.2 * hh && y + hh <= by + bh + 0.2 * hh, "{} is in the column at {scale}: {geo}", w["name"]);
             }
             assert!(s.layers() <= 60, "the saver's budget: {} layers at {scale}", s.layers());
             let mut lint = Lint::new();
             s.feed_lint(&mut lint);
             assert!(lint.findings().is_empty(), "at {scale}: {:?}", lint.findings());
+        }
+    }
+
+    #[test]
+    fn the_block_is_the_tight_bounds_of_what_is_drawn_so_the_ring_and_the_words_touch_the_screens_edges() {
+        for scale in [1.0, 2.0] {
+            let (_h, mut kit, mut saver, mut s) = rig(scale);
+            s.apply(&mut kit, &mut saver, &glance_of(2, true), NOW).unwrap();
+            let geo = s.geometry();
+            let (bx, by, bw, bh) = rect(&geo["block"]);
+            let (cx, cy, d) = (geo["clock"]["x"].as_f64().unwrap(), geo["clock"]["y"].as_f64().unwrap(), geo["clock"]["d"].as_f64().unwrap());
+            let inset = f64::from(clock::ring_inset(d as u32));
+            assert!((cx + inset - bx).abs() <= 0.5, "the block's left edge is the ring's: {geo}");
+            assert!(by <= cy + inset + 0.5 && by + bh >= cy + d - inset - 0.5, "the ring is within the block's height: {geo}");
+            let right = geo["words"].as_array().unwrap().iter().map(|w| rect(w).0 + rect(w).2).fold(0.0, f64::max);
+            assert!((bx + bw - right).abs() <= 0.5, "the block's right edge is the widest word's: {geo}");
         }
     }
 

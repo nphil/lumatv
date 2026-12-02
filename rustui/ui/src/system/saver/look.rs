@@ -26,15 +26,12 @@ pub const FLOOR: f32 = 0.25;
 
 /// Black comes in over this long when the saver comes up, and the block holds still until it has.
 pub const FADE_IN_MS: u32 = 700;
-/// How long the block takes to cross its own width: a calm glide, steady in a screen's whole time up (a block that stands still, or
-/// steps, wears the same pixels).
-pub const CROSS_MS: f64 = 2000.0;
-/// The glide's slope, vertical speed over horizontal: an irrational, so the path never closes on itself and in time covers the whole room.
+/// How long the block takes to cross its own width: a slow drift (about 30 px a second for a 900 px block on a 1080p screen), steady in
+/// a screen's whole time up (a block that stands still, or steps, wears the same pixels). 2 s read as racing across the screen on the set.
+pub const CROSS_MS: f64 = 30_000.0;
+/// How often the block crosses the room up and down for each time it crosses it side to side: an irrational, so the path never closes on
+/// itself and in time covers the whole screen.
 pub const SLOPE: f64 = 0.618_033_988_749_895;
-
-/// The TV's safe area at 1920 by 1080 (`Screensaver.qml`).
-pub const SAFE_X: f32 = 96.0;
-pub const SAFE_Y: f32 = 54.0;
 
 /// What the owner chose (`theme.screensaver`), read the way the QML does, with the shipped theme's numbers for what is missing.
 #[derive(Clone, Debug, PartialEq)]
@@ -109,14 +106,10 @@ impl Rng {
     }
 }
 
-fn scale(screen: (f32, f32)) -> f32 {
-    (screen.0 / 1920.0).min(screen.1 / 1080.0).max(0.1)
-}
-
-/// The room the block may move in at `screen` for a block of `block`: inside the safe area.
+/// The room the block may move in on `screen` for a block of `block`: the whole screen. The block is the tight bounds of what is drawn, so
+/// that the clock's ring and the words touch the real edges as it turns.
 pub fn room(screen: (f32, f32), block: (f32, f32)) -> (f32, f32) {
-    let k = scale(screen);
-    ((screen.0 - 2.0 * SAFE_X * k - block.0).max(0.0), (screen.1 - 2.0 * SAFE_Y * k - block.1).max(0.0))
+    ((screen.0 - block.0).max(0.0), (screen.1 - block.1).max(0.0))
 }
 
 /// Where a wave that rises and falls between 0 and `r` at a steady pace is after it has run `s`: the bounce of a block between two walls.
@@ -128,14 +121,12 @@ fn bounce(s: f64, r: f64) -> f64 {
     if m <= r { m } else { 2.0 * r - m }
 }
 
-/// The block's path: a straight glide at a steady speed that bounces off the edges of the safe area, like a logo on a menu screen. It is a
+/// The block's path: a straight glide at a steady speed that bounces off the edges of the screen, like a logo on a menu screen. It is a
 /// function of the time since the glide began, so that it needs no state, never stops and can be drawn as one straight run at a time
 /// between two bounces ([`Glide::next_turn`]), which the compositor flies on its own.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Glide {
-    /// The safe area's top-left corner.
-    corner: (f64, f64),
-    /// How far the block's corner may go from it.
+    /// How far the block's corner may go from the screen's.
     room: (f64, f64),
     /// Pixels a millisecond.
     speed: (f64, f64),
@@ -144,17 +135,36 @@ pub struct Glide {
 }
 
 impl Glide {
-    /// The glide of a block of `block` pixels in `screen`, from `phase` (fractions of a cycle of each axis, 0 up to 1).
+    /// The glide of a block of `block` pixels on `screen`, from `phase` (fractions of a cycle of each axis, 0 up to 1). Sideways it is
+    /// `CROSS_MS` per block width; up and down it goes at the pace that crosses the room `SLOPE` times as often as it does sideways (its ratio
+    /// to the room's kept within a quarter to four, so that a thin room does not make it race).
     pub fn new(screen: (f32, f32), block: (f32, f32), phase: (f32, f32)) -> Glide {
-        let k = scale(screen);
         let r = room(screen, block);
         let vx = f64::from(block.0.max(1.0)) / CROSS_MS;
+        let vy = if r.0 > 0.0 { vx * SLOPE * f64::from(r.1 / r.0).clamp(0.25, 4.0) } else { vx * SLOPE };
         Glide {
-            corner: (f64::from(SAFE_X * k), f64::from(SAFE_Y * k)),
             room: (f64::from(r.0), f64::from(r.1)),
-            speed: (vx, vx * SLOPE),
+            speed: (vx, vy),
             start: (f64::from(phase.0) * 2.0 * f64::from(r.0), f64::from(phase.1) * 2.0 * f64::from(r.1)),
         }
+    }
+
+    /// The phase that carries on from where this glide is at `t_ms` on a new `screen` and `block` (the words changed, and so did the bounds
+    /// of what is drawn): the block keeps its way and its place, moved by `shift` (how far its corner moved in the picture) and kept inside.
+    pub fn phase_after(&self, t_ms: f64, screen: (f32, f32), block: (f32, f32), shift: (f32, f32)) -> (f32, f32) {
+        let next = Glide::new(screen, block, (0.0, 0.0));
+        let axis = |start: f64, v: f64, r: f64, shift: f64, r2: f64, v2: f64| -> f32 {
+            if r2 <= 0.0 {
+                return 0.0;
+            }
+            let s = start + v * t_ms;
+            let m = s.rem_euclid((2.0 * r).max(f64::MIN_POSITIVE));
+            let (p, up) = if r <= 0.0 { (0.0, true) } else if m <= r { (m, true) } else { (2.0 * r - m, false) };
+            let p = (p + shift).clamp(0.0, r2);
+            let s2 = if up { p } else { 2.0 * r2 - p };
+            ((s2 - v2 * t_ms).rem_euclid(2.0 * r2) / (2.0 * r2)) as f32
+        };
+        (axis(self.start.0, self.speed.0, self.room.0, f64::from(shift.0), next.room.0, next.speed.0), axis(self.start.1, self.speed.1, self.room.1, f64::from(shift.1), next.room.1, next.speed.1))
     }
 
     /// The block's top-left corner `t_ms` after the glide began, in pixels of the screen (a fraction of one: the compositor places a layer
@@ -162,7 +172,7 @@ impl Glide {
     pub fn at(&self, t_ms: f64) -> (f32, f32) {
         let x = bounce(self.start.0 + self.speed.0 * t_ms, self.room.0);
         let y = bounce(self.start.1 + self.speed.1 * t_ms, self.room.1);
-        ((self.corner.0 + x) as f32, (self.corner.1 + y) as f32)
+        (x as f32, y as f32)
     }
 
     /// When the block next turns at a wall after `t_ms` (one standing at a wall turns at the next): the path is a straight line until then.
@@ -222,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn the_block_glides_at_a_steady_calm_pace_and_crosses_its_own_width_in_about_two_seconds() {
+    fn the_block_glides_at_a_steady_calm_pace_and_crosses_its_own_width_in_the_time_set() {
         let (screen, block) = ((1920.0, 1080.0), (900.0, 540.0));
         let g = Glide::new(screen, block, (0.36, 0.58));
         // the way along x over the time to cross, summed in small steps through any bounce, is the block's width
@@ -237,22 +247,21 @@ mod tests {
     }
 
     #[test]
-    fn the_glide_never_stops_stays_in_the_safe_area_and_visits_every_region_in_bounded_time() {
-        for (screen, block) in [((1920.0, 1080.0), (900.0, 540.0)), ((1920.0, 1080.0), (760.0, 380.0)), ((3840.0, 2160.0), (1800.0, 1080.0))] {
+    fn the_glide_never_stops_stays_on_the_screen_and_visits_every_region_within_sixty_sweeps() {
+        for (screen, block) in [((1920.0, 1080.0), (900.0, 540.0)), ((1920.0, 1080.0), (760.0, 380.0)), ((3840.0, 2160.0), (1800.0, 1080.0)), ((1920.0, 1080.0), (338.0, 338.0))] {
             for phase in [(0.0, 0.0), (0.36, 0.58), (0.97, 0.2)] {
                 let g = Glide::new(screen, block, phase);
-                let k = scale(screen);
-                let (x0, y0) = (SAFE_X * k, SAFE_Y * k);
                 let r = room(screen, block);
                 let mut seen = [[false; 4]; 3];
                 let mut prev = g.at(0.0);
-                for step in 1..=6000 {
-                    // ten minutes in tenth-of-a-second steps
-                    let p = g.at(f64::from(step) * 100.0);
-                    assert!(p.0 >= x0 - 0.01 && p.0 <= x0 + r.0 + 0.01 && p.1 >= y0 - 0.01 && p.1 <= y0 + r.1 + 0.01, "{p:?} is inside the safe area: {screen:?} {block:?} {phase:?}");
-                    assert!((p.0 - prev.0).hypot(p.1 - prev.1) > 0.5, "it never stops: {prev:?} -> {p:?}");
-                    let cell = |v: f32, lo: f32, room: f32, n: usize| (((v - lo) / room * n as f32) as usize).min(n - 1);
-                    seen[cell(p.1, y0, r.1, 3)][cell(p.0, x0, r.0, 4)] = true;
+                // the bound is sixty times the time to cross the room side to side, whatever the pace; a step is a twentieth of a block's crossing
+                let (step, steps) = (CROSS_MS / 20.0, (60.0 * f64::from(r.0) / g.speed.0 / (CROSS_MS / 20.0)).ceil() as u32);
+                for i in 1..=steps {
+                    let p = g.at(f64::from(i) * step);
+                    assert!(p.0 >= -0.01 && p.0 <= r.0 + 0.01 && p.1 >= -0.01 && p.1 <= r.1 + 0.01, "{p:?} is on the screen: {screen:?} {block:?} {phase:?}");
+                    assert!((p.0 - prev.0).hypot(p.1 - prev.1) > block.0 / 1000.0, "it never stops: {prev:?} -> {p:?}");
+                    let cell = |v: f32, room: f32, n: usize| ((v / room * n as f32) as usize).min(n - 1);
+                    seen[cell(p.1, r.1, 3)][cell(p.0, r.0, 4)] = true;
                     prev = p;
                 }
                 assert!(seen.iter().flatten().all(|v| *v), "every region of the room is visited: {seen:?} {screen:?} {block:?} {phase:?}");
@@ -261,22 +270,47 @@ mod tests {
     }
 
     #[test]
-    fn between_two_turns_the_path_is_one_straight_line_that_ends_at_a_wall() {
-        let (screen, block) = ((1920.0, 1080.0), (900.0, 540.0));
-        let g = Glide::new(screen, block, (0.36, 0.58));
-        let r = room(screen, block);
-        let mut t = 0.0;
-        for _ in 0..200 {
-            let turn = g.next_turn(t).expect("a block with room turns");
-            assert!(turn > t, "{t} {turn}");
-            let (a, b) = (g.at(t), g.at(turn));
-            let mid = g.at((t + turn) / 2.0);
-            assert!((mid.0 - (a.0 + b.0) / 2.0).abs() < 0.01 && (mid.1 - (a.1 + b.1) / 2.0).abs() < 0.01, "straight: {a:?} {mid:?} {b:?}");
-            let at_wall = |v: f32, lo: f32, room: f32| (v - lo).abs() < 0.01 || (v - lo - room).abs() < 0.01;
-            assert!(at_wall(b.0, SAFE_X, r.0) || at_wall(b.1, SAFE_Y, r.1), "it turns at a wall: {b:?}");
-            t = turn;
+    fn at_every_turn_the_block_touches_one_or_two_edges_of_the_screen_and_never_leaves_it() {
+        for (screen, block) in [((1920.0, 1080.0), (900.0, 540.0)), ((1920.0, 1080.0), (338.0, 338.0))] {
+            let g = Glide::new(screen, block, (0.36, 0.58));
+            let mut t = 0.0;
+            for _ in 0..200 {
+                let turn = g.next_turn(t).expect("a block with room turns");
+                assert!(turn > t, "{t} {turn}");
+                let (a, b) = (g.at(t), g.at(turn));
+                let mid = g.at((t + turn) / 2.0);
+                assert!((mid.0 - (a.0 + b.0) / 2.0).abs() < 0.01 && (mid.1 - (a.1 + b.1) / 2.0).abs() < 0.01, "one straight line: {a:?} {mid:?} {b:?}");
+                let touching = [b.0, screen.0 - (b.0 + block.0), b.1, screen.1 - (b.1 + block.1)];
+                assert!(touching.iter().all(|d| *d >= -0.01), "inside the screen: {b:?}");
+                let n = touching.iter().filter(|d| d.abs() < 0.5).count();
+                assert!((1..=2).contains(&n), "it turns at one or two edges: {b:?} {touching:?}");
+                t = turn;
+            }
         }
-        assert_eq!(Glide::new(screen, (1920.0 - 192.0, 1080.0 - 108.0), (0.5, 0.5)).next_turn(0.0), None, "a block that fills the room has none to move in");
+        assert_eq!(Glide::new((1920.0, 1080.0), (1920.0, 1080.0), (0.5, 0.5)).next_turn(0.0), None, "a block that fills the screen has none to move in");
+    }
+
+    #[test]
+    fn a_new_size_of_block_keeps_its_place_and_its_way_and_stays_inside() {
+        let screen = (1920.0, 1080.0);
+        let g = Glide::new(screen, (900.0, 540.0), (0.3, 0.7));
+        let t = 123_456.0;
+        let before = g.at(t);
+        let (later_x, later_y) = {
+            let p = g.at(t + 10.0);
+            (p.0 > before.0, p.1 > before.1)
+        };
+        for (block, shift) in [((900.0, 600.0), (0.0, 0.0)), ((600.0, 400.0), (5.0, -3.0)), ((1800.0, 1000.0), (0.0, 40.0))] {
+            let n = Glide::new(screen, block, g.phase_after(t, screen, block, shift));
+            let r = room(screen, block);
+            let want = ((before.0 + shift.0).clamp(0.0, r.0), (before.1 + shift.1).clamp(0.0, r.1));
+            let p = n.at(t);
+            assert!((p.0 - want.0).abs() < 0.05 && (p.1 - want.1).abs() < 0.05, "{block:?}: {p:?} {want:?}");
+            let q = n.at(t + 10.0);
+            // the way on is the same one, unless the wall is where it stands
+            assert!(((q.0 > p.0) == later_x) || p.0 <= 0.05 || p.0 >= r.0 - 0.05, "{block:?}");
+            assert!(((q.1 > p.1) == later_y) || p.1 <= 0.05 || p.1 >= r.1 - 0.05, "{block:?}");
+        }
     }
 
     #[test]

@@ -11,7 +11,7 @@ Picture tiles show focus as a zoom alone: dock and library icons and camera tile
 
 Smart home cards show their room beside the icon, drop it from names that start with it, and wrap long names to two lines.
 
-The screensaver's block glides continuously and bounces inside the safe area instead of stepping and fading to a new spot; its brightness cap and slow dim are unchanged.
+The screensaver's block drifts continuously, about 30 seconds to cross its own width, and bounces where the clock's ring or the words touch the screen's edges, instead of stepping and fading to a new spot; its brightness cap and slow dim are unchanged.
 
 Inputs & devices keeps the receiver's devices through refreshes and lists them under their HDMI port with their own icons. Every Settings row has a fitting icon. Prime Video ads shows Blocked, Needs an update (with the Prime Video version) or Off from the filter's real result. The Dynamic tint switch is gone with the glow it drove.
 

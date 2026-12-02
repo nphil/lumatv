@@ -182,6 +182,11 @@ fn unit(d: u32) -> (f32, f32) {
     (d as f32 / 2.0, d as f32 / 320.0)
 }
 
+/// How far the ring's outer edge is inside the layer's, in pixels: the circle that is seen, for a layer of diameter `d`.
+pub fn ring_inset(d: u32) -> f32 {
+    0.75 * unit(d).1.max(1.0)
+}
+
 /// The ring and the twelve ticks.
 pub fn paint_face(c: &mut Canvas, d: u32, p: &Palette) {
     let (r, k) = unit(d);

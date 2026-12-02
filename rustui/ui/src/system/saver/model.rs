@@ -21,7 +21,7 @@
 //! that music behind the saver is not cut. A paused player that keeps its decoder loaded counts as sound; an answer that does not come or
 //! is not a list is no information, and the countdown runs as if nothing sounded.
 //!
-//! The block's own timeline is here too, so that it is a model and a test: the glide that bounces it off the safe area's edges ([`look::Glide`])
+//! The block's own timeline is here too, so that it is a model and a test: the glide that bounces it off the screen's edges ([`look::Glide`])
 //! as one straight run at a time, and the dim.
 
 use super::look::{self, Config, Rng};
@@ -197,8 +197,13 @@ impl Saver {
         out
     }
 
-    /// The screen and the block it moves, in pixels.
-    pub fn set_geometry(&mut self, screen: (f32, f32), block: (f32, f32)) {
+    /// The screen and the block it moves (the tight bounds of what is drawn), in pixels. `shift` is how far the block's corner moved in the
+    /// picture since the last time (the words changed): it keeps its place and its way, kept inside the screen, and does not jump.
+    pub fn set_geometry(&mut self, screen: (f32, f32), block: (f32, f32), shift: (f32, f32), now: u64) {
+        if let Some(since) = self.up_since {
+            let t = now.saturating_sub(since + u64::from(look::FADE_IN_MS)) as f64;
+            self.phase = look::Glide::new(self.screen, self.block, self.phase).phase_after(t, screen, block, shift);
+        }
         self.screen = screen;
         self.block = block;
     }
@@ -899,9 +904,11 @@ mod tests {
         for _ in 0..300 {
             let v = s.view(at);
             let run = v.run.expect("a run");
-            assert!(run.until > at && run.until - at <= 4000, "a run is seconds: {at} {run:?}");
+            // no run is longer than the block takes to go the whole room along the slower axis, at the pace the time to cross sets
+            let longest = 1020.0 / 900.0 * look::CROSS_MS / look::SLOPE;
+            assert!(run.until > at && ((run.until - at) as f64) <= longest + 2.0, "a run is a leg of the glide: {at} {run:?} (at most {longest})");
             assert_eq!(run.from, v.pos);
-            assert!((run.to.0 - run.from.0).hypot(run.to.1 - run.from.1) > 0.4, "it moves: {run:?}");
+            assert_ne!(run.to, run.from, "it moves: {run:?}");
             if at > v0.glide_at {
                 assert!((v.pos.0 - from.0).abs() < 1.0 && (v.pos.1 - from.1).abs() < 1.0, "a run begins where the last one ended: {from:?} {:?}", v.pos);
             }
@@ -1032,19 +1039,38 @@ mod tests {
     }
 
     #[test]
-    fn the_view_is_inside_the_safe_area_wherever_the_glide_is() {
+    fn the_view_is_on_the_screen_wherever_the_glide_is() {
         let mut s = saver();
-        s.set_geometry((1920.0, 1080.0), (900.0, 540.0));
+        s.set_geometry((1920.0, 1080.0), (900.0, 540.0), (0.0, 0.0), NOW);
         home(&mut s, NOW);
         s.update(&helper("screen", json!({"state": "Screen Saver"})), NOW);
         for step in 0..2000u64 {
-            let t = NOW + step * 1700;
+            let t = NOW + step * 17_000;
             let v = s.view(t);
-            assert!(v.pos.0 >= 96.0 && v.pos.1 >= 54.0 && v.pos.0 + 900.0 <= 1920.0 - 96.0 + 0.01 && v.pos.1 + 540.0 <= 1080.0 - 54.0 + 0.01, "{:?}", v.pos);
+            let inside = |p: (f32, f32)| p.0 >= -0.01 && p.1 >= -0.01 && p.0 + 900.0 <= 1920.01 && p.1 + 540.0 <= 1080.01;
+            assert!(inside(v.pos), "{:?}", v.pos);
             if let Some(r) = v.run {
-                assert!(r.to.0 >= 96.0 && r.to.1 >= 54.0 && r.to.0 + 900.0 <= 1920.0 - 96.0 + 0.01 && r.to.1 + 540.0 <= 1080.0 - 54.0 + 0.01, "{r:?}");
+                assert!(inside(r.to), "{r:?}");
             }
         }
+    }
+
+    #[test]
+    fn when_the_words_change_the_block_keeps_its_place_and_way() {
+        let mut s = saver();
+        home(&mut s, NOW);
+        s.update(&helper("screen", json!({"state": "Screen Saver"})), NOW);
+        let t = NOW + 200_000;
+        let before = s.view(t).pos;
+        // a taller block, its corner moved up a little in the picture: the picture's own place is the same, so the corner is where it was
+        s.set_geometry((1920.0, 1080.0), (900.0, 600.0), (0.0, -4.0), t);
+        let after = s.view(t).pos;
+        let want = (before.0, (before.1 - 4.0).clamp(0.0, 480.0));
+        assert!((after.0 - want.0).abs() < 0.05 && (after.1 - want.1).abs() < 0.05, "{before:?} {after:?}");
+        // and a block that is too big for where it was is brought inside
+        s.set_geometry((1920.0, 1080.0), (1800.0, 1000.0), (0.0, 0.0), t);
+        let p = s.view(t).pos;
+        assert!(p.0 >= 0.0 && p.0 + 1800.0 <= 1920.01 && p.1 >= 0.0 && p.1 + 1000.0 <= 1080.01, "{p:?}");
     }
 
     /// Home in front with the vote on its way: a saver that takes the screen over Home when tvpower asks.
