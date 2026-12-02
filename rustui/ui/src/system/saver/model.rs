@@ -1329,6 +1329,25 @@ mod tests {
     }
 
     #[test]
+    fn holds_with_no_repeats_one_after_another_each_start_fresh_whichever_key() {
+        for (first, second) in [("up", "down"), ("up", "up"), ("down", "up")] {
+            let mut s = up_saver();
+            let mut t = NOW + 3000;
+            let mut paces = vec![s.pace];
+            for name in [first, second] {
+                key(&mut s, name, true, false, t);
+                s.update(&Input::Tick, t + 700);
+                s.update(&Input::Tick, t + 3000);
+                key(&mut s, name, false, false, t + 3000);
+                assert!(s.up() && s.held.is_none(), "{first} then {second}: {name} let go");
+                paces.push(s.pace);
+                t += 8000;
+            }
+            assert!(paces[1] != paces[0] && paces[2] != paces[1], "each hold changed the pace: {paces:?}");
+        }
+    }
+
+    #[test]
     fn any_other_key_and_the_other_of_the_two_wake_it_even_while_one_is_down_and_a_repeat_nothing_waits_for_does_too() {
         for other in ["ok", "left", "back", "down"] {
             let mut s = up_saver();

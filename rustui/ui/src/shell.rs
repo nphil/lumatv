@@ -1129,6 +1129,13 @@ impl Shell {
                 if !*down {
                     self.saver_keys.remove(i);
                 }
+                // the key that wakes the saver has its repeats and release swallowed, but a hold of Up or Down does not wake it: its repeats and
+                // release are the saver's, which tells a tap from a hold by them
+                if self.sys.saver_up(&self.kinds) {
+                    for e in self.sys.update(&self.kinds, &Input::Key { name: name.clone(), down: *down, repeat: *repeat }, now) {
+                        self.carry(e, now, &mut acts);
+                    }
+                }
                 self.after(now, &mut acts);
                 return acts;
             }
@@ -2932,6 +2939,28 @@ mod tests {
         key(&mut shell, "back", 2_800);
         shell.tick(3_100);
         assert_ne!(shell.state()["panels"]["quick"], "open", "the next press reaches the panel");
+    }
+
+    #[test]
+    fn a_held_up_or_down_reaches_the_saver_with_its_release_so_the_next_hold_of_either_is_a_new_one() {
+        for (first, second) in [("up", "down"), ("up", "up"), ("down", "up")] {
+            let (_h, mut shell) = home_shell("home,saver");
+            shell.helper(&Event::Topic { topic: "screen".into(), data: json!({"on": true, "state": "Screen Saver"}) }, 10_000);
+            assert_eq!(shell.state()["saver"], true);
+            let event = |name: &str, down| KeyEvent::Key { name: name.into(), down, repeat: false, seat: 0 };
+            let mut t = 15_000;
+            for name in [first, second] {
+                shell.key(&event(name, true), t);
+                shell.tick(t + 800);
+                shell.tick(t + 3_000);
+                shell.key(&event(name, false), t + 3_000);
+                assert_eq!(shell.state()["saver"], true, "{first} then {second}: {name} held 3 s and let go");
+                t += 8_000;
+            }
+            shell.key(&event("up", true), t);
+            shell.key(&event("up", false), t + 200);
+            assert_eq!(shell.state()["saver"], false, "a tap still wakes it");
+        }
     }
 
     #[test]
