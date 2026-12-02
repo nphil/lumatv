@@ -112,6 +112,7 @@ fn rows(c: &Ctx) -> Vec<Row> {
     let mut date = theme_seg("datepos", 1, "calendar", "Date in the top bar", &DatePlace::WORDS, DatePlace::CHOICES.iter().position(|p| *p == date_place), |i| json!({"layout": {"statusBar": {DatePlace::KEY: DatePlace::CHOICES[i].key()}}}));
     date.help = "The weekday and date in the top bar: in the middle, at either end, or hidden; or under the time in the clock card.".into();
     rows.push(date);
+    rows.push(theme_toggle(c, ("appnames", 1, "eye", "Show app names", "The focused app in the dock shows its name across its tile. The apps library always shows names."), "apps.showNames", false));
     rows.push(theme_toggle(c, ("twelvehour", 1, "clock", "12-hour clock", ""), "clock.twelveHour", true));
     let monday = crate::home::clock::WeekStart::of(c.theme_str("clock.weekStart")) == crate::home::clock::WeekStart::Monday;
     let mut week_start = theme_seg("weekstart", 1, "clock", "Week starts on", &["Monday", "Sunday"], Some(usize::from(!monday)), |i| json!({"clock": {"weekStart": if i == 0 { "monday" } else { "sunday" }}}));
@@ -304,6 +305,17 @@ mod tests {
         assert_eq!(patch_of_row(row, Arg::Index(0)), json!({"layout": {"statusBar": {"profile": "left"}}}));
         w.theme["layout"] = json!({"statusBar": {"profile": "left"}});
         assert_eq!(by_id(&rows(&w.ctx()), "profilebutton").index, Some(0));
+    }
+
+    #[test]
+    fn the_app_names_row_is_off_until_chosen_and_writes_only_its_key_under_apps() {
+        let mut w = world();
+        let r = rows(&w.ctx());
+        let row = by_id(&r, "appnames");
+        assert!(!row.on, "off by default");
+        assert_eq!(patch_of_row(row, Arg::Toggle(true)), json!({"apps": {"showNames": true}}));
+        w.theme["apps"] = json!({"showNames": true});
+        assert!(by_id(&rows(&w.ctx()), "appnames").on);
     }
 
     #[test]

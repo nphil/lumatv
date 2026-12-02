@@ -3772,6 +3772,11 @@ impl Home {
         self.redraw(out);
     }
 
+    /// Whether a focused dock tile shows its name: the profile's `apps.showNames`, off until it is switched on.
+    pub fn dock_names(&self) -> bool {
+        self.theme.pointer("/apps/showNames").and_then(Value::as_bool).unwrap_or(false)
+    }
+
     /// Where the tile the pointer holds is drawn: its centre in the dock's grid, as the tiles' places are given; none while nothing is held.
     pub fn dock_carry(&self) -> Option<(f32, f32)> {
         let (gx, gy) = self.dock_drag.filter(|_| self.dock.moving)?;
@@ -5192,6 +5197,16 @@ mod tests {
         let out = press(&mut h, "ok", 4300);
         assert!(out.iter().any(|e| matches!(e, Effect::Write { path, text } if path == "theme/theme.json" && text.contains("dockOrder"))));
         assert!(!h.dock.moving);
+    }
+
+    #[test]
+    fn the_dock_shows_no_names_until_the_themes_apps_say_so_and_another_profiles_theme_does_not_inherit_them() {
+        let mut h = home();
+        assert!(!h.dock_names());
+        h.update(&Input::Fetched { tag: THEME_TAG, status: 200, data: json!({"apps": {"showNames": true}}) }, 1100);
+        assert!(h.dock_names());
+        h.update(&Input::Fetched { tag: THEME_TAG, status: 200, data: json!({"apps": {"dockHide": []}}) }, 1200);
+        assert!(!h.dock_names(), "a theme without the key is off");
     }
 
     fn tile_centre(h: &Home, i: usize) -> (f32, f32) {

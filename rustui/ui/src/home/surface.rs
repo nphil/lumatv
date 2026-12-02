@@ -56,9 +56,17 @@ pub fn status_glass(glass: Glass, shadow: bool) -> Glass {
 }
 
 /// The glass of a focused status button: the focused card's own (brighter plate, thin light edge, raised shadow, from the theme's focus tokens), in the
-/// button's own shape, a circle or a pill, which the card's tile radius would not give it.
-pub fn status_lit(kit: &Kit, h: f32) -> Glass {
-    Glass { corner_radius: glass_of(kit, PaneKind::Pill, h, false, false).corner_radius, ..item_glass(kit, h, Glassy::Lit, false) }
+/// button's own shape, a circle or a pill, which the card's tile radius would not give it. The sheen's ramps are fractions of the body's diagonal, so
+/// on a pill they would pile up under the avatar's cap and leave the plate beside the name flatter than a round button's: they are stretched by how
+/// much longer than a circle the diagonal is, so the plate in front of the name holds the light a round button's plate does.
+pub fn status_lit(kit: &Kit, w: f32, h: f32) -> Glass {
+    let mut g = Glass { corner_radius: glass_of(kit, PaneKind::Pill, h, false, false).corner_radius, ..item_glass(kit, h, Glassy::Lit, false) };
+    let stretch = ((w + h) / (2.0 * h)).max(1.0);
+    if let Some(s) = &mut g.sheen {
+        s.start = (s.start * stretch).min(1.0);
+        s.end = (s.end * stretch).min(1.0);
+    }
+    g
 }
 
 /// The date in the top bar (`bar_date`): its words, and the glass of its own where the bar is only as wide as its buttons.
@@ -336,6 +344,8 @@ struct DockSurface {
     viewport: Group,
     grid: Group,
     fade: Option<ShapeLayer>,
+    /// The fade over the top edge, up while the grid is scrolled and the row above shows its foot there.
+    fade_top: Option<ShapeLayer>,
     tiles: Vec<Tile>,
     pill: GlassLayer,
     pill_text: Text,
@@ -790,7 +800,7 @@ impl HomeSurface {
         let viewport = kit.ui.scene.group(parent, GroupPose { clip: Some(compositor_protocol::Rect { x: 0.0, y: 0.0, w: frame.w, h: frame.h }), ..GroupPose::IDENTITY }).map_err(other)?;
         let grid = kit.ui.scene.group(Some(viewport.id()), GroupPose::IDENTITY).map_err(other)?;
         let scene = kit.ui.scene.clone();
-        let (fade, pill, pill_text) = scene.adopting(&viewport, || -> std::io::Result<_> {
+        let (fade, fade_top, pill, pill_text) = scene.adopting(&viewport, || -> std::io::Result<_> {
             let fade = if home.dock.scrollable() {
                 let base = kit.ui.look.colour(PaletteRole::Glass);
                 let s = Shape { corner_radius: 0.0, fill: compositor_protocol::Fill::Linear { from: Rgba(0, 0, 0, 0), to: base, angle_deg: 90.0 }, border_width: 0.0, border: Rgba(0, 0, 0, 0) };
@@ -798,15 +808,23 @@ impl HomeSurface {
             } else {
                 None
             };
+            // A scrolled grid shows the foot of the row above under the card's top edge: it fades out there, as the last row does at the bottom.
+            let fade_top = if home.dock.scrollable() {
+                let base = kit.ui.look.colour(PaletteRole::Glass);
+                let s = Shape { corner_radius: 0.0, fill: compositor_protocol::Fill::Linear { from: base, to: Rgba(0, 0, 0, 0), angle_deg: 90.0 }, border_width: 0.0, border: Rgba(0, 0, 0, 0) };
+                Some(kit.ui.scene.shape(frame.w as u32, home.dock.grid_top().max(1) as u32, Z_DOCK + 8, s, HIDDEN))
+            } else {
+                None
+            };
             let pill = kit.ui.scene.glass(10, 43, Z_DOCK + 9, glass_of(kit, PaneKind::Control, 43.0, false, false), HIDDEN);
             let ink = kit.ui.look.ink();
             let mut pill_text = Text::new(kit, Frame::new(0.0, 0.0, 10.0, 43.0), Z_DOCK + 10, role_style(kit, TypeRole::Label, Some(Weight::SemiBold), ink, Align::Centre), "")?;
             pill_text.set_props(HIDDEN);
-            Ok((fade, pill, pill_text))
+            Ok((fade, fade_top, pill, pill_text))
         })?;
         let _ = radius;
         engine.flow.scroller(&kit.ui.scene, model::DOCK, &grid, GroupPose::IDENTITY, false, 4000.0).map_err(other)?;
-        Ok(DockSurface { lift, frame, viewport, grid, fade, tiles: Vec::new(), pill, pill_text, pill_for: None, cols: home.dock.cols(), scroll: 0.0, key: None, arts: Vec::new(), reflow: Reflow::new(&scene, engine.flow.spec, DOCK_GLIDES), carry_at: None, next_key: 0 })
+        Ok(DockSurface { lift, frame, viewport, grid, fade, fade_top, tiles: Vec::new(), pill, pill_text, pill_for: None, cols: home.dock.cols(), scroll: 0.0, key: None, arts: Vec::new(), reflow: Reflow::new(&scene, engine.flow.spec, DOCK_GLIDES), carry_at: None, next_key: 0 })
     }
 
     /// The tiles, made again when the dock's list changes, and after a shed ([`HomeSurface::set_shed`]) from the pictures kept for them: a
@@ -988,7 +1006,7 @@ impl HomeSurface {
             let lift = Lift::new(kit, engine, id, Frame::new(x, y, w, h), Z_STATUS + 1, PaneKind::Pill, lift_scale(h, kit.tokens.focus.button_scale), 0.0, false)?;
             lift.keep(kit, engine)?;
             lift.pane.restyle(status_glass(glass_of(kit, PaneKind::Pill, h, false, false), false));
-            lift.lit.restyle(status_lit(kit, h));
+            lift.lit.restyle(status_lit(kit, w, h));
             let scene = kit.ui.scene.clone();
             let (icon, avatar, name, badge, ticker) = lift.adopting(engine, &scene, || -> std::io::Result<_> {
                 let mut icon = None;
@@ -1311,6 +1329,9 @@ impl HomeSurface {
         if scroll != d.scroll {
             d.scroll = scroll;
             let _ = engine.flow.scroll_to(model::DOCK, scroll);
+            if let Some(f) = &d.fade_top {
+                f.set(if scroll > 0.0 { Props::at(0.0, 0.0) } else { HIDDEN });
+            }
         }
         let focused = home.focus.current().and_then(|id| id.0.checked_sub(model::DOCK_ID).filter(|i| *i < model::DOCK_MAX).map(|i| i as usize));
         let scene = kit.ui.scene.clone();
@@ -1338,7 +1359,8 @@ impl HomeSurface {
             }
         }
         // the name on the focused tile (a picture tile's focus is its zoom and nothing else: no glow, no plate)
-        let dock_focused = focused.is_some() && home.layer == Layer::None;
+        // The pill is made at the tile's slot, so it waits for a tile held by the pointer to be put down (the held tile is drawn under the pointer).
+        let dock_focused = focused.is_some() && home.layer == Layer::None && home.dock_names() && home.dock_carry().is_none();
         match (dock_focused, focused) {
             (true, Some(i)) => {
                 let (sx, sy) = home.dock.slot(i);
@@ -2706,6 +2728,12 @@ mod tests {
         }
     }
 
+    /// The shipped theme with the dock's names switched on, as a profile that chose them has it.
+    fn with_names(mut theme: Value) -> Value {
+        theme["apps"]["showNames"] = json!(true);
+        theme
+    }
+
     /// Whether the focused tile's name lies inside the tile's own bounds at full zoom (in the dock's coordinates); `None` while no name is up.
     fn pill_in_tile(s: &HomeSurface, home: &Home, kit: &Kit) -> Option<bool> {
         let d = s.dock.as_ref()?;
@@ -2729,7 +2757,7 @@ mod tests {
                 for (last, key) in [(false, "left"), (true, "right")] {
                     let (h, mut kit) = testkit::kit_in(mode, scale);
                     let mut engine = Engine::new(&kit).expect("an engine");
-                    let mut home = Home::new(lumatv_tokens::Tokens::shipped().json().clone(), super::super::grid::shipped(), json!({}));
+                    let mut home = Home::new(with_names(lumatv_tokens::Tokens::shipped().json().clone()), super::super::grid::shipped(), json!({}));
                     fixtures(&mut home);
                     home.update(&Input::Luna { tag: model::LP_TAG, payload: json!({"launchPoints": list}) }, 1500);
                     for (i, k) in ["down", "down", "down"].into_iter().enumerate() {
@@ -2803,6 +2831,41 @@ mod tests {
         std::mem::forget(h);
     }
 
+    /// Home drawn with the focus resting on the dock's third tile, the names on or off.
+    fn rested_on_a_tile(names: bool) -> (Home, HomeSurface, Kit, Engine, ui::testing::Harness) {
+        let (h, mut kit) = testkit::kit_in(Mode::Dark, 1.0);
+        let mut engine = Engine::new(&kit).expect("an engine");
+        let theme = lumatv_tokens::Tokens::shipped().json().clone();
+        let mut home = Home::new(if names { with_names(theme) } else { theme }, super::super::grid::shipped(), json!({}));
+        fixtures(&mut home);
+        home.focus_dock_tile(2);
+        let due = home.due_at().expect("the rest is due");
+        home.update(&Input::Tick, due);
+        let mut s = HomeSurface::new(1000);
+        s.dirs(&testkit::module_dir(), std::path::Path::new("/nonexistent"));
+        s.apply(&mut kit, &mut engine, &mut home, due).expect("Home drawn");
+        (home, s, kit, engine, h)
+    }
+
+    #[test]
+    fn a_rested_dock_tile_shows_its_name_only_when_the_profile_chose_names_and_not_while_a_pointer_holds_it() {
+        let (_, s, _, _, h) = rested_on_a_tile(false);
+        assert!(s.dock.as_ref().unwrap().pill_for.is_none(), "names are off until chosen");
+        std::mem::forget(h);
+        let (mut home_on, mut s_on, mut kit_on, mut engine_on, h_on) = rested_on_a_tile(true);
+        assert_eq!(pill_in_tile(&s_on, &home_on, &kit_on), Some(true), "on: the name is across its own zoomed tile");
+        assert!(home_on.dock.begin_move());
+        let c = home_on.focus.frame(Id(model::DOCK_ID + 2)).map(|f| (f.x + f.w / 2.0, f.y + f.h / 2.0)).expect("a registered tile");
+        for (buttons, at) in [(0, 5000), (1, 5010)] {
+            home_on.update(&Input::Pointer { x: c.0 + 10.0, y: c.1, buttons, visible: true }, at);
+        }
+        home_on.update(&Input::Pointer { x: c.0 + 60.0, y: c.1, buttons: 1, visible: true }, 5020);
+        assert!(home_on.dock_carry().is_some(), "the tile is held");
+        s_on.apply(&mut kit_on, &mut engine_on, &mut home_on, 5030).expect("Home drawn");
+        assert!(s_on.dock.as_ref().unwrap().pill_for.is_none(), "the name does not stay at the tile's old slot while it is carried");
+        std::mem::forget(h_on);
+    }
+
     #[test]
     fn a_focused_tiles_name_is_a_pill_across_its_own_zoomed_tile_on_every_row_at_both_text_sizes() {
         let many: Vec<Value> = std::iter::once(json!({"id": "com.webos.app.discovery", "title": "Apps", "unmovable": true, "icon": ""}))
@@ -2816,7 +2879,7 @@ mod tests {
                 // the legacy tile size keeps the 20 apps in two rows
                 let mut layout = super::super::grid::shipped();
                 layout["widgets"].as_array_mut().into_iter().flatten().filter(|w| w["type"] == "dock").for_each(|w| w["tileMax"] = json!(120));
-                let mut home = Home::new(lumatv_tokens::Tokens::shipped().json().clone(), layout, json!({}));
+                let mut home = Home::new(with_names(lumatv_tokens::Tokens::shipped().json().clone()), layout, json!({}));
                 fixtures(&mut home);
                 home.update(&Input::Luna { tag: model::LP_TAG, payload: json!({"launchPoints": many[..count]}) }, 1500);
                 for (i, k) in ["down", "left", "down", "right"].into_iter().enumerate() {
