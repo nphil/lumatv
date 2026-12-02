@@ -270,7 +270,7 @@ impl Smart {
     fn relayout(&mut self) {
         let wanted: Vec<Size> = self.items.iter().map(|i| i.size).collect();
         // No heading: the owner wants the room for the items; notices are said on the item in front instead.
-        self.plan = layout::plan_for(self.content.0, self.content.1, false, &self.metrics, &wanted);
+        self.plan = layout::plan_for(self.content.0, self.content.1, false, &self.metrics, &wanted, &|_, _, _| 0.0);
         if let Some(i) = self.focused() {
             self.off = self.plan.offset_for(i, self.off);
         } else {
@@ -727,11 +727,11 @@ mod tests {
         let mut s = smart(json!([sensor(), lock, lamp("light.a", true)]), cams);
         s.enter();
         assert_eq!(s.key("ok", 10), Some(Out::Camera("front".into())), "the camera opens the viewer");
-        s.go(Dir::Right);
+        s.focus_index(1);
         assert_eq!(s.key("ok", 20), Some(Out::History("sensor.t".into())), "a sensor opens its history");
-        s.go(Dir::Right);
+        s.focus_index(2);
         assert_eq!(s.key("ok", 30), Some(Out::Unlock("lock.f".into())), "a locked lock asks first");
-        s.go(Dir::Right);
+        s.focus_index(3);
         // a held OK on a lamp opens its colour sheet, and its release is not a toggle
         s.press_down(100);
         assert_eq!(s.hold(), Out::Colour("light.a".into()));
@@ -746,12 +746,13 @@ mod tests {
         let r = s.screen_rect(1).unwrap();
         assert_eq!(s.hit(r.x + 4.0, r.y + 4.0), Some(1));
         assert_eq!(s.hit(5.0, 5.0), None);
-        let cols = s.grid().cols;
-        assert!(s.grid().axis == layout::Axis::Horizontal && s.plan().max_offset() == 12 - cols);
+        let (cols, rows) = (s.grid().cols, s.grid().rows);
+        assert_eq!(s.plan().max_offset(), 12usize.div_ceil(cols) - rows, "the view scrolls by rows");
+        let below = s.screen_rect(cols).unwrap();
         assert!(s.scroll(1) && s.offset() == 1);
-        let r = s.screen_rect(1).unwrap();
-        assert!(r.x < s.screen_rect(2).unwrap().x);
-        assert_eq!(s.hit(r.x + 4.0, r.y + 4.0), Some(1), "the point finds the item where the view is now");
+        let r = s.screen_rect(cols).unwrap();
+        assert!(r.y < below.y);
+        assert_eq!(s.hit(r.x + 4.0, r.y + 4.0), Some(cols), "the point finds the item where the view is now");
         assert!(!s.scroll(-2) || s.offset() == 0);
         assert!(!s.scroll(-1), "the start holds");
         assert!(s.hover_item(Some(3)) && !s.hover_item(Some(3)) && s.hovered() == Some(3));
@@ -762,19 +763,20 @@ mod tests {
         let tiles: Vec<Value> = (0..12).map(|i| lamp(&format!("light.l{i}"), false)).collect();
         let mut s = smart(Value::Array(tiles), Value::Null);
         s.enter();
-        let cols = s.grid().cols;
-        for _ in 0..cols - 1 {
-            s.go(Dir::Right);
+        let (cols, view) = (s.grid().cols, s.plan().rows_in_view(0));
+        for _ in 0..view - 1 {
+            s.go(Dir::Down);
         }
-        assert_eq!(s.offset(), 0, "the last one in view needs no scroll");
-        s.go(Dir::Right);
+        assert_eq!(s.offset(), 0, "the last row in view needs no scroll");
+        s.go(Dir::Down);
         assert_eq!(s.offset(), 1);
         for _ in 0..20 {
-            s.go(Dir::Right);
+            s.go(Dir::Down);
         }
-        assert_eq!((s.focused(), s.offset()), (Some(11), 12 - cols));
+        let last_row = 12usize.div_ceil(cols) - 1;
+        assert_eq!((s.focused(), s.offset()), (Some(last_row * cols), 12usize.div_ceil(cols) - view));
         for _ in 0..20 {
-            s.go(Dir::Left);
+            s.go(Dir::Up);
         }
         assert_eq!((s.focused(), s.offset()), (Some(0), 0));
     }

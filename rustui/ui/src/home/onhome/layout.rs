@@ -2,8 +2,11 @@
 //!
 //! The room the card gives them makes a grid of whole-pixel cells: a gutter between cells, the pixels that do not divide split at the two
 //! ends, so every item has the same size and the same space around it. An item takes one cell (small), two side by side (wide) or four
-//! (large); one that cannot be that big in this room is the next size down. A grid of one row scrolls along it by whole columns, a grid of
-//! several rows scrolls down by whole rows, so no item is ever cut and the next one shows only as a peek in the card's padding.
+//! (large); one that cannot be that big in this room is the next size down.
+//!
+//! The room row (the person's rooms, `kit::segmented`) takes its height at the top of the card when the card is tall enough for it and at
+//! least one whole row of cards under it; otherwise the row is dropped and the card shows "All". The cards scroll under the row by whole
+//! rows. A row of cards is as high as the cells are, or higher where the words or the read-outs of one of its items need it ([`Want`]).
 //!
 //! Pure: no fonts, no layers. The surface gives it the line heights it measured ([`Metrics`]) and draws what comes out.
 
@@ -15,13 +18,18 @@ use ui::geometry::Frame;
 pub const MAX_CELLS: usize = 12;
 /// The most rows of cells.
 pub const MAX_ROWS: usize = 4;
-/// Strides built beyond the view on each side while the grid scrolls: the next row or column is made before it is wanted.
+/// Strides built beyond the view on each side while the grid scrolls: the next row is made before it is wanted.
 pub const PEEK: usize = 1;
-/// How much of the next stride a scrolling card shows past its last whole one, as a share of a cell along the scroll axis: enough to be
-/// a tile that is recognised (its glass, its glyph), fading out behind the card's edge.
-pub const PEEK_SHARE: f32 = 0.45;
-/// How far the peek may reach into the card's padding, so that the card does not give up all that room for it.
-pub const BLEED: f32 = 20.0;
+
+/// The vertical padding of a room's pill inside its tray, and of the tray around the pills.
+pub const ROOM_PILL_PAD: f32 = 10.0;
+pub const ROOM_TRAY_PAD: f32 = 5.0;
+/// What the raised, lifted pill needs above and below the tray so that nothing is cut: its lift and scale when focused, and its shadow.
+pub const ROOM_CLEARANCE: f32 = 14.0;
+/// The least a control answering the pointer is, along each axis: what the Magic Remote's pointer hits comfortably.
+pub const HIT_MIN: f32 = 44.0;
+/// The air between a card's words and the read-outs under them, and between those read-outs.
+pub const STACK_GAP: f32 = 20.0;
 
 /// What the owner may make an item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -61,6 +69,44 @@ impl Size {
             Size::Small => "square",
             Size::Wide => "rectangle-horizontal",
             Size::Large => "layout-grid",
+        }
+    }
+}
+
+/// What a card is of, for what a bigger one has to show: a bigger card shows more, never just more glass, so only the sizes with something
+/// to add are offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Face {
+    Light,
+    /// A switch or a plug.
+    Plug,
+    Fan,
+    Thermostat,
+    /// A sensor that reads a number.
+    Number,
+    Camera,
+    Cover,
+    Lock,
+    Media,
+    /// A binary sensor, a scene or a script, or a sensor that reads words.
+    Plain,
+}
+
+impl Face {
+    /// The sizes the person may give it, smallest first.
+    pub fn offers(self) -> &'static [Size] {
+        match self {
+            Face::Plain => &[Size::Small],
+            Face::Plug | Face::Fan => &[Size::Small, Size::Wide],
+            _ => &Size::ALL,
+        }
+    }
+
+    /// The size it has until the person chooses: wide for what has more to say.
+    pub fn default_size(self) -> Size {
+        match self {
+            Face::Thermostat | Face::Camera | Face::Media => Size::Wide,
+            _ => Size::Small,
         }
     }
 }
@@ -121,7 +167,7 @@ impl Metrics {
         2.0 * self.pad_y + self.glyph + 4.0 + self.label + self.caption
     }
 
-    /// With the glyph beside the words.
+    /// With the glyph beside the words: the least a cell is high, for a name on one line and the state under it.
     pub fn compact_h(&self) -> f32 {
         2.0 * self.pad_y + self.glyph.max(self.label + self.caption)
     }
@@ -134,6 +180,44 @@ impl Metrics {
     /// What the card's heading takes: the card's title at the first line, the gutter under it.
     pub fn heading_h(&self) -> f32 {
         self.label + self.gap
+    }
+
+    /// The recessed tray of the room row: a label, the pill's padding and the tray's.
+    pub fn room_tray_h(&self) -> f32 {
+        self.label + 2.0 * (ROOM_PILL_PAD + ROOM_TRAY_PAD)
+    }
+
+    /// What the room row takes at the top of the card: its tray and the clearance the raised pill needs above and below it. The cards start
+    /// under it. The one number for the drawing to correct when `kit::segmented` measures otherwise.
+    pub fn room_row_h(&self) -> f32 {
+        self.room_tray_h() + 2.0 * ROOM_CLEARANCE
+    }
+
+    /// The thickness of a brightness bar.
+    pub fn bar_h(&self) -> f32 {
+        (self.glyph * 0.55).round()
+    }
+
+    /// The row of colour swatches: the swatch and the room the chosen one's rise needs.
+    pub fn swatch_row_h(&self) -> f32 {
+        (self.glyph * 0.9).round()
+    }
+
+    /// A row of segments (a fan's speeds, a thermostat's modes).
+    pub fn seg_h(&self) -> f32 {
+        (self.glyph * 1.2).round()
+    }
+
+    /// The least a chart is high.
+    pub fn chart_min_h(&self) -> f32 {
+        (self.glyph * 2.0).round()
+    }
+
+    /// The least a large cell is high for its words (the room, two lines of name, the state) and the tallest of its read-outs under them.
+    pub fn large_h(&self) -> f32 {
+        let words = 2.0 * self.caption + 2.0 * self.label;
+        let under = (self.body + STACK_GAP + self.seg_h()).max(self.bar_h() + STACK_GAP + self.swatch_row_h()).max(self.chart_min_h());
+        2.0 * self.pad_y + words + STACK_GAP + under
     }
 
     fn min_h(&self, style: Style) -> f32 {
@@ -149,21 +233,23 @@ impl Metrics {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Grid {
     pub cols: usize,
+    /// The rows of the least height the view holds: rows taller than that make it hold fewer ([`Plan::rows_in_view`]).
     pub rows: usize,
     /// The size of one cell, whole pixels.
     pub cell: (f32, f32),
     pub gap: f32,
     /// Where the first cell is in the card's content box.
     pub origin: (f32, f32),
-    /// The height the heading takes, or none when the room is better spent on the cells.
+    /// The height the room row takes at the top, or none when the room is better spent on the cells (the card shows "All").
     pub heading: Option<f32>,
     pub style: Style,
     pub axis: Axis,
     /// The content box.
     pub content: (f32, f32),
-    /// How much of the next stride shows past the last whole one when the grid scrolls (see [`PEEK_SHARE`]); the room it takes is already
-    /// out of the cells. 0 for a grid that holds all its items.
+    /// Always 0: the cards fade at the edges of the view instead of peeking.
     pub peek: f32,
+    /// The least a large cell is high for its words and read-outs ([`Metrics::large_h`]): a smaller view offers no large cell.
+    pub large_h: f32,
 }
 
 impl Grid {
@@ -171,102 +257,41 @@ impl Grid {
         (self.cell.0 + self.gap, self.cell.1 + self.gap)
     }
 
-    /// The box of the cells `col..col+w` by `row..row+h`, with the grid scrolled `off` strides along its axis.
+    /// The box of the cells `col..col+w` by `row..row+h`, with the grid scrolled `off` strides.
     pub fn rect(&self, col: usize, row: usize, w: usize, h: usize, off: usize) -> Frame {
         let (sx, sy) = self.stride();
-        let (dx, dy) = match self.axis {
-            Axis::Horizontal => (off as f32 * sx, 0.0),
-            Axis::Vertical => (0.0, off as f32 * sy),
-        };
-        Frame::new(self.origin.0 + col as f32 * sx - dx, self.origin.1 + row as f32 * sy - dy, w as f32 * self.cell.0 + (w as f32 - 1.0) * self.gap, h as f32 * self.cell.1 + (h as f32 - 1.0) * self.gap)
+        Frame::new(self.origin.0 + col as f32 * sx, self.origin.1 + row as f32 * sy - off as f32 * sy, w as f32 * self.cell.0 + (w as f32 - 1.0) * self.gap, h as f32 * self.cell.1 + (h as f32 - 1.0) * self.gap)
     }
 
-    /// How many strides the view holds along the axis.
+    /// The size of a cell of `size`, before the row it is in is made taller.
+    pub fn cell_of(&self, size: Size) -> (f32, f32) {
+        let (w, h) = size.cells();
+        (w as f32 * self.cell.0 + (w as f32 - 1.0) * self.gap, h as f32 * self.cell.1 + (h as f32 - 1.0) * self.gap)
+    }
+
+    /// How many rows of the least height the view holds.
     pub fn visible(&self) -> usize {
-        match self.axis {
-            Axis::Horizontal => self.cols,
-            Axis::Vertical => self.rows,
-        }
+        self.rows
     }
 
-    /// The grid's own box, the cells at rest.
+    /// The grid's own box, the cells at rest: the view the cards scroll in.
     pub fn bounds(&self) -> Frame {
         self.rect(0, 0, self.cols, self.rows, 0)
     }
 }
 
-/// The grid for a content box of `w` by `h`. The heading is dropped when it would leave less than a cell of the smallest style.
-pub fn grid(w: f32, h: f32, heading: bool, m: &Metrics) -> Grid {
+/// The grid for a content box of `w` by `h`. The room row is dropped when it would leave less than one whole row of cells.
+pub fn grid(w: f32, h: f32, rooms: bool, m: &Metrics) -> Grid {
     let (w, h) = (w.floor().max(1.0), h.floor().max(1.0));
-    grid_in(w, h, heading, m, (w, h))
-}
-
-/// The least a cell of `style` may be: wide enough and high enough for its words.
-fn least(style: Style, m: &Metrics) -> (f32, f32) {
-    let w = match style {
-        Style::Stacked => m.min_w,
-        Style::Compact | Style::Mini => (m.glyph + m.pad_x * 2.0 + m.min_w).round(),
-    };
-    (w, m.min_h(style))
-}
-
-/// The part of the next stride a grid shows at the end of the axis it scrolls along: a share of a cell, whole pixels.
-fn peek_of(g: &Grid) -> f32 {
-    let along = match g.axis {
-        Axis::Horizontal => g.cell.0,
-        Axis::Vertical => g.cell.1,
-    };
-    (along * PEEK_SHARE).round()
-}
-
-/// The grid that keeps room past its last whole stride for a peek of the next one, along the axis it scrolls: the room is taken from the cells,
-/// which changes the cells and so what a share of one comes to; it settles in a few steps, and a grid that does not settle, or whose cells would
-/// be too small for their words, or that scrolls along another axis once the room is taken, is the plain one with no peek.
-pub fn grid_peeking(w: f32, h: f32, heading: bool, m: &Metrics) -> Grid {
-    let (w, h) = (w.floor().max(1.0), h.floor().max(1.0));
-    let plain = grid(w, h, heading, m);
-    let axis = plain.axis;
-    let with = |reserve: f32| match axis {
-        Axis::Horizontal => grid_in((w - reserve).max(1.0), h, heading, m, (w, h)),
-        Axis::Vertical => grid_in(w, (h - reserve).max(1.0), heading, m, (w, h)),
-    };
-    let needs = |g: &Grid| (m.gap + peek_of(g) - BLEED).max(0.0);
-    let mut reserve = needs(&plain);
-    for _ in 0..4 {
-        let next = with(reserve);
-        let (least_w, least_h) = least(next.style, m);
-        if next.axis != axis || next.cell.0 < least_w || next.cell.1 < least_h {
-            break;
-        }
-        // the room is enough for the peek the cells now show (a little more than it needs is fine)
-        if needs(&next) <= reserve + 1.0 {
-            return Grid { peek: peek_of(&next).min(reserve + BLEED - m.gap).max(0.0), ..next };
-        }
-        reserve = needs(&next);
-    }
-    plain
-}
-
-fn grid_in(w: f32, h: f32, heading: bool, m: &Metrics, content: (f32, f32)) -> Grid {
-    let (w, h) = (w.floor().max(1.0), h.floor().max(1.0));
-    let head = if heading && h - m.heading_h() >= m.mini_h() { Some(m.heading_h()) } else { None };
-    let top = head.unwrap_or(0.0);
+    let room = (rooms && h - m.room_row_h() >= m.compact_h()).then(|| m.room_row_h());
+    let top = room.unwrap_or(0.0);
     let avail = h - top;
-    let style = if avail >= m.stacked_h() {
-        Style::Stacked
-    } else if avail >= m.compact_h() {
-        Style::Compact
-    } else {
-        Style::Mini
-    };
+    let style = if avail >= m.compact_h() { Style::Compact } else { Style::Mini };
     let (min_w, min_h) = least(style, m);
     let mut rows = (((avail + m.gap) / (min_h + m.gap)).floor() as usize).clamp(1, MAX_ROWS);
     let cell_h = |rows: usize| ((avail - (rows as f32 - 1.0) * m.gap) / rows as f32).floor();
-    // squarish cells where the glyph is over the words, a third as wide again again beside them
-    let target = |rows: usize| match style {
-        Style::Stacked => cell_h(rows).max(m.min_w),
-        Style::Compact | Style::Mini => (cell_h(rows) * 2.6).max(min_w),
-    };
+    // a third as wide again as high: the glyph is beside the words
+    let target = |rows: usize| (cell_h(rows) * 2.6).max(min_w);
     // a little wider than high, so that a name has room: a cell narrower than it is high leaves the words short of their cell
     let cols_for = |rows: usize| (((w + m.gap) / (target(rows) * 1.08 + m.gap)).round() as usize).max(1);
     let mut cols = cols_for(rows);
@@ -285,7 +310,16 @@ fn grid_in(w: f32, h: f32, heading: bool, m: &Metrics, content: (f32, f32)) -> G
     let cell = (((w - (cols as f32 - 1.0) * m.gap) / cols as f32).floor(), cell_h(rows));
     let used = (cols as f32 * cell.0 + (cols as f32 - 1.0) * m.gap, rows as f32 * cell.1 + (rows as f32 - 1.0) * m.gap);
     let origin = (((w - used.0) / 2.0).floor(), top + ((avail - used.1) / 2.0).floor());
-    Grid { cols, rows, cell, gap: m.gap, origin, heading: head, style, axis: if rows == 1 { Axis::Horizontal } else { Axis::Vertical }, content, peek: 0.0 }
+    Grid { cols, rows, cell, gap: m.gap, origin, heading: room, style, axis: Axis::Vertical, content: (w, h), peek: 0.0, large_h: m.large_h() }
+}
+
+/// The least a cell of `style` may be: wide enough and high enough for its words.
+fn least(style: Style, m: &Metrics) -> (f32, f32) {
+    let w = match style {
+        Style::Stacked => m.min_w,
+        Style::Compact | Style::Mini => (m.glyph + m.pad_x * 2.0 + m.min_w).round(),
+    };
+    (w, m.min_h(style))
 }
 
 /// One item in the grid: its place in the list, the size it has here and its first cell.
@@ -303,6 +337,20 @@ impl Placed {
     }
 }
 
+/// What the grid is asked for one item: the size it wants and the height its cell needs at the size it gets ([`fit`]), which the words and
+/// read-outs of the item decide (`parts::cell`). A need no greater than the cell is no need.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Want {
+    pub size: Size,
+    pub need: f32,
+}
+
+impl Want {
+    pub fn of(size: Size) -> Self {
+        Self { size, need: 0.0 }
+    }
+}
+
 /// Every item placed, in the order of the list, each in the first place it fits.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
@@ -310,123 +358,151 @@ pub struct Plan {
     pub placed: Vec<Placed>,
     /// Columns and rows the items fill.
     pub used: (usize, usize),
+    /// The height of each row the items fill, and where each starts below the first.
+    pub heights: Vec<f32>,
+    pub tops: Vec<f32>,
 }
 
-/// The size an item of `want` has in `grid`: a large one needs two rows and two columns, a wide one two columns.
+/// The size an item of `want` has in `grid`: a large one needs two columns and room for two rows and its read-outs, a wide one two columns.
 pub fn fit(want: Size, grid: &Grid) -> Size {
     match want {
-        Size::Large if grid.rows >= 2 && grid.cols >= 2 => Size::Large,
+        Size::Large if grid.rows >= 2 && grid.cols >= 2 && grid.bounds().h >= grid.large_h => Size::Large,
         Size::Large | Size::Wide if grid.cols >= 2 => Size::Wide,
         _ => Size::Small,
     }
 }
 
+/// The items placed in the order of the list, each in the first place that is free, scanning the rows across: a small one fills what a wide
+/// one left, so no hole stays that a later item fits, and an item is placed before an earlier one only where the earlier one did not fit.
 pub fn plan(grid: Grid, wanted: &[Size]) -> Plan {
-    let mut placed = Vec::with_capacity(wanted.len());
-    let mut used = (0usize, 0usize);
-    match grid.axis {
-        Axis::Horizontal => {
-            let mut col = 0;
-            for (index, want) in wanted.iter().enumerate() {
-                let size = fit(*want, &grid);
-                placed.push(Placed { index, size, col, row: 0 });
-                col += size.cells().0;
-            }
-            used = (col, usize::from(!wanted.is_empty()));
-        }
-        Axis::Vertical => {
-            // the first place that is free, scanning the rows across: a small one fills what a wide one left
-            let mut taken: Vec<Vec<bool>> = Vec::new();
-            for (index, want) in wanted.iter().enumerate() {
-                let size = fit(*want, &grid);
-                let (w, h) = size.cells();
-                let mut row = 0;
-                'find: loop {
-                    while taken.len() < row + h {
-                        taken.push(vec![false; grid.cols]);
-                    }
-                    for col in 0..=grid.cols - w {
-                        if (row..row + h).all(|r| (col..col + w).all(|c| !taken[r][c])) {
-                            for line in taken.iter_mut().skip(row).take(h) {
-                                for cell in line.iter_mut().skip(col).take(w) {
-                                    *cell = true;
-                                }
-                            }
-                            placed.push(Placed { index, size, col, row });
-                            used = (used.0.max(col + w), used.1.max(row + h));
-                            break 'find;
-                        }
-                    }
-                    row += 1;
-                }
-            }
-        }
-    }
-    Plan { grid, placed, used }
+    let wanted: Vec<Want> = wanted.iter().map(|s| Want::of(*s)).collect();
+    plan_with(grid, &wanted)
 }
 
-/// The plan for a content box of `w` by `h` and the sizes the owner wants: on the grid that holds every item whole when it can, else on the
-/// grid that scrolls and keeps room for a peek of the next stride (the cells are a little smaller for it).
-pub fn plan_for(w: f32, h: f32, heading: bool, m: &Metrics, wanted: &[Size]) -> Plan {
-    let plain = plan(grid(w, h, heading, m), wanted);
-    if plain.max_offset() == 0 {
-        return plain;
+/// [`plan`] where rows are made as high as the items in them need.
+pub fn plan_with(grid: Grid, wanted: &[Want]) -> Plan {
+    let mut placed = Vec::with_capacity(wanted.len());
+    let mut used = (0usize, 0usize);
+    let mut taken: Vec<Vec<bool>> = Vec::new();
+    for (index, want) in wanted.iter().enumerate() {
+        let size = fit(want.size, &grid);
+        let (w, h) = size.cells();
+        let mut row = 0;
+        'find: loop {
+            while taken.len() < row + h {
+                taken.push(vec![false; grid.cols]);
+            }
+            for col in 0..=grid.cols - w {
+                if (row..row + h).all(|r| (col..col + w).all(|c| !taken[r][c])) {
+                    for line in taken.iter_mut().skip(row).take(h) {
+                        for cell in line.iter_mut().skip(col).take(w) {
+                            *cell = true;
+                        }
+                    }
+                    placed.push(Placed { index, size, col, row });
+                    used = (used.0.max(col + w), used.1.max(row + h));
+                    break 'find;
+                }
+            }
+            row += 1;
+        }
     }
-    let peeking = plan(grid_peeking(w, h, heading, m), wanted);
-    if peeking.grid.peek > 0.0 { peeking } else { plain }
+    let view = grid.bounds().h;
+    let mut heights = vec![grid.cell.1; used.1];
+    // one row of cells takes what its tallest item needs; a large cell takes what it needs from its two rows together
+    for (p, w) in placed.iter().zip(wanted) {
+        if p.size != Size::Large {
+            heights[p.row] = heights[p.row].max(w.need.min(view).ceil());
+        }
+    }
+    for (p, w) in placed.iter().zip(wanted) {
+        if p.size == Size::Large {
+            let have = heights[p.row] + grid.gap + heights[p.row + 1];
+            let short = (w.need.min(view) - have).max(0.0);
+            heights[p.row] += (short / 2.0).ceil();
+            heights[p.row + 1] += (short / 2.0).ceil();
+        }
+    }
+    let mut tops = Vec::with_capacity(heights.len());
+    let mut y = 0.0;
+    for h in &heights {
+        tops.push(y);
+        y += h + grid.gap;
+    }
+    Plan { grid, placed, used, heights, tops }
+}
+
+/// The plan for a content box of `w` by `h`, whether the room row is wanted, and the sizes the owner wants; `need` says what height the item
+/// `index` needs as a cell of `size` and `w` by `h` (the words and read-outs know).
+pub fn plan_for(w: f32, h: f32, rooms: bool, m: &Metrics, wanted: &[Size], need: &dyn Fn(usize, Size, (f32, f32)) -> f32) -> Plan {
+    let grid = grid(w, h, rooms, m);
+    let wants: Vec<Want> = wanted
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let size = fit(*s, &grid);
+            Want { size, need: need(i, size, grid.cell_of(size)) }
+        })
+        .collect();
+    plan_with(grid, &wants)
 }
 
 impl Plan {
-    /// What the view shows of the next stride past the last whole one: nothing for a plan that holds all its items.
+    /// What the view shows of the next stride past the last whole one: nothing, the cards fade at the edge.
     pub fn peek(&self) -> f32 {
-        if self.max_offset() > 0 { self.grid.peek } else { 0.0 }
+        0.0
+    }
+
+    /// The height of the view the rows scroll in.
+    pub fn view_h(&self) -> f32 {
+        self.grid.bounds().h
+    }
+
+    /// How many rows are whole in the view at `off`.
+    pub fn rows_in_view(&self, off: usize) -> usize {
+        let Some(top) = self.tops.get(off) else { return 0 };
+        (off..self.heights.len()).take_while(|&r| self.tops[r] + self.heights[r] - top <= self.view_h() + 0.01).count()
     }
 
     /// The first stride of the view that shows the item `at` (an index into `placed`) whole and moves the view least from `off`.
     pub fn offset_for(&self, at: usize, off: usize) -> usize {
         let Some(p) = self.placed.get(at) else { return off.min(self.max_offset()) };
-        let (w, h) = p.span();
-        let (first, len, view) = match self.grid.axis {
-            Axis::Horizontal => (p.col, w, self.grid.cols),
-            Axis::Vertical => (p.row, h, self.grid.rows),
-        };
-        let off = if first < off {
-            first
-        } else if first + len > off + view {
-            first + len - view
-        } else {
-            off
-        };
+        let (_, h) = p.span();
+        let last = p.row + h - 1;
+        let mut off = off.min(p.row);
+        while off < p.row && self.tops[last] + self.heights[last] - self.tops[off] > self.view_h() + 0.01 {
+            off += 1;
+        }
         off.min(self.max_offset())
     }
 
-    /// The last first stride the view may have.
+    /// The last first stride the view may have: the first from which every row after it is whole in the view.
     pub fn max_offset(&self) -> usize {
-        match self.grid.axis {
-            Axis::Horizontal => self.used.0.saturating_sub(self.grid.cols),
-            Axis::Vertical => self.used.1.saturating_sub(self.grid.rows),
+        let n = self.heights.len();
+        if n == 0 {
+            return 0;
         }
+        (0..n).find(|&off| self.tops[n - 1] + self.heights[n - 1] - self.tops[off] <= self.view_h() + 0.01).unwrap_or(0)
     }
 
     /// The box of the item `at` in the content box, the view at `off`.
     pub fn rect(&self, at: usize, off: usize) -> Option<Frame> {
         let p = self.placed.get(at)?;
         let (w, h) = p.span();
-        Some(self.grid.rect(p.col, p.row, w, h, off))
+        let top = self.tops.get(off).copied().unwrap_or(0.0);
+        let height = self.tops[p.row + h - 1] + self.heights[p.row + h - 1] - self.tops[p.row];
+        let g = &self.grid;
+        Some(Frame::new(g.origin.0 + p.col as f32 * g.stride().0, g.origin.1 + self.tops[p.row] - top, w as f32 * g.cell.0 + (w as f32 - 1.0) * g.gap, height))
     }
 
     /// The items that are in view at `off`, and the stride on each side of it that peeks in.
     pub fn window(&self, off: usize) -> Vec<usize> {
-        let (lo, hi) = (off.saturating_sub(PEEK), off + self.grid.visible() + PEEK);
+        let (lo, hi) = (off.saturating_sub(PEEK), off + self.rows_in_view(off).max(1) + PEEK);
         (0..self.placed.len())
             .filter(|&i| {
                 let p = &self.placed[i];
-                let (w, h) = p.span();
-                let (first, len) = match self.grid.axis {
-                    Axis::Horizontal => (p.col, w),
-                    Axis::Vertical => (p.row, h),
-                };
-                first < hi && first + len > lo
+                let (_, h) = p.span();
+                p.row < hi && p.row + h > lo
             })
             .collect()
     }
@@ -533,6 +609,7 @@ pub fn tags(look: Look, w: f32, p: &Parts, m: &Metrics, headline: bool, has_area
     }
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,53 +631,198 @@ mod tests {
     #[test]
     fn a_grid_is_whole_pixels_with_equal_gutters_and_the_leftover_split_at_the_ends() {
         let m = Metrics::nominal(1.0);
-        let g = grid(822.0, 209.0, true, &m);
+        let g = grid(822.0, 209.0, false, &m);
         assert_eq!(g.cell.0, g.cell.0.floor());
         assert_eq!(g.cell.1, g.cell.1.floor());
         let used = g.cols as f32 * g.cell.0 + (g.cols as f32 - 1.0) * g.gap;
         assert!((g.origin.0 * 2.0 + used - 822.0).abs() <= 1.0, "{g:?}");
-        assert!(g.heading.is_some() && g.style == Style::Stacked, "{g:?}");
-        assert_eq!(g.axis, Axis::Horizontal, "one row: it scrolls along");
-        let tall = grid(822.0, 437.0, true, &m);
-        assert_eq!((tall.axis, tall.rows >= 2), (Axis::Vertical, true), "{tall:?}");
+        assert_eq!((g.heading, g.style, g.axis), (None, Style::Compact, Axis::Vertical), "{g:?}");
     }
 
+    /// A wide item is two cells and a large four; each is the next size down where it cannot be: one column holds no wide one, and a view too
+    /// low for a large cell's read-outs holds none.
     #[test]
-    fn a_wide_item_is_two_cells_and_a_large_four_and_each_is_the_next_size_down_where_it_cannot_be() {
+    fn each_size_is_the_next_size_down_where_it_cannot_be() {
         let m = Metrics::nominal(1.0);
-        let one_row = grid(822.0, 209.0, true, &m);
-        assert_eq!((fit(Size::Large, &one_row), fit(Size::Wide, &one_row), fit(Size::Small, &one_row)), (Size::Wide, Size::Wide, Size::Small));
-        let one_col = Grid { cols: 1, ..grid(822.0, 437.0, true, &m) };
+        let tall = grid(822.0, 437.0, false, &m);
+        assert_eq!((fit(Size::Large, &tall), fit(Size::Wide, &tall), fit(Size::Small, &tall)), (Size::Large, Size::Wide, Size::Small), "{tall:?}");
+        let low = grid(822.0, 209.0, false, &m);
+        assert_eq!((fit(Size::Large, &low), fit(Size::Wide, &low)), (Size::Wide, Size::Wide), "{low:?}");
+        let one_col = Grid { cols: 1, ..tall };
         assert_eq!((fit(Size::Large, &one_col), fit(Size::Wide, &one_col)), (Size::Small, Size::Small));
-        let p = plan(grid(822.0, 437.0, true, &m), &[Size::Large, Size::Small, Size::Small]);
-        let g = p.grid;
+        let p = plan(tall, &[Size::Large, Size::Small, Size::Small]);
         let r = p.rect(0, 0).unwrap();
-        assert_eq!((r.w, r.h), (2.0 * g.cell.0 + g.gap, 2.0 * g.cell.1 + g.gap));
+        assert_eq!((r.w, r.h), (2.0 * tall.cell.0 + tall.gap, 2.0 * tall.cell.1 + tall.gap));
+        let big = Metrics::nominal(2.0);
+        let (w, h) = content_of(6, 9);
+        let g = grid(w, h, true, &big);
+        assert_eq!(fit(Size::Large, &g), Size::Small, "at 200% text a 6x9 card has one column and no room for a large cell: {g:?}");
     }
 
+    /// Spec 2: at every card size from 6x9 down to 3x3, at both text sizes, the room row shows with at least one whole row of cards under it,
+    /// or the card is too low for both and shows "All" with its cards.
     #[test]
-    fn the_smallest_card_is_a_row_of_compact_cells_and_a_taller_one_has_a_heading() {
-        let m = Metrics::nominal(1.0);
-        let (w, h) = content_of(3, 3);
-        let g = grid(w, h, true, &m);
-        assert_eq!((g.heading, g.style, g.rows), (None, Style::Compact, 1), "{g:?} in {w} by {h}");
-        let (w, h) = content_of(6, 5);
-        let g = grid(w, h, true, &m);
-        assert!(g.heading.is_some(), "{g:?}");
+    fn the_room_row_and_a_whole_row_of_cards_show_at_every_card_size_or_the_row_is_dropped() {
+        let (mut shown, mut dropped) = (0, 0);
+        for scale in [1.0f32, 2.0] {
+            let m = Metrics::nominal(scale);
+            for cols in 3..=6i64 {
+                for rows in 3..=9i64 {
+                    let (w, h) = content_of(cols, rows);
+                    let g = grid(w, h, true, &m);
+                    let tag = format!("scale {scale} card {cols}x{rows}: {g:?}");
+                    let room_fits = h - m.room_row_h() >= m.compact_h();
+                    assert_eq!(g.heading.is_some(), room_fits, "{tag}: the row shows exactly when a whole row of cards fits under it");
+                    if let Some(row) = g.heading {
+                        shown += 1;
+                        assert_eq!(row, m.room_row_h(), "{tag}");
+                        assert!(g.bounds().y >= row, "{tag}: the cards start under the row");
+                    } else {
+                        dropped += 1;
+                    }
+                    let b = g.bounds();
+                    assert!(g.rows >= 1 && b.x >= 0.0 && b.right() <= w && b.bottom() <= h, "{tag}: {b:?} in {w}x{h}");
+                    if h >= m.compact_h() {
+                        assert!(g.cell.1 >= m.compact_h(), "{tag}: a whole row of cards");
+                    }
+                    let p = plan(g, &[Size::Small; 3]);
+                    assert!(p.rows_in_view(0) >= 1, "{tag}: one whole row is in view");
+                }
+            }
+        }
+        assert!(shown > 0 && dropped > 0, "both outcomes are exercised: {shown} shown, {dropped} dropped");
     }
 
-    /// Every card size the editor offers, at both text sizes, with a mixed list: every item is whole inside the box, none overlaps another, the
-    /// gutters are equal, every item can be reached with the keys, and the scroll that shows the one in front shows all of it.
+    /// The cards scroll by whole rows under the room row, a row a little taller where an item needs it: the view holds the rows that fit whole,
+    /// scrolls only as far as an item needs and never past the last row.
+    #[test]
+    fn rows_scroll_whole_and_a_taller_row_takes_what_its_item_needs() {
+        let m = Metrics::nominal(1.0);
+        let (w, h) = content_of(6, 9);
+        let g = grid(w, h, true, &m);
+        assert_eq!(g.rows, 3, "{g:?}");
+        let tall = g.cell.1 + 30.0;
+        let want = |size: Size, need: f32| Want { size, need };
+        let mut wanted = vec![want(Size::Small, 0.0); g.cols];
+        wanted.extend(vec![want(Size::Small, tall); g.cols]);
+        wanted.extend(vec![want(Size::Small, 0.0); 4 * g.cols]);
+        let p = plan_with(g, &wanted);
+        assert_eq!(p.heights[..3], [g.cell.1, tall, g.cell.1], "{:?}", p.heights);
+        assert_eq!(p.tops[2], g.cell.1 + tall + 2.0 * g.gap);
+        let view = p.view_h();
+        for off in 0..=p.max_offset() {
+            let n = p.rows_in_view(off);
+            let end = p.tops[off + n - 1] + p.heights[off + n - 1] - p.tops[off];
+            assert!(n >= 1 && end <= view, "{off}: {n} rows end at {end} in {view}");
+        }
+        let last = p.heights.len() - 1;
+        assert_eq!(p.rows_in_view(p.max_offset()) + p.max_offset(), last + 1, "the last view ends with the last row");
+        // a row far down needs the view moved the least that shows all of it; going back needs only as far as the row
+        let at = p.placed.iter().position(|q| q.row == 5).unwrap();
+        let off = p.offset_for(at, 0);
+        let r = p.rect(at, off).unwrap();
+        assert!(r.y >= p.grid.origin.1 && r.bottom() <= p.grid.origin.1 + view + 0.01, "{r:?}");
+        assert_eq!(p.offset_for(0, off), 0);
+        assert_eq!(p.rect(0, 0).unwrap().y, p.grid.origin.1);
+        // the box of a row under the first, whatever the scroll
+        let second = p.placed.iter().position(|q| q.row == 1).unwrap();
+        assert_eq!(p.rect(second, 1).unwrap().y, p.grid.origin.1);
+        // a point in an item finds it at a scroll, and not above the view
+        let r = p.rect(at, off).unwrap();
+        assert_eq!(p.hit(r.x + 3.0, r.y + 3.0, off), Some(at));
+        assert_eq!(p.hit(r.x + 3.0, p.grid.origin.1 - 5.0, off), None);
+    }
+
+    /// A large item that needs more than its two rows make takes the rest from the two evenly.
+    #[test]
+    fn a_large_item_takes_the_height_it_needs_from_its_two_rows() {
+        let m = Metrics::nominal(1.0);
+        let (w, h) = content_of(6, 9);
+        let g = grid(w, h, true, &m);
+        let need = 2.0 * g.cell.1 + g.gap + 40.0;
+        let p = plan_with(g, &[Want { size: Size::Large, need }, Want::of(Size::Small)]);
+        assert_eq!(p.heights[0] + g.gap + p.heights[1], need);
+        assert_eq!(p.rect(0, 0).unwrap().h, need);
+    }
+
+    /// The grid packs mixed sizes without holes while keeping the order as far as it can: while items follow, no cell is left empty above the
+    /// last row; and an item stands before an earlier one only where the earlier one did not fit.
+    #[test]
+    fn mixed_sizes_pack_without_holes_and_keep_the_order_as_far_as_they_can() {
+        let m = Metrics::nominal(1.0);
+        for (cols, rows) in [(6i64, 9i64), (8, 9), (12, 16), (6, 12)] {
+            let (w, h) = content_of(cols, rows);
+            let g = grid(w, h, true, &m);
+            for n in [4usize, 9, 17] {
+                let mut wanted = mixed(n);
+                wanted.extend([Size::Small; 24]);
+                let p = plan(g, &wanted);
+                let tag = format!("card {cols}x{rows} grid {}x{} with {n}", g.cols, g.rows);
+                let mut taken = std::collections::HashSet::new();
+                for pl in &p.placed {
+                    let (cw, ch) = pl.size.cells();
+                    for c in pl.col..pl.col + cw {
+                        for r in pl.row..pl.row + ch {
+                            taken.insert((c, r));
+                        }
+                    }
+                }
+                for r in 0..p.used.1 - 1 {
+                    for c in 0..g.cols {
+                        assert!(taken.contains(&(c, r)), "{tag}: a hole at {c},{r}");
+                    }
+                }
+                for j in 0..p.placed.len() {
+                    for i in 0..j {
+                        let (a, b) = (p.placed[i], p.placed[j]);
+                        if (b.row, b.col) < (a.row, a.col) {
+                            // `a` at `b`'s place would meet an item before it, or the edge
+                            let (aw, ah) = a.size.cells();
+                            let before: Vec<_> = p.placed[..i].iter().collect();
+                            let meets = b.col + aw > g.cols
+                                || before.iter().any(|o| {
+                                    let (ow, oh) = o.size.cells();
+                                    b.col < o.col + ow && o.col < b.col + aw && b.row < o.row + oh && o.row < b.row + ah
+                                });
+                            assert!(meets, "{tag}: item {j} stands before item {i}, which fits there");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Spec 4: the sizes a kind offers, and the one it has until the person chooses.
+    #[test]
+    fn a_kind_offers_only_the_sizes_it_has_more_to_show_at() {
+        let sizes = |f: Face| f.offers().to_vec();
+        assert_eq!(sizes(Face::Light), Size::ALL);
+        assert_eq!(sizes(Face::Plug), [Size::Small, Size::Wide]);
+        assert_eq!(sizes(Face::Fan), [Size::Small, Size::Wide]);
+        assert_eq!(sizes(Face::Thermostat), Size::ALL);
+        assert_eq!(sizes(Face::Number), Size::ALL);
+        assert_eq!(sizes(Face::Camera), Size::ALL);
+        assert_eq!(sizes(Face::Plain), [Size::Small]);
+        let defaults: Vec<_> = [Face::Light, Face::Plug, Face::Fan, Face::Thermostat, Face::Number, Face::Camera, Face::Plain, Face::Cover, Face::Lock, Face::Media].map(Face::default_size).to_vec();
+        use Size::{Small as S, Wide as W};
+        assert_eq!(defaults, [S, S, S, W, S, W, S, S, S, W]);
+        for f in [Face::Light, Face::Plug, Face::Fan, Face::Thermostat, Face::Number, Face::Camera, Face::Plain, Face::Cover, Face::Lock, Face::Media] {
+            assert!(f.offers().contains(&f.default_size()), "{f:?}");
+        }
+    }
+
+    /// Every card size the editor offers, at both text sizes, with a mixed list: every item is whole inside the box, none overlaps another,
+    /// the gutters are equal, every item can be reached with the keys, and the scroll that shows the one in front shows all of it.
     #[test]
     fn every_card_size_places_a_mixed_list_whole_without_overlap_and_every_item_can_be_reached() {
         for scale in [1.0f32, 2.0] {
             let m = Metrics::nominal(scale);
             for cols in [3i64, 4, 6, 8] {
                 for rows in [3i64, 4, 5, 7, 9, 12, 16] {
-                    for heading in [true, false] {
+                    for rooms in [true, false] {
                         let (w, h) = content_of(cols, rows);
-                        let g = grid(w, h, heading, &m);
-                        let tag = format!("scale {scale} card {cols}x{rows} heading {heading}: {g:?}");
+                        let g = grid(w, h, rooms, &m);
+                        let tag = format!("scale {scale} card {cols}x{rows} rooms {rooms}: {g:?}");
                         assert!(g.cols * g.rows <= MAX_CELLS && g.cols >= 1 && g.rows >= 1, "{tag}");
                         let bounds = g.bounds();
                         assert!(bounds.x >= 0.0 && bounds.y >= g.heading.unwrap_or(0.0) && bounds.right() <= w && bounds.bottom() <= h, "{tag} bounds {bounds:?}");
@@ -609,27 +831,22 @@ mod tests {
                             let wanted = mixed(n);
                             let p = plan(g, &wanted);
                             assert_eq!(p.placed.len(), n, "{tag}");
-                            // whole, inside the box, no two overlapping: cells never cross
                             let mut taken = std::collections::HashSet::new();
                             for (i, pl) in p.placed.iter().enumerate() {
                                 let (cw, ch) = pl.size.cells();
-                                assert!(pl.size.cells().0 <= wanted[i].cells().0 && pl.size.cells().1 <= wanted[i].cells().1, "{tag}: never bigger than asked");
-                                if g.axis == Axis::Vertical {
-                                    assert!(pl.col + cw <= g.cols, "{tag}: {pl:?}");
-                                }
+                                assert!(cw <= wanted[i].cells().0 && ch <= wanted[i].cells().1, "{tag}: never bigger than asked");
+                                assert!(pl.col + cw <= g.cols, "{tag}: {pl:?}");
                                 for c in pl.col..pl.col + cw {
                                     for r in pl.row..pl.row + ch {
                                         assert!(taken.insert((c, r)), "{tag}: cell {c},{r} twice");
                                     }
                                 }
-                                // the stride of the view that holds it shows it whole
                                 let off = p.offset_for(i, 0);
                                 let r = p.rect(i, off).unwrap();
                                 let view = g.bounds();
                                 assert!(r.x >= view.x - 0.01 && r.y >= view.y - 0.01 && r.right() <= view.right() + 0.01 && r.bottom() <= view.bottom() + 0.01, "{tag}: item {i} {r:?} outside {view:?} at {off}");
                                 assert_eq!(r.w, r.w.floor(), "{tag}");
                             }
-                            // reachable: from the first, by the keys, every item is found
                             let mut seen = vec![false; n];
                             let mut stack = if n > 0 { vec![0usize] } else { vec![] };
                             while let Some(i) = stack.pop() {
@@ -643,7 +860,6 @@ mod tests {
                                 }
                             }
                             assert!(seen.iter().all(|s| *s), "{tag}: with {n} items, unreachable {:?}", seen.iter().enumerate().filter(|(_, s)| !**s).map(|(i, _)| i).collect::<Vec<_>>());
-                            // the window never holds more than the layers allow
                             for off in 0..=p.max_offset() {
                                 assert!(p.window(off).len() <= 32, "{tag}");
                             }
@@ -657,7 +873,7 @@ mod tests {
     #[test]
     fn keys_move_to_the_nearest_item_that_way_and_hold_at_the_edge() {
         let m = Metrics::nominal(1.0);
-        let g = Grid { cols: 3, rows: 2, axis: Axis::Vertical, ..grid(822.0, 437.0, true, &m) };
+        let g = Grid { cols: 3, rows: 2, ..grid(822.0, 437.0, false, &m) };
         // a wide one first, then three small ones, then a large one
         let p = plan(g, &[Size::Wide, Size::Small, Size::Small, Size::Small, Size::Large]);
         let at = |i: usize| (p.placed[i].col, p.placed[i].row, p.placed[i].size);
@@ -669,104 +885,6 @@ mod tests {
         assert_eq!(p.step(3, Dir::Up), Some(0));
         assert_eq!(p.step(0, Dir::Up), None);
         assert_eq!(p.step(0, Dir::Left), None);
-    }
-
-    #[test]
-    fn the_view_scrolls_by_whole_strides_and_only_as_far_as_the_item_needs() {
-        let m = Metrics::nominal(1.0);
-        let g = grid(822.0, 209.0, true, &m);
-        assert_eq!(g.axis, Axis::Horizontal);
-        let p = plan(g, &[Size::Small; 12]);
-        assert_eq!(p.max_offset(), 12 - g.cols);
-        assert_eq!(p.offset_for(0, 0), 0);
-        assert_eq!(p.offset_for(g.cols - 1, 0), 0, "the last one in view needs no scroll");
-        assert_eq!(p.offset_for(g.cols, 0), 1, "one past it: one column");
-        assert_eq!(p.offset_for(11, 0), 12 - g.cols);
-        assert_eq!(p.offset_for(2, 5), 2, "back: only as far as it needs");
-        // a window holds the view and a stride on each side
-        let w = p.window(3);
-        assert_eq!((w.first().copied(), w.last().copied()), (Some(2), Some(3 + g.cols)));
-        // a point in an item finds it, at a scroll
-        let r = p.rect(4, 2).unwrap();
-        assert_eq!(p.hit(r.x + 3.0, r.y + 3.0, 2), Some(4));
-        assert_eq!(p.hit(-5.0, 5.0, 2), None);
-    }
-
-    #[test]
-    fn a_taller_text_size_makes_taller_cells_and_never_a_cell_too_low_for_its_words() {
-        for (scale, cols, rows) in [(1.0f32, 6, 5), (2.0, 6, 5), (2.0, 3, 3), (1.0, 3, 3), (2.0, 6, 9)] {
-            let m = Metrics::nominal(scale);
-            let (w, h) = content_of(cols, rows);
-            let g = grid(w, h, true, &m);
-            let need = match g.style {
-                Style::Stacked => m.stacked_h(),
-                Style::Compact => m.compact_h(),
-                Style::Mini => m.mini_h(),
-            };
-            // a card so low that even one line does not fit (a text size too large for it) is the editor's to refuse; every other has room
-            if h >= m.mini_h() {
-                assert!(g.cell.1 >= need, "{scale} {cols}x{rows}: {g:?} needs {need} in {h}");
-            }
-        }
-    }
-
-    /// A card whose items do not all fit keeps room past its last whole stride for a peek of the next one: a tile's worth that is recognised,
-    /// never a sliver, inside the content box and the bleed; the cells stay whole pixels and big enough for their words. A card that holds its
-    /// items has none.
-    #[test]
-    fn a_card_that_scrolls_shows_a_meaningful_peek_of_the_next_stride_and_one_that_does_not_shows_none() {
-        for scale in [1.0f32, 2.0] {
-            let m = Metrics::nominal(scale);
-            for (cols, rows) in [(3i64, 3i64), (4, 4), (6, 5), (6, 9), (8, 7), (12, 16)] {
-                let (w, h) = content_of(cols, rows);
-                for n in [1usize, 3, 7, 12, 30] {
-                    let wanted = mixed(n);
-                    let tag = format!("scale {scale} card {cols}x{rows} with {n} items");
-                    let p = plan_for(w, h, true, &m, &wanted);
-                    let g = p.grid;
-                    assert_eq!(p.placed.len(), n, "{tag}");
-                    assert_eq!((g.cell.0, g.cell.1), (g.cell.0.floor(), g.cell.1.floor()), "{tag}");
-                    if p.max_offset() == 0 {
-                        assert_eq!(p.peek(), 0.0, "{tag}: nothing to scroll to, nothing to peek at");
-                        continue;
-                    }
-                    let along = if g.axis == Axis::Horizontal { g.cell.0 } else { g.cell.1 };
-                    let peek = p.peek();
-                    if peek == 0.0 {
-                        // no room to spare for it: the cells stay as plain as the plain grid makes them
-                        assert_eq!(g, grid(w, h, true, &m), "{tag}");
-                        continue;
-                    }
-                    assert!(peek >= (along * 0.3).floor() && peek <= along, "{tag}: a tile's worth, got {peek} of {along}");
-                    let end = match g.axis {
-                        Axis::Horizontal => g.bounds().right() + g.gap + peek,
-                        Axis::Vertical => g.bounds().bottom() + g.gap + peek,
-                    };
-                    let room = if g.axis == Axis::Horizontal { w } else { h };
-                    assert!(end <= room + BLEED + 0.01, "{tag}: the peek ends at {end}, the box at {room} and the bleed {BLEED}");
-                    let (least_w, least_h) = least(g.style, &m);
-                    assert!(g.cell.0 >= least_w && g.cell.1 >= least_h, "{tag}: {g:?}");
-                }
-            }
-        }
-    }
-
-    /// A card of one row (a large text size in a card that is not tall) scrolls sideways and shows the next item at its right, made but not
-    /// something that can be pressed.
-    #[test]
-    fn a_single_row_card_scrolls_sideways_with_a_peek_to_the_right() {
-        let m = Metrics::nominal(2.0);
-        let (w, h) = content_of(6, 5);
-        let p = plan_for(w, h, true, &m, &mixed(12));
-        assert_eq!(p.grid.axis, Axis::Horizontal, "{:?}", p.grid);
-        assert!(p.peek() > 0.0, "{:?}", p.grid);
-        // the item after the last whole one is in the window, so that it is drawn behind the fade
-        let last = p.grid.cols;
-        assert!(p.window(0).iter().any(|&i| p.placed[i].col == last), "the next column is made");
-        // it is outside the cells that can be pressed
-        let next = p.rect(p.window(0).into_iter().find(|&i| p.placed[i].col == last).unwrap(), 0).unwrap();
-        assert!(next.x >= p.grid.bounds().right(), "{next:?} {:?}", p.grid.bounds());
-        assert_eq!(p.hit(next.x + 2.0, next.y + 2.0, 0), None, "a peek is not pressed");
     }
 
     /// The room and a wrapped name's lead line stand inside the cell and clear of the glyph's drawing, the switch and the name's own lines at
