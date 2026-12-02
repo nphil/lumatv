@@ -296,6 +296,10 @@ fn at_x(x: f32) -> GroupPose {
     GroupPose { x, ..GroupPose::IDENTITY }
 }
 
+/// Groups the scene must have left for a control to give its pill a group of its own. A Home with a full dock leaves 32, and the page
+/// of Settings opened over it needs them for its rows, so below this the pill glides on a timed ease instead of the spring.
+const SPRING_ROOM: usize = 48;
+
 pub struct Segmented {
     layout: Layout,
     labels: Vec<Label>,
@@ -312,7 +316,8 @@ pub struct Segmented {
     /// A row that scrolls: the group that clips and fades, and the one inside it that moves.
     clip: Option<Group>,
     content: Option<Group>,
-    pill_group: Group,
+    /// The group the spring moves the pill with; none when the scene is short of groups (see [`SPRING_ROOM`]).
+    pill_group: Option<Group>,
     pill: GlassLayer,
     pill_w: u32,
     text: Option<TextLayer>,
@@ -343,10 +348,16 @@ impl Segmented {
             (None, None)
         };
         let host = content.as_ref().or(parent);
-        let pill_group = scene.group(host.map(Group::id), at_x(layout.x.first().copied().unwrap_or(0.0))).map_err(other)?;
+        // A pill that changes width is made again under a group of its own, so a row of unequal segments always has one.
+        let unequal = layout.w.windows(2).any(|p| p[0] != p[1]);
+        let pill_group = if unequal || layout.max_scroll() > 0.0 || kit.room().groups > SPRING_ROOM {
+            Some(scene.group(host.map(Group::id), at_x(layout.x.first().copied().unwrap_or(0.0))).map_err(other)?)
+        } else {
+            None
+        };
         let pill_h = dims.pill_h();
         let first_w = layout.w.first().copied().unwrap_or(dims.min_seg).round() as u32;
-        let pill = under(kit, Some(&pill_group), || scene.glass(first_w, pill_h as u32, z + 1, pill_glass(kit, pill_h), Props { visible: false, opacity: 0.0, ..Props::at(at.0, at.1 + dims.inset) }));
+        let pill = under(kit, pill_group.as_ref().or(host), || scene.glass(first_w, pill_h as u32, z + 1, pill_glass(kit, pill_h), Props { visible: false, opacity: 0.0, ..Props::at(at.0, at.1 + dims.inset) }));
         let mut icons = Vec::new();
         for (i, l) in spec.labels.iter().enumerate() {
             icons.push(match l {
@@ -482,45 +493,60 @@ impl Segmented {
             self.pan_to(kit, glide, spring)?;
         }
         if let Some(i) = target {
-            let width = self.layout.w[i].round() as u32;
-            if width != self.pill_w {
-                let h = self.layout.dims.pill_h();
-                let scene = kit.ui.scene.clone();
-                let rest = Props { visible: true, opacity: 1.0, scale: if self.lifted { kit.tokens.focus.button_scale } else { 1.0 }, ..Props::at(self.at.0, self.at.1 + self.layout.dims.inset) };
-                self.pill = under(kit, Some(&self.pill_group), || scene.glass(width, h as u32, self.z + 1, pill_glass(kit, h), rest));
-                self.pill_w = width;
+            if let Some(group) = &self.pill_group {
+                let width = self.layout.w[i].round() as u32;
+                if width != self.pill_w {
+                    let h = self.layout.dims.pill_h();
+                    let scene = kit.ui.scene.clone();
+                    let rest = Props { visible: true, opacity: 1.0, ..self.pill_props(kit) };
+                    self.pill = under(kit, Some(group), || scene.glass(width, h as u32, self.z + 1, pill_glass(kit, h), rest));
+                    self.pill_w = width;
+                }
             }
             let x = self.layout.x[i];
-            if (x - self.pill_x).abs() > 0.01 || was.pill().is_none() {
-                let from = std::mem::replace(&mut self.pill_x, x);
-                self.slide_to(kit, from, glide, spring)?;
-            }
+            let first = was.pill().is_none();
+            let moved = (x - self.pill_x).abs() > 0.01 || first;
+            let from = std::mem::replace(&mut self.pill_x, x);
             let lifted = state.cursor.is_some();
-            if lifted != self.lifted || was.pill().is_none() {
-                self.lifted = lifted;
-                let scale = if lifted && !kit.ui.look.reduced_motion { kit.tokens.focus.button_scale } else { 1.0 };
-                let props = Props::at(self.at.0, self.at.1 + self.layout.dims.inset);
-                let to = Props { scale, ..props };
-                if at_once || was.pill().is_none() { self.pill.set(to) } else { self.pill.animate(to, kit.beat_ms(super::motion::Beat::Focus), Ease::Out) }
+            let lift_changed = lifted != self.lifted || first;
+            self.lifted = lifted;
+            let to = Props { visible: true, opacity: 1.0, ..self.pill_props(kit) };
+            if self.pill_group.is_some() {
+                if moved {
+                    self.slide_to(kit, from, glide, spring)?;
+                }
+                if lift_changed {
+                    if at_once || first { self.pill.set(to) } else { self.pill.animate(to, kit.beat_ms(super::motion::Beat::Focus), Ease::Out) }
+                }
+            } else if moved || lift_changed {
+                if at_once || first { self.pill.set(to) } else { kit.glide(&self.pill, to, super::motion::Beat::Focus) }
             }
         } else if was.pill().is_some() {
-            self.pill.set(Props { visible: false, opacity: 0.0, ..Props::at(self.at.0, self.at.1 + self.layout.dims.inset) });
+            self.pill.set(Props { visible: false, opacity: 0.0, ..self.pill_props(kit) });
         }
         self.draw_labels(kit);
         Ok(())
+    }
+
+    /// Where the pill rests and how big it is: the group carries its x when it has one.
+    fn pill_props(&self, kit: &Kit) -> Props {
+        let x = self.at.0 + if self.pill_group.is_some() { 0.0 } else { self.pill_x };
+        let scale = if self.lifted && !kit.ui.look.reduced_motion { kit.tokens.focus.button_scale } else { 1.0 };
+        Props { scale, ..Props::at(x, self.at.1 + self.layout.dims.inset) }
     }
 
     fn slide_to(&mut self, kit: &mut Kit, from: f32, glide: bool, spring: Settle) -> std::io::Result<()> {
         let other = |e: ui::error::UiError| std::io::Error::other(format!("{e}"));
         let target = self.pill_x;
         if self.slide.is_none() {
+            let Some(group) = &self.pill_group else { return Ok(()) };
             if !glide {
-                self.pill_group.set_pose(at_x(target));
+                group.set_pose(at_x(target));
                 return Ok(());
             }
             let extent = self.layout.content.max(1.0);
             let track = kit.ui.scene.motion(from.clamp(0.0, extent), MotionBounds::range(0.0, extent, Units::Pixels)).map_err(other)?;
-            self.pill_group
+            group
                 .bind(&track, PoseBinding { values: [0.0, extent], from: at_x(0.0), to: at_x(extent), properties: PoseProperties::TRANSLATION })
                 .map_err(other)?;
             self.slide = Some(track);
@@ -790,6 +816,27 @@ mod tests {
         c.set(&mut kit, State { chosen: Some(1), ..State::default() }, false).unwrap();
         h.commit();
         assert!((x_at(&h, 5_000_000_000) - (100.0 + l.x[1])).abs() < 0.5, "a retarget lands on the new segment");
+    }
+
+    #[test]
+    fn with_the_scene_short_of_groups_an_equal_row_takes_none_and_its_pill_still_glides() {
+        let (mut h, mut kit) = testkit::kit(1.0);
+        let scene = kit.ui.scene.clone();
+        let _taken: Vec<_> = (0..kit.room().groups.saturating_sub(SPRING_ROOM - 8)).map(|_| scene.group(None, GroupPose::IDENTITY).expect("a group")).collect();
+        let left = kit.room().groups;
+        let spec = Spec { labels: words(&["one", "two", "three"]), ask: Ask::Equal(480.0), role: TypeRole::Label, dimmed: false };
+        let mut c = Segmented::new(&mut kit, None, (100.0, 50.0), 0, spec).unwrap();
+        assert_eq!(kit.room().groups, left, "no group made");
+        c.set(&mut kit, State { chosen: Some(0), ..State::default() }, true).unwrap();
+        h.commit();
+        c.set(&mut kit, State { chosen: Some(2), ..State::default() }, false).unwrap();
+        h.commit();
+        let pill = c.pill_layer().id();
+        let x_at = |h: &ui::testing::Harness, ns: u64| flatten(&h.all(), 0, ns).iter().find(|l| l.id == pill).map(|l| l.props.x).unwrap();
+        let l = c.layout().clone();
+        let (start, mid, end) = (x_at(&h, 0), x_at(&h, 80_000_000), x_at(&h, 2_000_000_000));
+        assert!(start < mid && mid < end, "it glides: {start} {mid} {end}");
+        assert!((end - (100.0 + l.x[2])).abs() < 0.5, "and lands on the third segment: {end}");
     }
 
     #[test]
