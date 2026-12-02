@@ -2,23 +2,22 @@
 //! page (the back pill of a child page, the title, the subtitle, the chip) and the tab bar. Each is made once for what it shows and
 //! set in place when it moves; layers are made under the surface's root group (the caller wraps the call in `adopting_view`).
 
-use super::layout::{SegGeom, Sizes, seg_geom, tab_height};
+use super::layout::Sizes;
 use super::paint::Paint;
 use super::rows::pill;
-use super::{BACK_ID, BAR_BACK_ID, Geometry, HIDDEN, REGION_HEAD, REGION_TABS, TAB_ID};
+use super::{BACK_ID, BAR_BACK_ID, Geometry, REGION_HEAD, REGION_TABS, TAB_ID};
 use crate::kit::button::faded;
 use crate::kit::focus::Scope;
 use crate::kit::hint::{Hint, HintRow, RowAt, glyph_side};
-use crate::kit::motion::Beat;
 use crate::kit::pane::{Pane, PaneKind};
 use crate::kit::text::{Text, role_style, width_of};
-use crate::kit::{Engine, Kit, icon};
+use crate::kit::segmented::{Spec, State};
+use crate::kit::{Ask, Engine, Kit, Label, Segmented, icon};
 use crate::settings::view::{Bar as BarView, PageView};
 use compositor_protocol::{Props, Rgba};
-use lumatv_tokens::{Radius, TypeRole};
+use lumatv_tokens::TypeRole;
 use ui::components::Align;
-use ui::components::text::{Run, ellipsise, line_height};
-use ui::components::text_layer::{Item, TextLayer};
+use ui::components::text::{ellipsise, line_height};
 use ui::geometry::Frame;
 use ui::lucent::palette::PaletteRole;
 use ui::scene::{ImageLayer, ShapeLayer};
@@ -226,103 +225,54 @@ impl Head {
     }
 }
 
-/// The tab bar: a tray of segments, the chosen one on a plate with the accent's mark under its label, the focused one on the focus
-/// plate, the pointer's cue; every tab is a focusable of its own for the pointer.
+/// The tab bar: the glass slider across the content, the pill on the chosen tab; every tab that shows is a focusable of its own for the
+/// pointer.
 pub struct Tabs {
     pub sig: String,
-    geom: SegGeom,
-    at: (f32, f32),
+    bar: Segmented,
     n: usize,
-    _tray: ShapeLayer,
-    chosen: ShapeLayer,
-    mark: ShapeLayer,
-    focus: ShapeLayer,
-    hover: ShapeLayer,
-    labels: TextLayer,
-    names: Vec<String>,
-    state: (usize, bool, Option<usize>, usize),
+    state: (usize, bool, Option<usize>),
+    registered_at: f32,
 }
 
 impl Tabs {
     #[allow(clippy::too_many_arguments)]
-    pub fn build(kit: &mut Kit, engine: &mut Engine, paint: &Paint, sz: &Sizes, geo: &Geometry, page: &PageView, sig: String, y: f32, z: i32) -> std::io::Result<Tabs> {
-        let width = geo.content.w;
-        let mut g = seg_geom(kit, sz, &page.tabs, TypeRole::Label, Some(width));
-        g.h = tab_height(kit, sz);
-        let share = (width / page.tabs.len().max(1) as f32).floor();
-        g.seg_w = g.seg_w.max(share);
-        g.in_view = if page.tabs.len() as f32 * g.seg_w > width { ((width / g.seg_w).floor() as usize).max(1) } else { page.tabs.len() };
-        let at = (geo.content.x, y);
-        let radius = kit.tokens.radius(Radius::Control);
-        let total = g.total().min(width);
-        let tray = kit.ui.scene.shape(total as u32, g.h as u32, z, pill(paint.tray(), Rgba(0, 0, 0, 0), radius, 0.0), Props::at(at.0, at.1));
-        let (sw, sh) = (g.seg_w - 2.0 * sz.s1, g.h - 2.0 * sz.s1);
-        let r2 = radius - sz.s1;
-        let chosen = kit.ui.scene.shape(sw as u32, sh as u32, z + 1, pill(paint.seg_selected(), Rgba(0, 0, 0, 0), r2, 0.0), HIDDEN);
-        let mark = kit.ui.scene.shape(sz.s7 as u32, sz.s1 as u32, z + 3, pill(paint.accent, Rgba(0, 0, 0, 0), sz.s1 / 2.0, 0.0), HIDDEN);
-        let focus = kit.ui.scene.shape(sw as u32, sh as u32, z + 1, pill(paint.seg_focus(), compositor_protocol::Rgba(0, 0, 0, 0), r2, 0.0), HIDDEN);
-        let hover = kit.ui.scene.shape(sw as u32, sh as u32, z + 1, pill(paint.wash_hover, faded(paint.edge_raised, 0.6), r2, 1.0), HIDDEN);
-        let ty = kit.ty(TypeRole::Label);
-        let top = ((g.h - line_height(ty) - sz.s2 - sz.s1) / 2.0).round();
-        let items: Vec<Item> = page.tabs.iter().enumerate().take(g.in_view).map(|(i, t)| Item::Text(Run { text: t, ty, colour: paint.ink, x: i as f32 * g.seg_w, y: top, w: g.seg_w, align: Align::Centre })).collect();
-        let labels = TextLayer::new(&mut kit.ui, Frame::new(at.0, at.1, total, g.h), z + 2, &items)?;
-        for i in 0..g.in_view {
-            engine.focus.register(crate::kit::focus::Id(TAB_ID + i as u32), Frame::new(at.0 + i as f32 * g.seg_w, at.1, g.seg_w, g.h), REGION_TABS, Scope::BASE);
-        }
-        Ok(Tabs { sig, geom: g, at, n: page.tabs.len(), _tray: tray, chosen, mark, focus, hover, labels, names: page.tabs.clone(), state: (usize::MAX, false, None, 0) })
+    pub fn build(kit: &mut Kit, engine: &mut Engine, _paint: &Paint, _sz: &Sizes, geo: &Geometry, page: &PageView, sig: String, y: f32, z: i32) -> std::io::Result<Tabs> {
+        let spec = Spec { labels: Label::words(&page.tabs), ask: Ask::Equal(geo.content.w), role: TypeRole::Label, dimmed: false };
+        let bar = Segmented::new(kit, None, (geo.content.x, y), z, spec)?;
+        let mut me = Tabs { sig, bar, n: page.tabs.len(), state: (usize::MAX, false, None), registered_at: f32::NAN };
+        me.register(engine);
+        Ok(me)
     }
 
-    /// The chosen tab, whether the bar has the focus (then the chosen tab is the focused one), the tab the pointer's cue is on.
-    #[allow(clippy::too_many_arguments)]
-    pub fn update(&mut self, kit: &mut Kit, engine: &mut Engine, paint: &Paint, sz: &Sizes, tab: usize, focused: bool, hovered: Option<usize>) {
-        let g = self.geom;
-        let anchor = tab.min(self.n.saturating_sub(1));
-        let mut first = self.state.3;
-        if anchor < first {
-            first = anchor;
-        } else if anchor >= first + g.in_view {
-            first = anchor + 1 - g.in_view;
+    /// Every tab that shows takes the pointer over the part of it that shows.
+    fn register(&mut self, engine: &mut Engine) {
+        for i in 0..16 {
+            engine.focus.unregister(crate::kit::focus::Id(TAB_ID + i));
         }
-        if self.state == (tab, focused, hovered, first) {
+        for i in 0..self.n.min(16) {
+            if let Some(frame) = self.bar.segment(i) {
+                engine.focus.register(crate::kit::focus::Id(TAB_ID + i as u32), frame, REGION_TABS, Scope::BASE);
+            }
+        }
+        self.registered_at = self.bar.scroll();
+    }
+
+    /// The chosen tab, whether the bar has the focus (then the pill is the focused one), the tab the pointer's cue is on.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(&mut self, kit: &mut Kit, engine: &mut Engine, _paint: &Paint, _sz: &Sizes, tab: usize, focused: bool, hovered: Option<usize>) {
+        if self.state == (tab, focused, hovered) {
             return;
         }
-        let place = |i: usize| Props::at(self.at.0 + (i - first) as f32 * g.seg_w + sz.s1, self.at.1 + sz.s1);
-        let in_view = |i: usize| i >= first && i < first + g.in_view;
-        let chosen_new = self.state.0 == usize::MAX || first != self.state.3;
-        let focus_new = chosen_new || !self.state.1;
-        let move_plate = |layer: &ui::scene::Layer, to: Props, new: bool| {
-            if new { layer.set(to); } else { kit.glide(layer, to, Beat::Label); }
-        };
-        if in_view(anchor) {
-            move_plate(&self.chosen, place(anchor), chosen_new);
-            let p = place(anchor);
-            move_plate(&self.mark, Props::at(p.x + ((g.seg_w - 2.0 * sz.s1 - sz.s7) / 2.0).round(), self.at.1 + g.h - sz.s1 - sz.s2), chosen_new);
-        } else {
-            self.chosen.set(HIDDEN);
-            self.mark.set(HIDDEN);
+        let tab = tab.min(self.n.saturating_sub(1));
+        let at_once = self.state.0 == usize::MAX;
+        let state = State { chosen: Some(tab), cursor: focused.then_some(tab), hover: hovered.filter(|h| *h != tab) };
+        // A failed layer or track leaves the tab bar as it was.
+        let _ = self.bar.set(kit, state, at_once);
+        if self.bar.scroll() != self.registered_at {
+            self.register(engine);
         }
-        if focused && in_view(anchor) {
-            move_plate(&self.focus, place(anchor), focus_new);
-        } else {
-            self.focus.set(HIDDEN);
-        }
-        match hovered.filter(|h| in_view(*h) && !(focused && *h == anchor)) {
-            Some(h) => self.hover.set(place(h)),
-            None => self.hover.set(HIDDEN),
-        }
-        if first != self.state.3 {
-            let ty = kit.ty(TypeRole::Label);
-            let top = ((g.h - line_height(ty) - sz.s2 - sz.s1) / 2.0).round();
-            let items: Vec<Item> = self.names.iter().enumerate().skip(first).take(g.in_view).map(|(i, t)| Item::Text(Run { text: t, ty, colour: paint.ink, x: (i - first) as f32 * g.seg_w, y: top, w: g.seg_w, align: Align::Centre })).collect();
-            self.labels.draw(&mut kit.ui, &items);
-            for i in 0..16 {
-                engine.focus.unregister(crate::kit::focus::Id(TAB_ID + i));
-            }
-            for i in 0..g.in_view {
-                engine.focus.register(crate::kit::focus::Id(TAB_ID + (first + i) as u32), Frame::new(self.at.0 + i as f32 * g.seg_w, self.at.1, g.seg_w, g.h), REGION_TABS, Scope::BASE);
-            }
-        }
-        self.state = (tab, focused, hovered, first);
+        self.state = (tab, focused, hovered);
     }
 }
 
@@ -332,54 +282,56 @@ mod tests {
     use crate::settings::view::StopView;
     use ui::reference::flatten;
 
-    #[test]
-    fn tab_label_and_mark_have_clearance_at_both_scales() {
-        for scale in [1.0, 2.0] {
-            let (_, kit) = crate::kit::testkit::kit(scale);
-            let sz = Sizes::of(&kit);
-            let height = tab_height(&kit, &sz);
-            let line = line_height(kit.ty(TypeRole::Label));
-            let top = ((height - line - sz.s2 - sz.s1) / 2.0).round();
-            let mark_top = height - sz.s1 - sz.s2;
-            assert!(top >= sz.s1);
-            assert!(mark_top - (top + line) >= sz.s1);
-            assert!(mark_top + sz.s1 <= height - sz.s1);
+    fn page(tabs: &[&str]) -> PageView {
+        PageView {
+            id: "page".into(), title: String::new(), subtitle: String::new(), back: None, chip: None,
+            tabs: tabs.iter().map(|t| (*t).into()).collect(), tab: 0, rows: vec![], stop: StopView::Tabs,
+            seg: 0, active: true, figure: None,
         }
     }
 
     #[test]
-    fn tab_plates_land_on_new_pages_and_animate_within_a_page() {
+    fn the_tab_pill_is_the_only_mark_it_lands_on_new_pages_and_slides_within_a_page() {
         for scale in [1.0, 2.0] {
             let (mut h, mut kit) = crate::kit::testkit::kit(scale);
             let mut engine = Engine::new(&kit).unwrap();
             let sz = Sizes::of(&kit);
             let geo = Geometry::of(&kit, &sz);
             let paint = Paint::of(&kit);
-            let page = PageView {
-                id: "page".into(), title: String::new(), subtitle: String::new(), back: None, chip: None,
-                tabs: vec!["one".into(), "two".into()], tab: 0, rows: vec![], stop: StopView::Tabs,
-                seg: 0, active: true, figure: None,
-            };
+            let page = page(&["one", "two"]);
             for _ in 0..2 {
                 let mut tabs = Tabs::build(&mut kit, &mut engine, &paint, &sz, &geo, &page, String::new(), geo.content.y, 0).unwrap();
-                let ids = [tabs.chosen.id(), tabs.mark.id(), tabs.focus.id()];
+                let pill = tabs.bar.pill_layer().id();
                 tabs.update(&mut kit, &mut engine, &paint, &sz, 0, true, None);
                 h.commit();
                 let initial = flatten(&h.all(), 0, 0);
-                for id in ids {
-                    let plate = initial.iter().find(|layer| layer.id == id).unwrap();
-                    assert!(plate.shown() && plate.props.x >= geo.content.x && plate.props.y >= geo.content.y);
-                }
+                let at = initial.iter().find(|layer| layer.id == pill).unwrap();
+                assert!(at.shown() && at.props.x >= geo.content.x && at.props.y >= geo.content.y, "{scale}x: the pill is inside the tray");
                 tabs.update(&mut kit, &mut engine, &paint, &sz, 1, true, None);
                 h.commit();
-                let at_start = flatten(&h.all(), 0, 0);
-                let in_flight = flatten(&h.all(), 0, 50_000_000);
-                for id in ids {
-                    let start = at_start.iter().find(|layer| layer.id == id).unwrap().props.x;
-                    let later = in_flight.iter().find(|layer| layer.id == id).unwrap().props.x;
-                    assert!(later > start, "the plate moves within the page");
-                }
+                let start = flatten(&h.all(), 0, 0).iter().find(|layer| layer.id == pill).unwrap().props.x;
+                let later = flatten(&h.all(), 0, 50_000_000).iter().find(|layer| layer.id == pill).unwrap().props.x;
+                assert!(later > start, "{scale}x: the pill moves within the page");
             }
         }
+    }
+
+    #[test]
+    fn a_tab_bar_wider_than_the_content_scrolls_to_the_chosen_tab_and_the_pointer_follows_what_shows() {
+        let (mut h, mut kit) = crate::kit::testkit::kit(2.0);
+        let mut engine = Engine::new(&kit).unwrap();
+        let sz = Sizes::of(&kit);
+        let geo = Geometry::of(&kit, &sz);
+        let paint = Paint::of(&kit);
+        let names = ["Connection", "Room", "Doorbell", "Presence", "Alerts", "Other things", "And more tabs", "Last"];
+        let page = page(&names);
+        let mut tabs = Tabs::build(&mut kit, &mut engine, &paint, &sz, &geo, &page, String::new(), geo.content.y, 0).unwrap();
+        tabs.update(&mut kit, &mut engine, &paint, &sz, 7, true, None);
+        h.commit();
+        assert!(tabs.bar.scroll() > 0.0, "the bar scrolls to the last tab");
+        let frame = tabs.bar.segment(7).expect("the chosen tab shows");
+        assert_eq!(frame.w, tabs.bar.layout().w[7], "whole");
+        let hit = engine.focus.hit(frame.x + frame.w / 2.0, frame.y + frame.h / 2.0);
+        assert_eq!(hit, Some(crate::kit::focus::Id(TAB_ID + 7)));
     }
 }

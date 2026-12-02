@@ -3,7 +3,8 @@
 //! `PageList` (whole rows, the earliest first row that still leaves the focused row whole). Pure but for the font measure, which the
 //! kit's fonts give, so it is tested with the test kit and no GL.
 
-use crate::kit::Kit;
+use crate::kit::segmented;
+use crate::kit::{Kit, Label};
 use crate::settings::row::{Kind, Nest, Row};
 use lumatv_tokens::TypeRole;
 use ui::components::text::{ellipsise, line_height, wrap_to};
@@ -60,30 +61,6 @@ impl Sizes {
     }
 }
 
-/// A segmented control: the width of a segment, how many, how many show.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SegGeom {
-    pub seg_w: f32,
-    pub n: usize,
-    pub h: f32,
-    pub in_view: usize,
-}
-
-impl SegGeom {
-    pub fn total(&self) -> f32 {
-        if self.in_view < self.n { self.in_view as f32 * self.seg_w } else { self.n as f32 * self.seg_w }
-    }
-
-    /// Which segment is at `x` from the control's left edge, given the first one in view.
-    pub fn at(&self, x: f32, first: usize) -> Option<usize> {
-        if x < 0.0 {
-            return None;
-        }
-        let i = first + (x / self.seg_w) as usize;
-        (i < self.n && i < first + self.in_view).then_some(i)
-    }
-}
-
 /// A row of cards: the grid.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CardsGeom {
@@ -110,7 +87,8 @@ pub struct RowGeom {
     pub trail_w: f32,
     pub value: String,
     pub value_w: f32,
-    pub seg: Option<SegGeom>,
+    /// A segmented row's control: equal segments for its words, or a hug row that scrolls when they do not fit.
+    pub seg: Option<segmented::Layout>,
     pub cards: Option<CardsGeom>,
     pub chip_w: f32,
 }
@@ -129,23 +107,6 @@ fn text_w(kit: &mut Kit, text: &str, role: TypeRole) -> f32 {
     kit.ui.fonts.measure(text, ty).width.ceil()
 }
 
-/// The control of a segmented row or a tab bar of `options`, each segment as wide as the widest label plus the pill's air at both
-/// sides and never narrower than a target.
-pub fn seg_geom(kit: &mut Kit, sz: &Sizes, options: &[String], role: TypeRole, fit: Option<f32>) -> SegGeom {
-    let widest = options.iter().map(|o| text_w(kit, o, role)).fold(0.0, f32::max);
-    let seg_w = sz.target.max(widest + 2.0 * sz.s4 + 2.0 * sz.s1);
-    let n = options.len();
-    let in_view = match fit {
-        Some(f) if n as f32 * seg_w > f => ((f / seg_w).floor() as usize).max(1),
-        _ => n,
-    };
-    // The accent mark sits at a fixed distance above the chip's bottom edge while the label's line grows with the text scale, so the chip
-    // grows by the line's growth and the mark keeps its 100% gap below the label.
-    let line = line_height(kit.ty(role));
-    let h = sz.target + (line - line / kit.text_scale.max(1.0)).round();
-    SegGeom { seg_w, n, h, in_view }
-}
-
 /// The width a card's name has beside its glyph and its check mark.
 pub fn card_text_w(sz: &Sizes, card_w: f32, glyph: bool) -> f32 {
     let side = (sz.target * 0.5).round();
@@ -154,9 +115,9 @@ pub fn card_text_w(sz: &Sizes, card_w: f32, glyph: bool) -> f32 {
     (card_w - tx - sz.s5 - check_side - sz.s2).max(40.0)
 }
 
-/// The tab label and its selected mark need separate vertical space at every text scale.
-pub fn tab_height(kit: &Kit, sz: &Sizes) -> f32 {
-    sz.target.max(line_height(kit.ty(TypeRole::Label)) + 2.0 * sz.s2 + 2.0 * sz.s1).ceil()
+/// The height of the tab bar: the slider's tray.
+pub fn tab_height(kit: &Kit, _sz: &Sizes) -> f32 {
+    crate::kit::segmented::height(kit, TypeRole::Label)
 }
 
 /// Measures `row` laid out `w` wide (a page's row, a rail's row).
@@ -237,9 +198,11 @@ pub fn measure_row_with(kit: &mut Kit, row: &Row, w: f32, reserve: f32) -> RowGe
     let (trail_w, trail_gap) = match row.kind {
         Kind::Toggle => (sz.toggle().0, 0.0),
         Kind::Seg => {
-            let s = seg_geom(kit, &sz, &row.options, TypeRole::Caption, Some((w - g.text_x - sz.s6 - 3.0 * sz.target).max(2.0 * sz.target)));
+            let room = (w - g.text_x - sz.s6 - 3.0 * sz.target).max(2.0 * sz.target);
+            let s = segmented::fit(kit, &Label::words(&row.options), TypeRole::Caption, room);
+            let width = s.tray;
             g.seg = Some(s);
-            (s.total(), 0.0)
+            (width, 0.0)
         }
         Kind::Slider => {
             let value = row.value_text.clone().unwrap_or_else(|| format!("{}{}", row.num.round() as i64, row.unit));
@@ -298,7 +261,7 @@ pub fn measure_row_with(kit: &mut Kit, row: &Row, w: f32, reserve: f32) -> RowGe
     let base = if detail_lines == 0 { sz.row } else { sz.row + sz.s2 };
     // the control is as tall as a target, so a row with a tall one (a tray of segments) is at least that and its air
     let control = match row.kind {
-        Kind::Seg => g.seg.map_or(sz.target, |s| s.h) + sz.s4,
+        Kind::Seg => g.seg.as_ref().map_or(sz.target, |s| s.dims.height) + sz.s4,
         Kind::Slider => sz.target + sz.s4,
         _ => 0.0,
     };
@@ -433,16 +396,16 @@ mod tests {
     }
 
     #[test]
-    fn a_segmented_row_keeps_its_options_whole_and_scrolls_by_segments_when_they_do_not_fit() {
+    fn a_segmented_row_takes_what_its_words_need_and_hugs_its_room_with_a_scroll_when_they_need_more() {
         let (_h, mut kit) = testkit::kit(1.0);
         let r = Row::seg("s", &["Auto", "Off", "Minimum", "Medium", "Maximum"]).icon("leaf").label("Energy saving");
         let g = measure_row(&mut kit, &r, 1272.0);
         let s = g.seg.unwrap();
-        assert!(s.seg_w >= 64.0 && s.in_view == 5, "{s:?}");
-        assert_eq!(s.at(s.seg_w * 1.5, 0), Some(1));
-        assert_eq!(s.at(-1.0, 0), None);
-        let narrow = measure_row(&mut kit, &r, 700.0);
-        assert!(narrow.seg.unwrap().in_view < 5, "too many for the room: some scroll in");
+        assert!(!s.hug && s.w.iter().all(|w| *w >= 64.0) && s.max_scroll() == 0.0, "{s:?}");
+        assert_eq!(g.trail_w, s.tray, "the control is the row's trailing width");
+        let narrow = measure_row(&mut kit, &r, 700.0).seg.unwrap();
+        assert!(narrow.hug && narrow.max_scroll() > 0.0, "too many for the room: the row scrolls");
+        assert_eq!(narrow.at(1.0, 0.0), Some(0));
     }
 
     #[test]

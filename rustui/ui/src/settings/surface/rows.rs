@@ -9,14 +9,15 @@
 pub(crate) mod thumbnails;
 
 
-use super::layout::{RowGeom, SegGeom, Sizes};
+use super::layout::{RowGeom, Sizes};
 use super::paint::{Paint, tile_pixels};
 use crate::kit::button::faded;
 use crate::kit::focus::{Id, Region, Scope};
 use crate::kit::glyph;
 use crate::kit::mend::Mend;
 use crate::kit::motion::Beat;
-use crate::kit::{Engine, Kit, Lifted, icon};
+use crate::kit::segmented::{Spec, State};
+use crate::kit::{Engine, Kit, Label, Lifted, Segmented, icon};
 use crate::settings::row::{Face, Kind, Nest, Row, Tone};
 use compositor_protocol::{Edges, Fill, GroupPose, Props, Rect, Rgba, Shape};
 use lumatv_tokens::{Radius, TypeRole};
@@ -106,7 +107,7 @@ pub struct CardArt {
 enum Trailing {
     None,
     Toggle { track: ShapeLayer, thumb: ShapeLayer, tick: Option<ImageLayer>, at: (f32, f32), on: Option<bool> },
-    Seg { chosen: ShapeLayer, mark: ShapeLayer, focus: ShapeLayer, geom: SegGeom, at: (f32, f32), index: Option<usize>, cursor: Option<usize>, first: usize },
+    Seg(Segmented),
     Slider { fill: ShapeLayer, thumb: Option<ShapeLayer>, mark: Option<ShapeLayer>, at: (f32, f32), w: f32, thumb_d: f32, shown: Option<(f32, Option<f32>, Option<String>)>, placed: Option<(f32, f32, f32)> },
     Cards(Vec<CardArt>),
 }
@@ -676,20 +677,12 @@ impl RowArt {
                 self.trailing = Trailing::Toggle { track, thumb, tick, at, on: None };
             }
             Kind::Seg => {
-                let s = geom.seg.expect("a segmented row has its segments measured");
-                let total = s.total();
-                let at = (right - total, mid(&rect, s.h));
-                let radius = env.kit.tokens.radius(Radius::Control);
-                let tray = make_shape(env, total, s.h, z + 3, pill(paint.tray(), CLEAR, radius, 0.0), Props::at(at.0, at.1));
-                let (sw, sh) = (s.seg_w - 2.0 * sz.s1, s.h - 2.0 * sz.s1);
-                let r2 = radius - sz.s1;
-                let chosen = make_shape(env, sw, sh, z + 4, pill(paint.seg_selected(), CLEAR, r2, 0.0), HIDDEN);
-                let focus = make_shape(env, sw, sh, z + 4, pill(paint.seg_focus(), CLEAR, r2, 0.0), HIDDEN);
-                let mark = make_shape(env, sz.s7, sz.s1, z + 6, pill(paint.accent, CLEAR, sz.s1 / 2.0, 0.0), HIDDEN);
-                self.control = Some(Frame::new(at.0 - rect.x, at.1 - rect.y, total, s.h));
-                self._plate = Some(tray);
-                self.trailing = Trailing::Seg { chosen, mark, focus, geom: s, at, index: None, cursor: None, first: 0 };
-                self.draw_seg_labels(env, row, 0)?;
+                let s = geom.seg.as_ref().expect("a segmented row has its segments measured");
+                let at = (right - s.tray, mid(&rect, s.dims.height));
+                let spec = Spec { labels: Label::words(&row.options), ask: s.ask(), role: TypeRole::Caption, dimmed: !(row.enabled || row.info) };
+                let bar = Segmented::new(env.kit, Some(env.scroll), at, z + 3, spec)?;
+                self.control = Some(bar.frame().moved(-rect.x, -rect.y));
+                self.trailing = Trailing::Seg(bar);
             }
             Kind::Slider => {
                 let w = sz.target * 5.0;
@@ -808,26 +801,6 @@ impl RowArt {
         Ok(())
     }
 
-    /// The labels of a segmented tray from the first segment in view.
-    fn draw_seg_labels(&mut self, env: &mut Env, row: &Row, first: usize) -> std::io::Result<()> {
-        let Trailing::Seg { geom, .. } = &self.trailing else { return Ok(()) };
-        let s = *geom;
-        let tc = env.kit.ty(TypeRole::Caption);
-        let lc = line_height(tc);
-        let top = ((self.rect.h - lc) / 2.0).round();
-        let ink = env.paint.dim(env.paint.ink, row.enabled || row.info);
-        let items: Vec<Item> = row.options.iter().enumerate().skip(first).take(s.in_view).map(|(i, o)| Item::Text(Run { text: o, ty: tc, colour: ink, x: (i - first) as f32 * s.seg_w, y: top, w: s.seg_w, align: Align::Centre })).collect();
-        let left = self.rect.w - env.sz.s6 - s.total();
-        match &mut self.trail_text {
-            Some(layer) => layer.draw(&mut env.kit.ui, &items),
-            None => {
-                let frame = Frame::new(self.rect.x + left, self.rect.y, s.total(), self.rect.h);
-                self.trail_text = Some(make_text(env, frame, env.z + 5, &items)?);
-            }
-        }
-        Ok(())
-    }
-
     fn build_cards(&mut self, env: &mut Env, row: &Row) -> std::io::Result<()> {
         let g = self.geom.cards.expect("a row of cards is measured");
         let sz = env.sz;
@@ -940,7 +913,6 @@ impl RowArt {
             self.paint_mark(env, moment.focused);
         }
         let rect = self.rect;
-        let mut relabel: Option<usize> = None;
         match &mut self.trailing {
             Trailing::Toggle { track, thumb, tick, at, on } => {
                 let want = row.on;
@@ -959,61 +931,11 @@ impl RowArt {
                     *on = Some(want);
                 }
             }
-            Trailing::Seg { chosen, mark, focus, geom, at, index, cursor, first } => {
-                let want_idx = row.index;
-                let want_cursor = if moment.focused { moment.seg } else { None };
-                let anchor = want_cursor.or(want_idx).unwrap_or(0);
-                let mut new_first = *first;
-                if anchor < new_first {
-                    new_first = anchor;
-                } else if anchor >= new_first + geom.in_view {
-                    new_first = anchor + 1 - geom.in_view;
-                }
-                let in_view = |i: usize| i >= new_first && i < new_first + geom.in_view;
-                let place = |i: usize| Props::at(at.0 + (i - new_first) as f32 * geom.seg_w + sz.s1, at.1 + sz.s1);
-                // The chip under the cursor lifts with the theme's focus scale and a rise; the chosen chip lifts the same way when the cursor is on it.
-                let lifted = |i: usize| Props { scale: env.kit.tokens.focus.button_scale, ..Props::at(place(i).x, place(i).y - sz.s1) };
-                let on_cursor = want_cursor == want_idx && want_cursor.is_some();
-                // A hidden plate has no meaningful geometry to animate from.
-                let had_index = index.is_some_and(|i| i >= *first && i < *first + geom.in_view);
-                // The cursor plate hides while the cursor is on the chosen chip (the chosen plate lifts instead), so a cursor there
-                // left no plate to glide from: it starts from that chip's lifted place, the real neighbour, never the hidden parking spot.
-                let was_cursor = cursor.filter(|i| *i >= *first && *i < *first + geom.in_view);
-                let had_cursor = was_cursor.is_some_and(|i| *index != Some(i));
-                let left_chosen = was_cursor.filter(|i| *index == Some(*i));
-                match want_idx.filter(|i| in_view(*i)) {
-                    Some(i) => {
-                        let c = if on_cursor { lifted(i) } else { place(i) };
-                        if at_once || !had_index || new_first != *first { chosen.set(c); } else { beat(env.kit, chosen, c); }
-                        let to = Props::at(c.x + ((geom.seg_w - 2.0 * sz.s1 - sz.s7) / 2.0).round(), at.1 + geom.h - sz.s1 - sz.s2 - if on_cursor { sz.s1 } else { 0.0 });
-                        if at_once || !had_index || new_first != *first { mark.set(to); } else { beat(env.kit, mark, to); }
-                    }
-                    None => {
-                        chosen.set(HIDDEN);
-                        mark.set(HIDDEN);
-                    }
-                }
-                match want_cursor.filter(|i| in_view(*i) && !on_cursor) {
-                    Some(i) => {
-                        if at_once || new_first != *first {
-                            focus.set(lifted(i));
-                        } else if had_cursor {
-                            beat(env.kit, focus, lifted(i));
-                        } else if let Some(from) = left_chosen {
-                            focus.set(lifted(from));
-                            beat(env.kit, focus, lifted(i));
-                        } else {
-                            focus.set(lifted(i));
-                        }
-                    }
-                    None => focus.set(HIDDEN),
-                }
-                if new_first != *first {
-                    relabel = Some(new_first);
-                }
-                *index = want_idx;
-                *cursor = want_cursor;
-                *first = new_first;
+            Trailing::Seg(bar) => {
+                bar.set_dimmed(env.kit, !(row.enabled || row.info));
+                let state = State { chosen: row.index, cursor: if moment.focused { moment.seg } else { None }, hover: None };
+                // A failed layer or track leaves the control as it was.
+                let _ = bar.set(env.kit, state, at_once);
             }
             Trailing::Slider { fill, thumb, mark, at, w, thumb_d, shown, placed } => {
                 let frac_of = |v: f64| if row.max > row.min { (((v - row.min) / (row.max - row.min)) as f32).clamp(0.0, 1.0) } else { 0.0 };
@@ -1074,9 +996,6 @@ impl RowArt {
             }
             Trailing::None => {}
         }
-        if let Some(first) = relabel {
-            let _ = self.draw_seg_labels(env, row, first);
-        }
         self.moment = moment;
         self.last = row.clone();
     }
@@ -1107,7 +1026,7 @@ impl RowArt {
 
     pub fn segment_at(&self, x: f32) -> Option<usize> {
         match &self.trailing {
-            Trailing::Seg { geom, first, .. } => geom.at(x, *first),
+            Trailing::Seg(bar) => bar.at(x),
             _ => None,
         }
     }
@@ -1222,82 +1141,82 @@ mod tests {
     use super::*;
     use ui::reference::flatten;
 
-    #[test]
-    fn segment_plates_start_at_their_row_and_move_between_options() {
-        for scale in [1.0, 2.0] {
-            let (mut h, mut kit) = crate::kit::testkit::kit(scale);
-            let mut engine = Engine::new(&kit).unwrap();
-            let sz = Sizes::of(&kit);
-            let paint = Paint::of(&kit);
-            let scroll = kit.ui.scene.group(None, GroupPose { x: 500.0, y: 300.0, ..GroupPose::IDENTITY }).unwrap();
-            let mut row = Row::seg("row", &["one", "two", "three"]).index(Some(0));
-            let geom = super::super::layout::measure_row(&mut kit, &row, 900.0);
-            let mut env = Env { kit: &mut kit, engine: &mut engine, paint, sz, scroll: &scroll, z: 0, region: Region(2), scope: Scope::BASE, origin: (500.0, 300.0) };
-            let mut art = RowArt::build(&mut env, &row, geom, 120.0, 900.0, Id(10), true).unwrap();
-            let ids = match &art.trailing {
-                Trailing::Seg { chosen, mark, focus, .. } => [chosen.id(), mark.id(), focus.id()],
-                _ => unreachable!(),
-            };
-            // The cursor sits off the chosen chip so that all three plates show (on the chosen chip the cursor plate hides).
-            art.update(&mut env, &row, Moment { focused: true, hovered: false, seg: Some(1) }, false);
-            h.commit();
-            let initial = flatten(&h.all(), 0, 0);
-            for id in ids {
-                let plate = initial.iter().find(|layer| layer.id == id).unwrap();
-                assert!(plate.shown() && plate.props.x > 500.0 && plate.props.y >= 420.0 - sz.s1);
-            }
-            row.index = Some(1);
-            art.update(&mut env, &row, Moment { focused: true, hovered: false, seg: Some(2) }, false);
-            h.commit();
-            let start = flatten(&h.all(), 0, 0);
-            let later = flatten(&h.all(), 0, 50_000_000);
-            for id in ids {
-                let x = start.iter().find(|layer| layer.id == id).unwrap().props.x;
-                let next = later.iter().find(|layer| layer.id == id).unwrap().props.x;
-                assert!(next > x, "the plate moves within the row");
-            }
+    fn seg_env<'a>(kit: &'a mut Kit, engine: &'a mut Engine, scroll: &'a Group, origin: (f32, f32)) -> Env<'a> {
+        let (sz, paint) = (Sizes::of(kit), Paint::of(kit));
+        Env { kit, engine, paint, sz, scroll, z: 0, region: Region(2), scope: Scope::BASE, origin }
+    }
+
+    fn pill_of(art: &RowArt) -> (compositor_protocol::LayerId, f32) {
+        match &art.trailing {
+            Trailing::Seg(bar) => (bar.pill_layer().id(), bar.layout().w[0]),
+            _ => unreachable!(),
         }
     }
 
-    /// Settings > Ambient light > Mode: Right from the chosen chip (the cursor plate was hidden under it) must spring from that chip,
-    /// not from the hidden plate's parking spot at the row's origin; every frame the plate is drawn on stays between the two chips.
     #[test]
-    fn cursor_leaving_the_chosen_chip_springs_from_it_not_from_the_row_origin() {
+    fn a_segmented_row_marks_its_choice_with_the_pill_alone_and_slides_it_with_the_cursor() {
         for scale in [1.0, 2.0] {
             let (mut h, mut kit) = crate::kit::testkit::kit(scale);
             let mut engine = Engine::new(&kit).unwrap();
-            let sz = Sizes::of(&kit);
-            let paint = Paint::of(&kit);
+            let scroll = kit.ui.scene.group(None, GroupPose { x: 500.0, y: 300.0, ..GroupPose::IDENTITY }).unwrap();
+            let mut row = Row::seg("row", &["one", "two", "three"]).index(Some(0));
+            let geom = super::super::layout::measure_row(&mut kit, &row, 900.0);
+            let mut env = seg_env(&mut kit, &mut engine, &scroll, (500.0, 300.0));
+            let mut art = RowArt::build(&mut env, &row, geom, 120.0, 900.0, Id(10), true).unwrap();
+            let (pill, _) = pill_of(&art);
+            let control = art.control.unwrap();
+            art.update(&mut env, &row, Moment { focused: false, hovered: false, seg: None }, true);
+            h.commit();
+            let rest = flatten(&h.all(), 0, 0);
+            let at = rest.iter().find(|l| l.id == pill).unwrap();
+            assert!(at.shown() && at.props.scale == 1.0, "{scale}x: the pill marks the choice at rest, unlifted");
+            assert!(at.props.x > 500.0 + control.x && at.props.y >= 420.0, "{scale}x: and sits in its row");
+            row.index = Some(1);
+            art.update(&mut env, &row, Moment { focused: true, hovered: false, seg: Some(2) }, false);
+            h.commit();
+            let start = flatten(&h.all(), 0, 0).iter().find(|l| l.id == pill).unwrap().props.x;
+            let later = flatten(&h.all(), 0, 50_000_000).iter().find(|l| l.id == pill).unwrap().props.x;
+            assert!(later > start, "{scale}x: the pill moves within the row");
+            let end = flatten(&h.all(), 0, 2_000_000_000);
+            let end = end.iter().find(|l| l.id == pill).unwrap();
+            assert_eq!(end.props.scale, env.kit.tokens.focus.button_scale, "{scale}x: the cursor lifts it, on the segment it is on");
+        }
+    }
+
+    /// Settings > Ambient light > Mode: Right from the chosen segment moves the pill from there to the next one and no frame draws it outside
+    /// the two.
+    #[test]
+    fn the_cursor_leaving_the_chosen_segment_slides_the_pill_between_the_two() {
+        for scale in [1.0, 2.0] {
+            let (mut h, mut kit) = crate::kit::testkit::kit(scale);
+            let mut engine = Engine::new(&kit).unwrap();
             let scroll = kit.ui.scene.group(None, GroupPose { x: 500.0, y: 300.0, ..GroupPose::IDENTITY }).unwrap();
             let row = Row::seg("row", &["Picture", "Colour"]).index(Some(0));
             let geom = super::super::layout::measure_row(&mut kit, &row, 900.0);
-            let seg_w = geom.seg.unwrap().seg_w;
-            assert!(geom.seg.unwrap().in_view >= 2, "{scale}x: both chips are in view, so the row does not scroll");
-            let mut env = Env { kit: &mut kit, engine: &mut engine, paint, sz, scroll: &scroll, z: 0, region: Region(2), scope: Scope::BASE, origin: (500.0, 300.0) };
+            assert!(!geom.seg.as_ref().unwrap().hug, "{scale}x: both fit, so the row does not scroll");
+            let mut env = seg_env(&mut kit, &mut engine, &scroll, (500.0, 300.0));
             let mut art = RowArt::build(&mut env, &row, geom, 120.0, 900.0, Id(10), true).unwrap();
-            let focus_id = match &art.trailing { Trailing::Seg { focus, .. } => focus.id(), _ => unreachable!() };
+            let (pill, seg_w) = pill_of(&art);
             let moment = |seg| Moment { focused: true, hovered: false, seg: Some(seg) };
-            // the rest position of the cursor plate on the second chip, set at once; the first chip is one chip width to the left
             art.update(&mut env, &row, moment(1), true);
             h.commit();
-            let to = flatten(&h.all(), 0, 0).iter().find(|l| l.id == focus_id).unwrap().props.x;
+            let to = flatten(&h.all(), 0, 0).iter().find(|l| l.id == pill).unwrap().props.x;
             let from = to - seg_w;
-            // the cursor on the chosen chip hides the cursor plate; Right moves it to the second chip
             art.update(&mut env, &row, moment(0), true);
             h.commit();
             art.update(&mut env, &row, moment(1), false);
             h.commit();
             for ns in [0, 10_000_000, 40_000_000, 80_000_000, 2_000_000_000] {
                 let layers = flatten(&h.all(), 0, ns);
-                let plate = layers.iter().find(|l| l.id == focus_id).unwrap();
-                assert!(plate.shown(), "{scale}x at {ns} ns: the plate is drawn on every consumed frame");
-                assert!(plate.props.x >= from - 0.5 && plate.props.x <= to + 0.5, "{scale}x at {ns} ns: x {} is between {from} and {to}", plate.props.x);
-                assert!(plate.props.y > 300.0, "{scale}x at {ns} ns: y {} is on the row", plate.props.y);
+                let at = layers.iter().find(|l| l.id == pill).unwrap();
+                assert!(at.shown(), "{scale}x at {ns} ns: the pill is drawn on every consumed frame");
+                assert!(at.props.x >= from - 0.5 && at.props.x <= to + 0.5, "{scale}x at {ns} ns: x {} is between {from} and {to}", at.props.x);
+                assert!(at.props.y > 300.0, "{scale}x at {ns} ns: y {} is on the row", at.props.y);
             }
-            let start = flatten(&h.all(), 0, 0).iter().find(|l| l.id == focus_id).unwrap().props.x;
-            assert!((start - from).abs() < 0.5, "{scale}x: the plate starts on the chosen chip ({start} vs {from})");
-            let end = flatten(&h.all(), 0, 2_000_000_000).iter().find(|l| l.id == focus_id).unwrap().props.x;
-            assert!((end - to).abs() < 0.5, "{scale}x: the plate arrives on the second chip ({end} vs {to})");
+            let start = flatten(&h.all(), 0, 0).iter().find(|l| l.id == pill).unwrap().props.x;
+            assert!((start - from).abs() < 0.5, "{scale}x: the pill starts on the chosen segment ({start} vs {from})");
+            let end = flatten(&h.all(), 0, 2_000_000_000).iter().find(|l| l.id == pill).unwrap().props.x;
+            assert!((end - to).abs() < 0.5, "{scale}x: and arrives on the second ({end} vs {to})");
         }
     }
 
@@ -1381,28 +1300,26 @@ mod tests {
     }
 
     #[test]
-    fn scrolled_segment_hits_and_focus_follow_visible_cells() {
+    fn a_scrolled_segment_row_hits_and_keeps_the_cursor_segment_whole_in_its_tray() {
         let (mut h, mut kit) = crate::kit::testkit::kit(1.0);
         let mut engine = Engine::new(&kit).unwrap();
-        let sz = Sizes::of(&kit);
-        let paint = Paint::of(&kit);
         let scroll = kit.ui.scene.group(None, GroupPose::IDENTITY).unwrap();
         let row = Row::seg("row", &["first long", "second long", "third long", "fourth long", "fifth long"]);
         let geom = super::super::layout::measure_row(&mut kit, &row, 500.0);
-        let g = geom.seg.unwrap();
-        assert!(g.in_view < g.n);
-        let mut env = Env { kit: &mut kit, engine: &mut engine, paint, sz, scroll: &scroll, z: 0, region: Region(2), scope: Scope::BASE, origin: (0.0, 0.0) };
+        let n = geom.seg.as_ref().unwrap().count();
+        assert!(geom.seg.as_ref().unwrap().hug, "too many for the room");
+        let mut env = seg_env(&mut kit, &mut engine, &scroll, (0.0, 0.0));
         let mut art = RowArt::build(&mut env, &row, geom, 0.0, 500.0, Id(10), true).unwrap();
-        let focus_id = match &art.trailing { Trailing::Seg { focus, .. } => focus.id(), _ => unreachable!() };
-        for i in (0..g.n).chain((0..g.n).rev()) {
+        let control = art.control.unwrap();
+        for i in (0..n).chain((0..n).rev()) {
             art.update(&mut env, &row, Moment { focused: true, hovered: false, seg: Some(i) }, true);
-            let first = match &art.trailing { Trailing::Seg { first, .. } => *first, _ => unreachable!() };
-            let x = (i - first) as f32 * g.seg_w;
-            assert_eq!(art.segment_at(x + g.seg_w / 2.0), Some(i));
+            let Trailing::Seg(bar) = &art.trailing else { unreachable!() };
+            let shown = bar.segment(i).expect("the cursor's segment shows");
+            assert_eq!(shown.w, bar.layout().w[i], "segment {i} shows whole");
+            assert_eq!(art.segment_at(shown.x - bar.frame().x + shown.w / 2.0), Some(i));
             h.commit();
-            let layers = flatten(&h.all(), 0, 0);
-            let plate = layers.iter().find(|layer| layer.id == focus_id).unwrap();
-            assert!((plate.props.x - (art.control.unwrap().x + x + sz.s1)).abs() < 0.1);
+            let pill = flatten(&h.all(), 0, 0).into_iter().find(|l| l.id == bar.pill_layer().id()).unwrap();
+            assert!((pill.props.x - (control.x + shown.x - bar.frame().x)).abs() < 0.1, "the pill is on the segment");
         }
     }
 }

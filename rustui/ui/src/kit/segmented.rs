@@ -133,6 +133,11 @@ impl Layout {
         self.x.len()
     }
 
+    /// The ask that makes this layout again.
+    pub fn ask(&self) -> Ask {
+        if self.hug { Ask::Hug(self.tray) } else { Ask::Equal(self.tray) }
+    }
+
     /// How far the row scrolls at the most.
     pub fn max_scroll(&self) -> f32 {
         (self.content - self.tray).max(0.0)
@@ -227,11 +232,12 @@ fn heavy(kit: &Kit, role: TypeRole) -> Type {
     Type { weight: Weight::SemiBold, ..kit.ty(role) }
 }
 
-/// The width of an equal control for `labels` at the least, and its height.
-pub fn natural_width(kit: &mut Kit, labels: &[Label], role: TypeRole) -> f32 {
+/// The layout of a control that takes the width its labels need, equal segments, hugging `room` and scrolling when they need more.
+pub fn fit(kit: &mut Kit, labels: &[Label], role: TypeRole, room: f32) -> Layout {
     let dims = Dims::of(kit, role);
     let want = wants(kit, labels, role, &dims);
-    Layout::natural(&want, dims)
+    let natural = Layout::natural(&want, dims);
+    Layout::new(&want, dims, if natural <= room { Ask::Equal(natural) } else { Ask::Hug(room) })
 }
 
 pub fn height(kit: &Kit, role: TypeRole) -> f32 {
