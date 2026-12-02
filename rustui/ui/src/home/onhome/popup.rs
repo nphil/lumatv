@@ -285,7 +285,7 @@ impl Popup {
     pub fn spec(&self, ctx: &Ctx, now: u64) -> Spec {
         let item = ctx.item;
         let notice = self.notice.as_ref().filter(|(_, until)| now < *until).map(|(w, _)| w.clone());
-        let mut head = Head { glyph: item.icon.clone(), tint: None, name: item.title(), line: join(&[&item.area, &item.words]) };
+        let mut head = Head { glyph: item.icon.clone(), tint: None, name: item.title(), line: join(&[&item.area, &item.words]), picture: None };
         let mut rows: Vec<Row> = Vec::new();
         let power = rows_of(ctx.tile).iter().any(|r| r.id == "power");
         if power && !matches!(self.body, Body::Hidden) {
@@ -301,7 +301,7 @@ impl Popup {
                 rows.push(Row::Action { id: "full".into(), label: "Full screen".into(), danger: false });
             }
             Body::Hidden => {
-                head = Head { glyph: "eye-off".into(), tint: None, name: "Hidden".into(), line: format!("{} {}", ctx.hidden.len(), if ctx.hidden.len() == 1 { "card" } else { "cards" }) };
+                head = Head { glyph: "eye-off".into(), tint: None, name: "Hidden".into(), line: format!("{} {}", ctx.hidden.len(), if ctx.hidden.len() == 1 { "card" } else { "cards" }), picture: None };
                 if ctx.hidden.is_empty() {
                     rows.push(Row::Note("Nothing is hidden".into()));
                 } else {

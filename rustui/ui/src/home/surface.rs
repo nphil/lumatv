@@ -7,7 +7,7 @@
 //! 1.04), and the lit glass that comes up with it; a hover cue is one ring moved to what the pointer is over. The layers over Home
 //! (`layers.rs`) are made when they open and dropped when they close.
 
-use super::layers::{AppsSurface, ConfirmSurface, EditorSurface, LibraryIcons, MenuSurface, PickerSurface, PopoverSurface, SearchSurface};
+use super::layers::{AppsSurface, ConfirmSurface, EditorSurface, LibraryIcons, PickerSurface, PopoverSurface, SearchSurface};
 use super::dock::APPS_TILE;
 use super::model::{self, Home, Layer, STATUS_ID, WIDGET_ID};
 use super::strip;
@@ -377,7 +377,6 @@ pub struct HomeSurface {
     search: Option<SearchSurface>,
     editor: Option<EditorSurface>,
     picker: Option<PickerSurface>,
-    menu: Option<MenuSurface>,
     confirm: Option<ConfirmSurface>,
     popover: Option<PopoverSurface>,
     weather_view: Option<super::weather_view::WeatherSurface>,
@@ -432,7 +431,6 @@ impl HomeSurface {
             search: None,
             editor: None,
             picker: None,
-            menu: None,
             confirm: None,
             popover: None,
             weather_view: None,
@@ -693,7 +691,7 @@ impl HomeSurface {
         if let Some(p) = self.picker.take() {
             p.destroy(engine);
         }
-        self.menu = None;
+        self.popup = None;
         if let Some(c) = self.confirm.take() {
             c.destroy(engine);
         }
@@ -1502,15 +1500,6 @@ impl HomeSurface {
         if let Some(p) = &mut self.picker {
             p.update(kit, engine, home, now)?;
         }
-        let menu_up = home.layer == Layer::Menu;
-        match (menu_up, &mut self.menu) {
-            (true, None) => self.menu = Some(MenuSurface::new(kit, home, Z_LAYERS + 90)?),
-            (false, Some(_)) => self.menu = None,
-            _ => {}
-        }
-        if let Some(m) = &mut self.menu {
-            m.update(kit, home)?;
-        }
         let confirm_up = home.layer == Layer::Confirm && home.confirm.is_some();
         match (confirm_up, &mut self.confirm) {
             (true, None) => self.confirm = Some(ConfirmSurface::new(kit, engine, home, Z_LAYERS + 95)?),
@@ -1538,8 +1527,14 @@ impl HomeSurface {
         } else {
             self.view_art_at = None;
         }
-        // the pop-up of a smart-home card: made when it opens and again when its rows change shape (a light that goes off loses its level)
-        match home.popup_view().filter(|_| home.layer == Layer::OnHome) {
+        // the pop-up of a smart-home card and the sheet of a tile: made when it opens and again when its rows change shape (a light that goes off
+        // loses its level)
+        let sheet = match home.layer {
+            Layer::OnHome => home.popup_view(),
+            Layer::Menu => home.menu_view(),
+            _ => None,
+        };
+        match sheet {
             Some((spec, state)) => {
                 if self.popup.as_ref().is_none_or(|p| !p.is_for(&spec, state)) {
                     self.popup = Some(super::popup_surface::PopupSurface::new(kit, &spec, state, Z_LAYERS + 40)?);
@@ -1743,7 +1738,7 @@ impl HomeSurface {
             "wallpaper": self.wall.is_up(),
             "focus": home.focus.current().map(|i| i.0),
             "glyphRuns": self.glyph_runs,
-            "apps": self.apps.is_some(), "search": self.search.is_some(), "editor": self.editor.is_some(), "picker": self.picker.is_some(), "menu": self.menu.is_some(),
+            "apps": self.apps.is_some(), "search": self.search.is_some(), "editor": self.editor.is_some(), "picker": self.picker.is_some(), "menu": home.layer == Layer::Menu && self.popup.is_some(),
             "popover": self.popover.as_ref().map(PopoverSurface::geometry),
         })
     }
@@ -2158,7 +2153,7 @@ mod tests {
                 s.dirs(&testkit::module_dir(), std::path::Path::new("/nonexistent"));
                 s.apply(&mut kit, &mut engine, &mut home, 2400).expect("Home drawn");
                 assert_eq!(home.layer, Layer::Menu);
-                while home.menu[home.menu_index].id != "uninstall" {
+                while home.menu_front() != "uninstall" {
                     press(&mut home, "down", 2500);
                 }
                 press(&mut home, "ok", 2600);

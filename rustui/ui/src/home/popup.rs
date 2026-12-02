@@ -42,6 +42,8 @@ pub struct Head {
     pub tint: Option<[u8; 3]>,
     pub name: String,
     pub line: String,
+    /// The file of a picture that is the icon (an app's), drawn in the tile in place of the glyph.
+    pub picture: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -835,7 +837,7 @@ mod tests {
     }
 
     fn head() -> Head {
-        Head { glyph: "lightbulb".into(), tint: None, name: "Lamp".into(), line: "Kitchen".into() }
+        Head { glyph: "lightbulb".into(), tint: None, name: "Lamp".into(), line: "Kitchen".into(), picture: None }
     }
 
     fn slider(id: &str) -> Row {

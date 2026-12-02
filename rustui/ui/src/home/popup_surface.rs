@@ -471,7 +471,17 @@ impl PopupSurface {
         };
         let head_icon = rel(lay.icon);
         let tint = spec.head.tint.map(|t| paint::mix(pal.ground, t, 0.30));
-        icon(kit, &spec.head.glyph, (head_icon.w * 0.5).round() as u32, head_icon, spec.head.tint.map_or(pal.ink, |t| straight(paint::mix(t, [pal.ink.0, pal.ink.1, pal.ink.2], 0.45))), &mut icons);
+        // an app's own picture fills the tile; without one (or when it will not load) the glyph stands
+        let side = head_icon.w.round() as u32;
+        let app = spec.head.picture.as_deref().and_then(|path| crate::kit::picture::load_icon(path, None)).map(|pic| {
+            let mut pic = pic.fitted_sharp(side, side);
+            pic.round_corners((head_icon.w * 0.28).round());
+            pic
+        });
+        match app {
+            Some(pic) => icons.push((pic, head_icon.x.round() as i32, head_icon.y.round() as i32)),
+            None => icon(kit, &spec.head.glyph, (head_icon.w * 0.5).round() as u32, head_icon, spec.head.tint.map_or(pal.ink, |t| straight(paint::mix(t, [pal.ink.0, pal.ink.1, pal.ink.2], 0.45))), &mut icons),
+        }
         for (row, at) in spec.rows.iter().zip(&lay.rows) {
             if at.vis == Vis::Hidden {
                 continue;

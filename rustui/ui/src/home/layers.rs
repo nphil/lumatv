@@ -1045,40 +1045,6 @@ trait Tap: Sized {
 }
 impl<T> Tap for T {}
 
-// ---- a tile's options
-pub struct MenuSurface {
-    pane: GlassLayer,
-    rows: Block,
-    focus: ShapeLayer,
-    frame: Frame,
-    key: String,
-}
-
-impl MenuSurface {
-    pub fn new(kit: &mut Kit, home: &Home, z: i32) -> std::io::Result<Self> {
-        let n = home.menu.len().max(1) as f32;
-        let row = kit.tokens.row;
-        let frame = Frame::new(((1920.0f32 - 520.0) / 2.0).round(), ((1080.0f32 - (n * row + 48.0)) / 2.0).round(), 520.0, n * row + 48.0);
-        let pane = kit.ui.scene.glass(frame.w as u32, frame.h as u32, z, glass_of(kit, PaneKind::Sheet, frame.h, false, false), Props::at(frame.x, frame.y));
-        let ink = kit.ui.look.ink();
-        let danger = kit.ui.look.danger();
-        let lines = home.menu.iter().enumerate().map(|(i, r)| (Frame::new(32.0, 24.0 + i as f32 * row, frame.w - 64.0, row), role_style(kit, TypeRole::Label, None, if r.danger { danger } else { ink }, Align::Left), r.label.clone())).collect();
-        let rows = Block::new(&mut kit.ui, frame, z + 2, lines)?;
-        let focus = kit.ui.scene.shape((frame.w - 24.0) as u32, row as u32, z + 1, plate::solid(faded(ink, kit.tokens.states.focus_wash[0]), kit.tokens.radius(Radius::Row)), HIDDEN);
-        Ok(Self { pane, rows, focus, frame, key: String::new() })
-    }
-
-    pub fn update(&mut self, kit: &mut Kit, home: &Home) -> std::io::Result<()> {
-        let key = format!("{}", home.menu_index);
-        if key != self.key {
-            self.key = key;
-            self.focus.set(Props::at(self.frame.x + 12.0, self.frame.y + 24.0 + home.menu_index as f32 * kit.tokens.row));
-        }
-        let _ = (&self.pane, &self.rows);
-        Ok(())
-    }
-}
-
 // ---- the question after Uninstall
 /// The question (`docs/mocks/06-confirm-dialog`, `panels/Confirm.qml`): the page behind is hidden by an opaque scrim and a solid card 760 wide holds
 /// the app's icon, "Uninstall <name>?", what happens and the answers, Keep it (the safe one, in focus first) and Uninstall (danger). It is Home's own, so it

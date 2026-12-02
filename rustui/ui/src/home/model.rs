@@ -115,7 +115,7 @@ pub enum Layer {
     Search,
     Edit,
     Picker,
-    /// The options of a tile (`docs/mocks/16-context-menu`): the rows of [`Home::menu_rows`].
+    /// The options of a tile (`docs/mocks/16-context-menu`): the sheet of [`Home::menu_spec`].
     Menu,
     /// The question that follows Uninstall (`panels/Confirm.qml`): Keep it, the safe answer and the one Back gives, or Uninstall.
     Confirm,
@@ -141,14 +141,6 @@ impl PopupData {
     fn ctx(&self) -> super::onhome::popup::Ctx<'_> {
         super::onhome::popup::Ctx { item: &self.item, tile: &self.tile, foot: self.foot.as_ref(), hidden: &self.hidden, twelve: self.twelve, m: self.metrics }
     }
-}
-
-/// A row of the tile menu.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MenuRow {
-    pub id: &'static str,
-    pub label: String,
-    pub danger: bool,
 }
 
 /// The question over Home that follows Uninstall.
@@ -305,9 +297,10 @@ pub struct Home {
     pub layer: Layer,
     /// A layer under the open one (search over the library).
     stack: Vec<Layer>,
-    pub menu: Vec<MenuRow>,
-    pub menu_index: usize,
+    /// The tile whose sheet is open (`Layer::Menu`), where it was opened from ("dock" or "library") and the sheet's cursor.
     pub menu_app: Option<Value>,
+    menu_source: &'static str,
+    menu_state: super::popup::State,
     /// The question over Home while it is up: the app, and which answer has the focus (0 Keep it, 1 Uninstall).
     pub confirm: Option<Confirm>,
     /// The status bar's settings popover while it is up, and what it changed that is to be written to the theme at the next update.
@@ -469,9 +462,9 @@ impl Home {
             picker: Picker::default(),
             layer: Layer::None,
             stack: Vec::new(),
-            menu: Vec::new(),
-            menu_index: 0,
             menu_app: None,
+            menu_source: "dock",
+            menu_state: super::popup::State::default(),
             confirm: None,
             popover: None,
             wallpaper_return_settings: false,
@@ -1878,7 +1871,7 @@ impl Home {
             Layer::Search => self.search_key(name, dir, out),
             Layer::Edit => self.edit_key(name, dir, out),
             Layer::Picker => self.picker_key(name, dir, out),
-            Layer::Menu => self.menu_key(name, dir, out),
+            Layer::Menu => self.menu_key(name, out),
             Layer::Confirm => self.confirm_key(name, dir, out),
             Layer::Popover => self.popover_key(name, dir, out),
             Layer::Weather => self.weather_key(name, dir, out),
@@ -3289,31 +3282,62 @@ impl Home {
         }
     }
 
-    pub fn menu_rows(app: &Value, source: &str) -> Vec<MenuRow> {
-        let on_dock = app.get("onDock").and_then(Value::as_bool).unwrap_or(false);
-        let permanent = app.get("permanent").and_then(Value::as_bool).unwrap_or(false);
-        let hidden = app.get("hidden").and_then(Value::as_bool).unwrap_or(false);
-        let mut rows = vec![MenuRow { id: "open", label: "Open".into(), danger: false }];
+    /// Whether the signed-in profile is the TV's owner: only the owner removes apps. Without a profile list the TV has one person.
+    fn is_owner(&self) -> bool {
+        let said = |k: &str| self.profiles.get(k).and_then(Value::as_str);
+        match (said("active"), said("owner")) {
+            (Some(active), Some(owner)) => active == owner,
+            _ => true,
+        }
+    }
+
+    /// The sheet of a tile (`docs/mocks/16-context-menu`): the app's icon and name over its options. Move and Hide read as on a card. All Apps
+    /// moves like any tile but is never hidden, so the library stays reachable, and no app is uninstalled by anyone but the owner.
+    pub fn menu_spec(app: &Value, source: &str, owner: bool) -> super::popup::Spec {
+        use super::popup::{Head, Row, Spec};
+        let flag = |k: &str| app.get(k).and_then(Value::as_bool).unwrap_or(false);
+        let (on_dock, permanent, hidden) = (flag("onDock"), flag("permanent"), flag("hidden"));
+        let act = |id: &str, label: &str, danger: bool| Row::Action { id: id.into(), label: label.into(), danger };
+        let mut rows = vec![act("open", "Open", false)];
         if on_dock {
-            rows.push(MenuRow { id: "move", label: "Move on the dock".into(), danger: false });
-            // All Apps moves like any tile but is never hidden, so the library stays reachable
+            rows.push(act("move", "Move", false));
             if !permanent {
-                rows.push(MenuRow { id: "hide-dock", label: "Hide from the dock".into(), danger: false });
+                rows.push(act("hide-dock", "Hide", false));
             }
         }
         if source == "library" {
-            rows.push(MenuRow { id: if hidden { "show" } else { "hide" }, label: if hidden { "Show".into() } else { "Hide".into() }, danger: false });
+            rows.push(if hidden { act("show", "Show", false) } else { act("hide", "Hide", false) });
         }
-        rows.push(MenuRow { id: "rename", label: "Rename".into(), danger: false });
-        if app.get("removable").and_then(Value::as_bool) == Some(true) {
-            rows.push(MenuRow { id: "uninstall", label: "Uninstall".into(), danger: true });
+        rows.push(act("rename", "Rename", false));
+        if flag("removable") && !permanent && owner {
+            rows.push(act("uninstall", "Uninstall", true));
         }
-        rows
+        let text = |k: &str| app.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+        let picture = Some(text("iconUrl")).filter(|p| !p.is_empty());
+        Spec { head: Head { glyph: "circle-help".into(), tint: None, name: text("title"), line: if on_dock { "On the dock" } else { "Apps" }.into(), picture }, rows, notice: None }
     }
 
-    fn open_menu(&mut self, app: Value, source: &str, out: &mut Vec<Effect>) {
-        self.menu = Self::menu_rows(&app, source);
-        self.menu_index = 0;
+    #[cfg(test)]
+    pub(super) fn menu_ids(&self) -> Vec<String> {
+        self.menu_view().map(|(s, _)| s.rows.iter().filter_map(|r| r.id().map(str::to_owned)).collect()).unwrap_or_default()
+    }
+
+    /// The option the sheet's cursor is on.
+    #[cfg(test)]
+    pub(super) fn menu_front(&self) -> String {
+        self.menu_view().and_then(|(s, st)| Some(s.rows[st.at(&s)?].id()?.to_owned())).unwrap_or_default()
+    }
+
+    /// The open tile sheet and the cursor in it.
+    pub fn menu_view(&self) -> Option<(super::popup::Spec, &super::popup::State)> {
+        let app = self.menu_app.as_ref()?;
+        Some((Self::menu_spec(app, self.menu_source, self.is_owner()), &self.menu_state))
+    }
+
+    fn open_menu(&mut self, app: Value, source: &'static str, out: &mut Vec<Effect>) {
+        let spec = Self::menu_spec(&app, source, self.is_owner());
+        self.menu_state = super::popup::State::new(&spec);
+        self.menu_source = source;
         self.menu_app = Some(app);
         self.open_layer(Layer::Menu, SCOPE_MENU);
         self.redraw(out);
@@ -3361,72 +3385,97 @@ impl Home {
         }
     }
 
-    fn menu_key(&mut self, name: &str, dir: Option<Dir>, out: &mut Vec<Effect>) {
-        match (name, dir) {
-            (_, Some(Dir::Up)) => self.menu_index = self.menu_index.saturating_sub(1),
-            (_, Some(Dir::Down)) => self.menu_index = (self.menu_index + 1).min(self.menu.len().saturating_sub(1)),
-            ("back", _) | ("menu", _) => {
+    fn menu_key(&mut self, name: &str, out: &mut Vec<Effect>) {
+        let Some((spec, _)) = self.menu_view() else { return };
+        let name = if name == "menu" { "back" } else { name };
+        let ask = self.menu_state.key(&spec, name);
+        self.menu_asked(ask, &spec, out);
+    }
+
+    /// What the sheet's cursor or the pointer asked for: Back and a click beside it put it away, an option does its one thing.
+    fn menu_asked(&mut self, ask: Option<super::popup::Ask>, spec: &super::popup::Spec, out: &mut Vec<Effect>) {
+        use super::popup::Ask;
+        match ask {
+            Some(Ask::Close) => {
                 self.close_layer();
                 self.menu_app = None;
             }
-            ("ok", _) => {
-                let id = self.menu.get(self.menu_index).map(|r| r.id).unwrap_or("");
-                let app = self.menu_app.clone().unwrap_or(Value::Null);
-                let app_id = app.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
-                self.close_layer();
-                match id {
-                    "open" => {
-                        let (params, title) = (app.get("params").cloned().unwrap_or(json!({})), app.get("title").and_then(Value::as_str).unwrap_or("").to_owned());
-                        self.launch(&app_id, &params, &title, out);
-                    }
-                    "move" => {
-                        if self.layer == Layer::Apps {
-                            self.apps.unregister(&mut self.focus);
-                            self.close_layer();
-                        }
-                        if let Some(i) = self.dock.points.iter().position(|p| p.id == app_id) {
-                            self.dock.focus(i);
-                            self.register_dock();
-                            self.focus.focus(Id(DOCK_ID + i as u32));
-                            self.dock.begin_move();
-                        }
-                    }
-                    "hide-dock" => {
-                        let mut hide: Vec<Value> = self.theme.pointer("/apps/dockHide").and_then(Value::as_array).cloned().unwrap_or_default();
-                        hide.push(json!(app_id));
-                        self.keep_apps(json!({"dockHide": hide}), out);
-                    }
-                    "hide" | "show" => {
-                        let mut hidden: Vec<Value> = self.theme.pointer("/apps/hidden").and_then(Value::as_array).cloned().unwrap_or_default();
-                        hidden.retain(|v| v.as_str() != Some(&app_id));
-                        if id == "hide" {
-                            hidden.push(json!(app_id));
-                        }
-                        self.keep_apps(json!({"hidden": hidden}), out);
-                    }
-                    "rename" => {
-                        let title = app.get("title").and_then(Value::as_str).unwrap_or("").to_owned();
-                        self.search.configure(&self.theme, self.text_scale);
-                        self.search.open_entry(&format!("Rename {title}"), &title, self.now);
-                        self.open_layer(Layer::Search, SCOPE_SEARCH);
-                        self.search.register(&mut self.focus);
-                        return;
-                    }
-                    // never removed on one OK: the question comes first, and Keep it has the focus
-                    "uninstall" => {
-                        let title = app.get("title").and_then(Value::as_str).unwrap_or("").to_owned();
-                        let icon = app.get("iconUrl").and_then(Value::as_str).unwrap_or("").to_owned();
-                        self.confirm = Some(Confirm { app_id, title, icon, index: 0 });
-                        self.open_layer(Layer::Confirm, SCOPE_CONFIRM);
-                        self.menu_app = None;
-                        return;
-                    }
-                    _ => {}
+            Some(Ask::Pick { id, .. }) => self.menu_pick(&id, out),
+            _ => self.menu_state.reveal(&self.onhome_metrics, spec),
+        }
+        self.redraw(out);
+    }
+
+    /// The pointer on the sheet: a click on an option picks it, a click beside the sheet puts it away.
+    fn menu_pressed(&mut self, x: f32, y: f32, out: &mut Vec<Effect>) {
+        let Some((spec, state)) = self.menu_view() else { return };
+        let lay = super::popup::layout(&self.onhome_metrics, &spec, state.top);
+        let ask = self.menu_state.press(&spec, &lay, x, y);
+        self.menu_asked(ask, &spec, out);
+    }
+
+    fn menu_moved(&mut self, x: f32, y: f32, out: &mut Vec<Effect>) {
+        let Some((spec, state)) = self.menu_view() else { return };
+        let lay = super::popup::layout(&self.onhome_metrics, &spec, state.top);
+        if self.menu_state.hover(&spec, &lay, x, y) {
+            self.redraw(out);
+        }
+    }
+
+    fn menu_pick(&mut self, id: &str, out: &mut Vec<Effect>) {
+        let app = self.menu_app.clone().unwrap_or(Value::Null);
+        let app_id = app.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+        self.close_layer();
+        match id {
+            "open" => {
+                let (params, title) = (app.get("params").cloned().unwrap_or(json!({})), app.get("title").and_then(Value::as_str).unwrap_or("").to_owned());
+                self.launch(&app_id, &params, &title, out);
+            }
+            "move" => {
+                if self.layer == Layer::Apps {
+                    self.apps.unregister(&mut self.focus);
+                    self.close_layer();
                 }
+                if let Some(i) = self.dock.points.iter().position(|p| p.id == app_id) {
+                    self.dock.focus(i);
+                    self.register_dock();
+                    self.focus.focus(Id(DOCK_ID + i as u32));
+                    self.dock.begin_move();
+                }
+            }
+            "hide-dock" => {
+                let mut hide: Vec<Value> = self.theme.pointer("/apps/dockHide").and_then(Value::as_array).cloned().unwrap_or_default();
+                hide.push(json!(app_id));
+                self.keep_apps(json!({"dockHide": hide}), out);
+            }
+            "hide" | "show" => {
+                let mut hidden: Vec<Value> = self.theme.pointer("/apps/hidden").and_then(Value::as_array).cloned().unwrap_or_default();
+                hidden.retain(|v| v.as_str() != Some(&app_id));
+                if id == "hide" {
+                    hidden.push(json!(app_id));
+                }
+                self.keep_apps(json!({"hidden": hidden}), out);
+            }
+            "rename" => {
+                let title = app.get("title").and_then(Value::as_str).unwrap_or("").to_owned();
+                self.search.configure(&self.theme, self.text_scale);
+                self.search.open_entry(&format!("Rename {title}"), &title, self.now);
+                self.open_layer(Layer::Search, SCOPE_SEARCH);
+                self.search.register(&mut self.focus);
+                return;
+            }
+            // never removed on one OK: the question comes first, and Keep it has the focus
+            "uninstall" => {
+                let title = app.get("title").and_then(Value::as_str).unwrap_or("").to_owned();
+                let icon = app.get("iconUrl").and_then(Value::as_str).unwrap_or("").to_owned();
+                self.confirm = Some(Confirm { app_id, title, icon, index: 0 });
+                self.open_layer(Layer::Confirm, SCOPE_CONFIRM);
                 self.menu_app = None;
+                return;
             }
             _ => {}
         }
+        self.menu_app = None;
     }
 
     // ---- the pointer
@@ -3481,6 +3530,10 @@ impl Home {
                     None => self.close_layer(),
                 }
                 self.redraw(out);
+                return;
+            }
+            if self.layer == Layer::Menu && self.menu_app.is_some() {
+                self.menu_pressed(x, y, out);
                 return;
             }
             // a history or a colour sheet: a click is on a chip, the ring, a track or a swatch, and a click beside the sheet puts it away
@@ -3663,6 +3716,10 @@ impl Home {
             && ed.drag(x, y)
         {
             self.redraw(out);
+        }
+        if self.layer == Layer::Menu && self.menu_app.is_some() {
+            self.menu_moved(x, y, out);
+            return;
         }
         if self.layer == Layer::OnHome && self.popup.is_some() {
             self.popup_moved(x, y, out);
@@ -5041,7 +5098,7 @@ mod tests {
         h.update(&Input::Key { name: "ok".into(), down: true, repeat: false }, 3000);
         h.update(&Input::Tick, 3800);
         assert_eq!(h.layer, Layer::Menu);
-        assert_eq!(h.menu.iter().map(|r| r.id).collect::<Vec<_>>(), vec!["open", "move", "hide-dock", "rename", "uninstall"]);
+        assert_eq!(h.menu_ids(), vec!["open", "move", "hide-dock", "rename", "uninstall"]);
         h.update(&Input::Key { name: "ok".into(), down: false, repeat: false }, 3900);
         assert_eq!(h.layer, Layer::Menu, "the release of the hold is not an OK");
         press(&mut h, "down", 4000);
@@ -5133,7 +5190,29 @@ mod tests {
         let mut h = home();
         h.dock.focus(0);
         h.open_tile_menu(&mut Vec::new());
-        assert_eq!(h.menu.iter().map(|r| r.id).collect::<Vec<_>>(), vec!["open", "move", "rename"]);
+        assert_eq!(h.menu_ids(), vec!["open", "move", "rename"]);
+    }
+
+    #[test]
+    fn a_click_on_an_option_of_a_tile_sheet_picks_it_and_a_click_beside_it_puts_it_away() {
+        let mut h = home();
+        press(&mut h, "2", 1500);
+        h.close_all();
+        h.open_tile_menu(&mut Vec::new());
+        let (spec, st) = h.menu_view().expect("the sheet");
+        let words: Vec<&str> = spec.rows.iter().filter_map(|r| if let super::super::popup::Row::Action { label, .. } = r { Some(label.as_str()) } else { None }).collect();
+        assert_eq!(&words[1..3], ["Move", "Hide"], "the words of a card's footer");
+        let lay = super::super::popup::layout(&h.onhome_metrics, &spec, st.top);
+        let f = lay.rows[spec.rows.iter().position(|r| r.id() == Some("move")).unwrap()].frame;
+        let (x, y) = (f.x + f.w / 2.0, f.y + f.h / 2.0);
+        h.update(&Input::Pointer { x, y, buttons: 0, visible: true }, 3000);
+        h.update(&Input::Pointer { x, y, buttons: 1, visible: true }, 3010);
+        assert!(h.dock.moving, "a click on Move picks the tile up");
+        let mut h = home();
+        h.open_tile_menu(&mut Vec::new());
+        h.update(&Input::Pointer { x: 4.0, y: 4.0, buttons: 0, visible: true }, 3000);
+        h.update(&Input::Pointer { x: 4.0, y: 4.0, buttons: 1, visible: true }, 3010);
+        assert_eq!(h.layer, Layer::None, "a click beside the sheet puts it away");
     }
 
     fn removals(out: &[Effect]) -> usize {
@@ -5152,7 +5231,7 @@ mod tests {
         for k in 0..4 {
             press(&mut h, "down", 4000 + k * 100);
         }
-        assert_eq!(h.menu[h.menu_index].id, "uninstall");
+        assert_eq!(h.menu_front(), "uninstall");
         h
     }
 
@@ -5215,7 +5294,7 @@ mod tests {
         let out = click(&mut h, at(&remove), 5100);
         assert_eq!((h.layer, removals(&out)), (Layer::None, 1));
         // the row is only for what LG lets go and is not LG's, LumaTV's or the Homebrew Channel's
-        let rows = |lp: Value| Home::menu_rows(&json!({"id": lp["id"], "removable": super::super::dock::removable_app(&lp), "onDock": true}), "dock").iter().any(|r| r.id == "uninstall");
+        let rows = |lp: Value| Home::menu_spec(&json!({"id": lp["id"], "removable": super::super::dock::removable_app(&lp), "onDock": true}), "dock", true).rows.iter().any(|r| r.id() == Some("uninstall"));
         assert!(rows(json!({"id": "org.webosbrew.hyperhdr.loader", "removable": true})));
         assert!(!rows(json!({"id": "org.nphil.lumatv", "removable": true})));
         assert!(!rows(json!({"id": "org.nphil.lumatv.card", "removable": true})));
@@ -5224,6 +5303,9 @@ mod tests {
         assert!(!rows(json!({"id": "netflix", "removable": true, "systemApp": true})));
         assert!(!rows(json!({"id": "netflix", "removable": false})));
         assert!(!rows(json!({"id": "netflix"})));
+        // and only for the owner
+        let app = json!({"id": "netflix", "removable": true, "onDock": true});
+        assert!(!Home::menu_spec(&app, "dock", false).rows.iter().any(|r| r.id() == Some("uninstall")), "a second profile cannot uninstall");
     }
 
     #[test]
@@ -5946,7 +6028,7 @@ mod tests {
         assert_eq!(h.layer, Layer::Menu, "the hold opened the options");
         all.extend(h.update(&Input::Pointer { x, y, buttons: 0, visible: true }, 3020 + h.hold_ms + 60));
         assert_eq!(h.layer, Layer::Menu, "the release did not pick a row");
-        assert_eq!(h.menu_index, 0);
+        assert_eq!(h.menu_front(), "open");
         assert_eq!(launches(&all), 0, "{all:?}");
         // Back leaves it; a stray OK release after that is nothing
         press(&mut h, "back", 4000);
@@ -5964,14 +6046,14 @@ mod tests {
         h.update(&Input::Key { name: "ok".into(), down: true, repeat: false }, 3000);
         all.extend(h.update(&Input::Key { name: "ok".into(), down: false, repeat: false }, 3000 + h.hold_ms + 20));
         assert_eq!(h.layer, Layer::Menu);
-        assert_eq!((h.menu_index, launches(&all)), (0, 0), "{all:?}");
+        assert_eq!((h.menu_front().as_str(), launches(&all)), ("open", 0), "{all:?}");
         // with the remote's repeats between, the same
         press(&mut h, "back", 3500);
         h.update(&Input::Key { name: "ok".into(), down: true, repeat: false }, 4000);
         h.update(&Input::Tick, 4000 + h.hold_ms + 5);
         all.extend(h.update(&Input::Key { name: "ok".into(), down: true, repeat: true }, 4800));
         all.extend(h.update(&Input::Key { name: "ok".into(), down: false, repeat: false }, 4900));
-        assert_eq!((h.layer, h.menu_index, launches(&all)), (Layer::Menu, 0, 0), "{all:?}");
+        assert_eq!((h.layer, h.menu_front().as_str(), launches(&all)), (Layer::Menu, "open", 0), "{all:?}");
     }
 
     #[test]

@@ -138,6 +138,43 @@ def render(name, mode, scale, out, binary=None):
     return path
 
 
+# the dock sheet: (name, the tile's place on the dock, the active profile); every app answers removable, so that what hides Uninstall is the rule
+DOCK_LAYOUT = {"grid": {"rows": 16}, "widgets": [{"id": "dock", "type": "dock", "col": 0, "row": 12, "span": 12, "rows": 4, "tile": 100, "gap": 16, "padY": 30, "fade": 90}]}
+DOCK_SCENES = {
+    'dock-owner': (1, 'nitin'),
+    'dock-profile': (1, 'isabel'),
+    'dock-lg': (8, 'nitin'),
+    'dock-all-apps': (0, 'nitin'),
+}
+
+
+def render_dock(name, mode, scale, out, binary=None):
+    place, active = DOCK_SCENES[name]
+    if binary:
+        H.BIN = binary
+    real = H.launch_points
+    H.launch_points = lambda: [dict(p, removable=True) for p in real()]
+    try:
+        # down onto the dock, all the way left (All Apps), then to the tile
+        steps = [H.RustHome.k(1500, 'down'), H.RustHome.k(2200, *(['left'] * 14 + ['right'] * place))]
+        t = 2800 + 200 * (14 + place)
+        steps += [H.RustHome.hold(t, 'ok', 900), ['--eval', '%d:home' % (t + 1400)]]
+        path = os.path.join(out, '%s-%s-%d.png' % (name, mode, int(scale * 100)))
+        steps.append(['--snap', '%d:%s' % (t + 1600, path)])
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Helper)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
+        try:
+            _, evals, _ = H.RustHome().host(t + 2400, steps, layout=DOCK_LAYOUT, feeds={'profiles': H.profiles(active=active, locked=())}, mode=mode, scale=scale, extra=['--port', str(port), '--helper-port', str(port)])
+        finally:
+            server.shutdown()
+            server.server_close()
+    finally:
+        H.launch_points = real
+    print(name, mode, scale, 'layer:', evals[-1].get('layer'), flush=True)
+    return path
+
+
 def sheet(paths, dest):
     """One contact sheet: the pop-up of each scene cropped from its stills, dark and light at 100 % and 200 % (two scenes to a row), and the
     mock stills of the brief under them."""
@@ -184,7 +221,7 @@ def main():
     for look in a.looks.split(','):
         mode, scale = look.split(':')
         for n in names:
-            paths.append(render(n, mode, float(scale), a.out, a.bin or None))
+            paths.append((render_dock if n in DOCK_SCENES else render)(n, mode, float(scale), a.out, a.bin or None))
     if a.sheet:
         sheet(paths, a.sheet)
 
