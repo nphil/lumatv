@@ -635,6 +635,7 @@ impl HomeSurface {
         self.build_dock_tiles(kit, engine, home)?;
         // the card of smart-home items is laid out by the type the kit measures; the stills it needs are asked for at the size of their cells
         home.set_onhome_metrics(super::onhome::card::metrics_of(kit));
+        home.fit_onhome(&super::onhome::card::measure_with(kit));
         let camera_rows = self
             .cards
             .iter()
@@ -1296,7 +1297,7 @@ impl HomeSurface {
                     let Some(smart) = home.smart_of(&c.id) else { continue };
                     let mut cx = super::onhome::card::Cx { kit, engine, lift: &c.lift, pictures: &mut self.pictures, stills: &home.stills, now_ms: now, now_ns: Self::now_ns() };
                     // a shed card lifts no item (`set_shed`): its contents still change under the kind that covers it
-                    let entered = ((mine && home.layer == Layer::None) || home.items_editing(&c.id)) && !self.shed;
+                    let entered = mine && home.layer == Layer::None && !self.shed;
                     let view = super::onhome::card::View { smart, topic: &home.onhome, entered, notice: home.onhome_notice(), hold_ms: home.hold_ms() };
                     let _ = oh.sync(&mut cx, &view);
                 }
@@ -1745,15 +1746,15 @@ impl HomeSurface {
         // the page is stepped back behind the popover: its words are not on the screen
         for c in self.cards.iter().filter(|_| !matches!(home.layer, Layer::Popover | Layer::OnHome)) {
             let p = lint.panel(&c.id, c.frame, paint, true);
-            c.content.words().lint(kit, &mut lint, &c.id, (c.frame.x, c.frame.y), Some(p));
+            if let Some(w) = c.content.words() {
+                w.lint(kit, &mut lint, &c.id, (c.frame.x, c.frame.y), Some(p));
+            }
             if let Content::Weather(w) = &c.content {
                 w.lint_week(kit, &mut lint, &c.id, (c.frame.x, c.frame.y), Some(p));
             }
             if let (Content::OnHome(oh), Some(s)) = (&c.content, home.smart_of(&c.id)) {
-                let (g, o) = (&s.plan().grid, s.offset() as f32);
-                let (sx, sy) = g.stride();
-                let off = if g.axis == super::onhome::layout::Axis::Horizontal { (o * sx, 0.0) } else { (0.0, o * sy) };
-                oh.lint(kit, &mut lint, &c.id, c.frame, off, g.bounds(), paint);
+                let off = (0.0, s.plan().tops.get(s.offset()).copied().unwrap_or(0.0));
+                oh.lint(kit, &mut lint, &c.id, c.frame, off, s.plan().grid.bounds(), paint);
             }
         }
         if let Some(d) = self.dock.as_ref().filter(|_| !matches!(home.layer, Layer::Popover | Layer::OnHome)) {

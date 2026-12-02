@@ -1,60 +1,67 @@
-//! The card drawn: a heading, and under it the items as raised glass mini cards in the grid the card's room makes ([`super::layout`]).
+//! The card drawn: the room row, and under it the cards as raised glass in the grid the card's room makes ([`super::layout`]).
 //!
-//! **Each item** is a layer of glass at rest with the glyph, the words and, for a switch, the switch hung beside it. The item in front (and
-//! those still settling back) has a [`Lift`] in place of its glass at rest: the glass at rest and the lit glass that comes up with the focus,
-//! both on groups that the flowing focus scales and fades. A lift is two of the scene's groups (Home's dock and bars took most of the 96 it
-//! had), so lifts are made when an item comes to the front and go once it has settled back, never more than [`MAX_LIFTS`]. The glass grows
-//! with the focus, the type does not, so every word stays on whole pixels at rest and lifted. The whole card's content hangs under a group
-//! that is not scaled with the card's own lift, for the same reason.
+//! **The room row** is the glass slider (`kit::segmented`, hug mode) along the top; the cards scroll under it and fade under it and at the
+//! foot when more follow (a feathered clip, never a hard cut). A room switch cross-fades the old cards into the new ones.
+//!
+//! **Each card** is a layer of glass at rest with the glyph, its words (one text layer: the room as a caption, the name on up to two lines,
+//! the state, and the words of its read-outs) and, painted into one picture of the card's own, the read-outs the size offers: a brightness
+//! bar, colour swatches, a row of speeds or modes, a trend line or a chart. A switch graphic is the one control that moves on its own. The
+//! card in front (and those still settling back) has a [`Lift`] in place of its glass at rest: the glass at rest and the lit glass that
+//! comes up with the focus, both on groups that the flowing focus scales and fades. A lift is two of the scene's groups (Home's dock and bars
+//! took most of the 96 it had), so lifts are made when a card comes to the front and go once it has settled back, never more than
+//! [`MAX_LIFTS`]. The glass grows with the focus, the type does not, so every word stays on whole pixels at rest and lifted; a camera's
+//! picture is the exception: its picture, glyph and words all zoom together and nothing is around them.
 //!
 //! **What is not drawn.** Home at rest draws nothing: every layer here is retained, every motion is the compositor's (the lift's spring,
-//! the scroll's track, a layer's `animate`), and a frame costs this process nothing until a key or a topic changes what is shown. Items
-//! are made only for the strides that are in view or about to be.
+//! the scroll's track, a layer's `animate`), and a frame costs this process nothing until a key or a topic changes what is shown. Cards
+//! are made only for the rows that are in view or about to be.
 
+use super::arrange::ALL;
 use super::items::{self, Item, Kind};
-use super::layout::{self, Axis, Grid, Metrics, Tags};
+use super::layout::{Metrics, Plan};
 use super::paint::{self, Keep};
-use super::parts::{self, Look, Sizes};
-use super::smart::{STRIP, Smart, Strip};
+use super::parts::{self, Line, Readout};
+use super::smart::{Smart, Swatch, swatches};
 use crate::home::stills::Stills;
 use crate::home::surface::{HIDDEN, Lift, Z_CARDS};
 use crate::kit::pane::glass_of;
 use crate::home::widgets::{Canvas, PAD_SIDE, PAD_TOP, Pictures, Words};
 use crate::kit::focus::{Id, Region};
-use crate::kit::glyph;
 use crate::kit::motion::Beat;
 use crate::kit::pane::{self, PaneKind};
 use crate::kit::picture::{Fit, Picture};
+use crate::kit::segmented::{self, Ask, Label, Segmented};
 use crate::kit::text::role_style;
 use crate::kit::button::faded;
 use crate::kit::widgets::{Hover, Toggle};
 use crate::kit::{Engine, Kit};
-use compositor_protocol::{Backdrop, Ease, Edges, Glass, GroupPose, Props, Rect, Rgba, TintGradient};
+use compositor_protocol::{Backdrop, Ease, Edges, Glass, GroupPose, PoseBinding, PoseProperties, Props, Rect, Rgba, TintGradient};
 use lumatv_tokens::{Radius, TypeRole};
 use serde_json::Value;
 use ui::components::text::{ellipsise, wrap_to};
-use ui::components::{Align, plate};
+use ui::components::{Align, Style, plate};
 use ui::geometry::Frame;
 use ui::group::Group;
 use ui::lucent::palette::{Mode, PaletteRole};
+use ui::motion::{Motion, MotionBounds, MotionToken, Settle, Units};
 use ui::scene::{GlassLayer, ImageLayer, ShapeLayer};
 use ui::text::Weight;
 
 /// The first focus id of the items: one for each, in the order of the list.
 pub const ITEM_ID: u32 = 20_000;
-/// The scroller's region.
-pub const REGION: Region = Region(ITEM_ID);
 /// The most items made at once: the window of the view and, while the view moves, the one it came from.
 const MAX_BUILT: usize = 24;
-/// How long the items of the window the view has left stay after it moved: the spring settles in about 300 ms.
+/// How long the cards of the window the view has left stay after it moved: the spring settles in about 300 ms.
 const LINGER_MS: u64 = 500;
 
 const Z_PANE: i32 = Z_CARDS + 3;
 const Z_ART: i32 = Z_CARDS + 6;
-const Z_SWITCH: i32 = Z_CARDS + 8;
+const Z_READ: i32 = Z_CARDS + 8;
+const Z_SWITCH: i32 = Z_CARDS + 9;
 const Z_WORDS: i32 = Z_CARDS + 10;
 const Z_CUE: i32 = Z_CARDS + 12;
-const Z_STRIP: i32 = Z_CARDS + 20;
+const Z_ROW: i32 = Z_CARDS + 24;
+
 
 /// How far the glass of the item in front grows past its cell, at each side of its longer side, and how far it rises: together they stay
 /// inside the gutter, so that a lifted item never covers its neighbour and the clip at the end of a row never cuts it.
@@ -153,14 +160,11 @@ fn tone_colour(kit: &Kit, tone: &str) -> Rgba {
     }
 }
 
-// ---- the parts of one item
+// ---- the parts of one card
 
-/// What is drawn of an item, to tell what a change of the topic changes.
+/// What is drawn of a card, to tell what a change of the topic changes.
 #[derive(Clone, Debug, PartialEq)]
 struct Drawn {
-    look: Look,
-    w: u32,
-    h: u32,
     name: String,
     area: String,
     words: String,
@@ -170,7 +174,10 @@ struct Drawn {
     tone: String,
     still: u64,
     lamp: Option<([u8; 3], u8)>,
-    /// A notice said on the item itself, when the card has no heading to say it in.
+    pinned: bool,
+    /// The numbers the read-outs show.
+    readout: String,
+    /// A notice said on the card itself.
     said: Option<String>,
 }
 
@@ -183,46 +190,68 @@ struct Lit {
 struct ItemView {
     id: Id,
     key: String,
-    /// The glass at rest: one layer and no group, so that an item costs the scene its layers and none of its groups (it holds 96, and
-    /// Home's dock and bars take most of them). The lift stands in its place while the item is in front and until it has settled back.
+    /// What the layers were made for: the box, the words' places and the read-outs the card has. A change makes the view again.
+    sig: String,
+    /// The glass at rest: one layer and no group, so that a card costs the scene its layers and none of its groups (it holds 96, and
+    /// Home's dock and bars take most of them). The lift stands in its place while the card is in front and until it has settled back.
     flat: GlassLayer,
     lift: Option<Lift>,
-    /// When the item stopped being in front: its lift goes once it has settled.
+    /// When the card stopped being in front: its lift goes once it has settled.
     left_ms: Option<u64>,
-    /// The cell, in the scroller's space, the view at its first stride.
+    /// The box, in the scroller's space.
     rect: Frame,
-    parts: parts::Parts,
-    /// The room and the lead line of a long name, where the cell has room for them.
-    tags: Tags,
+    cell: parts::Cell,
     drawn: Option<Drawn>,
     glyph: Option<ImageLayer>,
+    glyph_px: Vec<u8>,
+    /// The read-outs painted into one picture of the card's own size.
+    art: Option<ImageLayer>,
     still: Option<ImageLayer>,
     lit: Vec<Lit>,
     /// Layers that were crossfaded out: dropped once they are gone.
     retired: Vec<(ImageLayer, u64)>,
     words: Words,
+    /// What `words` says, to make the same lines again for a camera's zoom.
+    specs: Vec<(Frame, Style, String)>,
     toggle: Option<Toggle>,
     pressed: bool,
     cue: Option<ShapeLayer>,
-    /// A camera's still copied into the lift's group while the item is lifted, so that the picture itself grows with the lift.
+    /// A camera's picture, glyph and words copied into the lift's group while it is lifted, so that they grow with it.
     zoomed: Option<ImageLayer>,
+    zoomed_glyph: Option<ImageLayer>,
+    zoomed_words: Option<Words>,
 }
 
 struct Built {
-    _viewport: Group,
+    fader: Group,
+    viewport: Group,
     scroller: Group,
+    region: Region,
+    /// Drives `fader`'s opacity while a room switch fades the cards in.
+    _fade: Option<Motion>,
     hover: Hover,
     views: Vec<ItemView>,
     /// The structure these were made for: the grid and the items' ids and sizes.
     shape: String,
-    /// The first stride of the view the scroller was last sent to.
+    /// The room these cards are of.
+    view: String,
+    /// The first row of the view the scroller was last sent to.
     off: usize,
+    /// Whether the cards fade at the top and at the foot now.
+    feather: (bool, bool),
     moved_ms: u64,
-    /// The previous offset, whose items are kept while the view settles.
+    /// The previous offset, whose cards are kept while the view settles.
     from: usize,
     focus: Option<Id>,
     pressed: Option<usize>,
     hovered: Option<usize>,
+}
+
+/// Cards of the room just left, fading out.
+struct Fading {
+    built: Built,
+    _fade: Motion,
+    until_ms: u64,
 }
 
 /// The note a card with no item makes: why there is none.
@@ -233,34 +262,20 @@ struct NoteView {
     key: String,
 }
 
-/// The item menu: a strip of buttons over the item.
-struct StripView {
-    _pane: GlassLayer,
-    marker: ShapeLayer,
-    art: ImageLayer,
-    frame: Frame,
-    at: Option<Strip>,
-    key: String,
-}
-
-/// The one quiet glyph of the heading: the key that opens the menu of the item in front.
-struct Quiet {
-    layer: ImageLayer,
-    at: Props,
+struct RoomRow {
+    seg: Segmented,
+    labels: Vec<String>,
 }
 
 pub struct Card {
-    title: String,
-    pub heading: Words,
-    menu_hint: Option<Quiet>,
     w: f32,
     h: f32,
-    at: Props,
+    row: Option<RoomRow>,
     built: Option<Built>,
+    fading: Vec<Fading>,
     note: Option<NoteView>,
-    strip: Option<StripView>,
-    /// What the heading said last, to say it again only when it changes: the notice, whether there is room, whether the menu glyph shows.
-    said: (String, bool, bool),
+    /// Counts the structures made, to give each its own scroller region.
+    epoch: u32,
 }
 
 /// What the card is told each time it is drawn.
@@ -286,28 +301,22 @@ fn other(e: ui::error::UiError) -> std::io::Error {
     std::io::Error::other(format!("{e}"))
 }
 
+/// The top of the row `off` in the scroller: how far the cards have moved up.
+fn top_of(plan: &Plan, off: usize) -> f32 {
+    plan.tops.get(off).copied().unwrap_or(0.0)
+}
+
 impl Card {
-    pub fn new(kit: &mut Kit, w: f32, h: f32, z: i32, entry: &Value) -> std::io::Result<Self> {
-        let (ink, ink2) = (kit.ui.look.ink(), kit.ui.look.ink2());
-        let label = role_style(kit, TypeRole::Label, Some(Weight::SemiBold), ink, Align::Left);
-        let cap_r = role_style(kit, TypeRole::Caption, None, ink2, Align::Right);
-        let lh = kit.line(TypeRole::Label);
-        let title = entry.get("title").and_then(Value::as_str).unwrap_or("Smart home").to_owned();
-        let lines = vec![(Frame::new(0.0, 0.0, (w * 0.45).floor(), lh), label, title.clone()), (Frame::new((w * 0.45).floor(), 0.0, w - (w * 0.45).floor(), lh), cap_r, String::new())];
-        let heading = Words::new(kit, Frame::new(0.0, 0.0, w, h), z + 2, lines)?;
-        Ok(Self { title, heading, menu_hint: None, w, h, at: HIDDEN, built: None, note: None, strip: None, said: (String::new(), true, false) })
+    pub fn new(_kit: &mut Kit, w: f32, h: f32, _z: i32, _entry: &Value) -> std::io::Result<Self> {
+        Ok(Self { w, h, row: None, built: None, fading: Vec::new(), note: None, epoch: 0 })
     }
 
-    pub fn show(&mut self, at: Props) {
-        self.at = at;
-        self.heading.set_props(at);
-    }
-
+    /// Whether the card's text is drawn as glyph runs (the words of its first card, or true while it has none).
     pub fn is_glyph_run(&self) -> bool {
-        self.heading.is_glyph_run()
+        self.built.as_ref().and_then(|b| b.views.first()).is_none_or(|v| v.words.is_glyph_run())
     }
 
-    /// How many items are in view.
+    /// How many cards are in view.
     pub fn visible(&self) -> usize {
         self.built.as_ref().map_or(0, |b| b.views.len())
     }
@@ -315,32 +324,32 @@ impl Card {
     /// The cameras the card draws, with the size of the still each needs: `(id, w, h, online)`, for the stills the model asks for.
     pub fn camera_rows(&self, smart: &Smart) -> Vec<(String, u32, u32, bool)> {
         let plan = smart.plan();
-        let (cell_w, cell_h) = plan.grid.cell;
         smart
             .items()
             .iter()
             .enumerate()
             .filter(|(_, i)| i.kind == Kind::Camera)
             .filter_map(|(n, i)| {
-                let size = plan.placed.get(n)?.size;
-                let (cols, rows) = size.cells();
-                let (w, h) = (cols as f32 * cell_w + (cols as f32 - 1.0) * plan.grid.gap, rows as f32 * cell_h + (rows as f32 - 1.0) * plan.grid.gap);
-                Some((items::camera_of(&i.id)?.to_owned(), w as u32, h as u32, !i.gone))
+                let r = plan.rect(n, 0)?;
+                Some((items::camera_of(&i.id)?.to_owned(), r.w as u32, r.h as u32, !i.gone))
             })
             .collect()
     }
 
     // ---- drawing
 
-    /// Draws what the model says: the heading, the items in view and the one in front, the item menu, or the note when there is no item.
+    /// Draws what the model says: the room row, the cards in view and the one in front, or the note when there is no card.
     pub fn sync(&mut self, cx: &mut Cx, v: &View) -> std::io::Result<()> {
+        if let Some(i) = self.fading.iter().position(|f| cx.now_ms >= f.until_ms) {
+            let gone = self.fading.remove(i);
+            cx.engine.flow.drop_scroller(gone.built.region);
+        }
         let items = v.smart.items();
         let plan = v.smart.plan();
+        self.room(cx, v)?;
         if items.is_empty() || plan.grid.cols == 0 {
             self.drop_built(cx);
-            self.strip = None;
             self.draw_note(cx, v)?;
-            self.heading_words(cx, v, false);
             return Ok(());
         }
         self.note = None;
@@ -350,8 +359,6 @@ impl Card {
         }
         self.items(cx, v)?;
         self.focus(cx, v)?;
-        self.menu(cx, v)?;
-        self.heading_words(cx, v, plan.grid.heading.is_some());
         Ok(())
     }
 
@@ -360,11 +367,14 @@ impl Card {
             for view in b.views {
                 cx.engine.flow.drop_lift(view.id);
             }
-            cx.engine.flow.drop_scroller(REGION);
+            cx.engine.flow.drop_scroller(b.region);
+        }
+        for f in self.fading.drain(..) {
+            cx.engine.flow.drop_scroller(f.built.region);
         }
     }
 
-    /// The items' lifts go at once (two groups each), but the one under a finger: Home is hidden or a panel over it needs the room. The item in
+    /// The cards' lifts go at once (two groups each), but the one under a finger: Home is hidden or a panel over it needs the room. The card in
     /// front lifts again when the card is next drawn.
     pub fn shed(&mut self, engine: &mut Engine) {
         let Some(b) = self.built.as_mut() else { return };
@@ -374,37 +384,89 @@ impl Card {
         b.focus = None;
     }
 
-    /// The structure: the viewport that clips, the scroller that moves under it, the track that moves it. The views are made by [`Self::items`].
-    fn rebuild(&mut self, cx: &mut Cx, v: &View, shape: String) -> std::io::Result<()> {
-        self.drop_built(cx);
-        let grid = v.smart.plan().grid;
-        let kept = cx.engine.flow.kept(cx.lift.id).ok_or_else(|| std::io::Error::other("the card's kept group"))?.id();
-        let origin = GroupPose::at(PAD_SIDE, PAD_TOP);
-        let viewport = cx.kit.ui.scene.group(Some(kept), origin).map_err(other)?;
-        let (clip, feather) = viewport_clip(&grid, v.smart.plan().peek(), self.w);
-        viewport.set_clip_feathered(Some(clip), feather);
-        let scroller = cx.kit.ui.scene.group(Some(viewport.id()), GroupPose::IDENTITY).map_err(other)?;
-        let (sx, sy) = grid.stride();
-        let extent = v.smart.plan().max_offset() as f32 * if grid.axis == Axis::Horizontal { sx } else { sy };
-        cx.engine.flow.scroller(&cx.kit.ui.scene, REGION, &scroller, GroupPose::IDENTITY, grid.axis == Axis::Horizontal, extent).map_err(other)?;
-        let off = v.smart.offset();
-        let _ = cx.engine.flow.scroll_snap(REGION, off as f32 * if grid.axis == Axis::Horizontal { sx } else { sy });
-        self.built = Some(Built { _viewport: viewport, scroller, hover: Hover::new(Z_CUE), views: Vec::new(), shape, off, moved_ms: 0, from: off, focus: None, pressed: None, hovered: None });
+    // ---- the room row
+
+    /// The glass slider of the rooms, at the top of the card: made again when the rooms change, its pill on the room shown and, while the
+    /// focus is on the row, lit.
+    fn room(&mut self, cx: &mut Cx, v: &View) -> std::io::Result<()> {
+        let rooms = v.smart.rooms();
+        if rooms.is_empty() || v.smart.plan().grid.heading.is_none() {
+            self.row = None;
+            return Ok(());
+        }
+        let kit = &mut *cx.kit;
+        let fresh = self.row.as_ref().is_none_or(|r| r.labels != rooms);
+        if fresh {
+            let kept = cx.engine.flow.kept(cx.lift.id).ok_or_else(|| std::io::Error::other("the card's kept group"))?;
+            let labels = Label::words(rooms);
+            let seg = Segmented::new(kit, Some(kept), (PAD_SIDE, PAD_TOP), Z_ROW, segmented::Spec { labels, ask: Ask::Hug(self.w), role: TypeRole::Label, dimmed: false })?;
+            self.row = Some(RoomRow { seg, labels: rooms.to_vec() });
+        }
+        let Some(row) = self.row.as_mut() else { return Ok(()) };
+        let chosen = v.smart.room_index();
+        let cursor = if v.entered && v.smart.room_focused() { chosen } else { None };
+        row.seg.set(kit, segmented::State { chosen, cursor, hover: None }, fresh)?;
         Ok(())
     }
 
-    /// The views of the items in the window, made when they come into it and dropped when they have gone from it, and what they say.
+    // ---- the structure
+
+    /// The structure: the fader that cross-fades a room switch, the viewport that clips and feathers, the scroller that moves under it and the
+    /// track that moves it. The views are made by [`Self::items`]. A room that was left fades out as the new one fades in.
+    fn rebuild(&mut self, cx: &mut Cx, v: &View, shape: String) -> std::io::Result<()> {
+        let fade_ms = cx.kit.beat_ms(Beat::Card);
+        let switched = self.built.as_ref().is_some_and(|b| b.view != v.smart.view()) && fade_ms > 0;
+        for f in self.fading.drain(..) {
+            cx.engine.flow.drop_scroller(f.built.region);
+        }
+        if let Some(mut old) = self.built.take() {
+            if switched {
+                for view in &mut old.views {
+                    lower(cx.engine, view);
+                    cx.engine.flow.drop_lift(view.id);
+                }
+                let track = fade(cx.kit, &old.fader, 1.0, 0.0, fade_ms).map_err(other)?;
+                self.fading.push(Fading { built: old, _fade: track, until_ms: cx.now_ms + u64::from(fade_ms) + 100 });
+            } else {
+                for view in old.views {
+                    cx.engine.flow.drop_lift(view.id);
+                }
+                cx.engine.flow.drop_scroller(old.region);
+            }
+        }
+        let plan = v.smart.plan();
+        let kept = cx.engine.flow.kept(cx.lift.id).ok_or_else(|| std::io::Error::other("the card's kept group"))?.id();
+        let scene = cx.kit.ui.scene.clone();
+        let fader = scene.group(Some(kept), GroupPose::IDENTITY).map_err(other)?;
+        let track = if switched { Some(fade(cx.kit, &fader, 0.0, 1.0, fade_ms).map_err(other)?) } else { None };
+        let viewport = scene.group(Some(fader.id()), GroupPose::at(PAD_SIDE, PAD_TOP)).map_err(other)?;
+        let off = v.smart.offset();
+        let feather = (off > 0, off < plan.max_offset());
+        let (clip, edges) = viewport_clip(plan, off, feather, self.w);
+        viewport.set_clip_feathered(Some(clip), edges);
+        let scroller = scene.group(Some(viewport.id()), GroupPose::IDENTITY).map_err(other)?;
+        self.epoch += 1;
+        let region = Region(ITEM_ID + (self.epoch & 1));
+        let extent = top_of(plan, plan.max_offset());
+        cx.engine.flow.scroller(&scene, region, &scroller, GroupPose::IDENTITY, false, extent).map_err(other)?;
+        let _ = cx.engine.flow.scroll_snap(region, top_of(plan, off));
+        self.built = Some(Built { fader, viewport, scroller, region, _fade: track, hover: Hover::new(Z_CUE), views: Vec::new(), shape, view: v.smart.view().to_owned(), off, feather, moved_ms: 0, from: off, focus: None, pressed: None, hovered: None });
+        Ok(())
+    }
+
+    /// The views of the cards in the window, made when they come into it and dropped when they have gone from it, and what they say.
     fn items(&mut self, cx: &mut Cx, v: &View) -> std::io::Result<()> {
         let plan = v.smart.plan();
-        let grid = plan.grid;
         let Some(built) = self.built.as_mut() else { return Ok(()) };
         let off = v.smart.offset();
         if off != built.off {
             built.from = built.off;
             built.off = off;
             built.moved_ms = cx.now_ms;
-            let stride = if grid.axis == Axis::Horizontal { grid.stride().0 } else { grid.stride().1 };
-            let _ = cx.engine.flow.scroll_to(REGION, off as f32 * stride);
+            let _ = cx.engine.flow.scroll_to(built.region, top_of(plan, off));
+            built.feather = (off > 0, off < plan.max_offset());
+            let (clip, edges) = viewport_clip(plan, off, built.feather, self.w);
+            built.viewport.set_clip_feathered(Some(clip), edges);
         }
         let mut want = plan.window(off);
         if cx.now_ms < built.moved_ms + LINGER_MS {
@@ -415,9 +477,9 @@ impl Card {
             }
         }
         want.truncate(MAX_BUILT);
-        let ids: Vec<String> = want.iter().map(|&i| v.smart.items()[i].id.clone()).collect();
-        // views for items that are not wanted go
-        let (keep, gone): (Vec<ItemView>, Vec<ItemView>) = std::mem::take(&mut built.views).into_iter().partition(|view| ids.contains(&view.key));
+        // views for cards that are not wanted, or whose layers were made for something else, go
+        let sigs: Vec<(String, String)> = want.iter().filter_map(|&i| Some((v.smart.items()[i].id.clone(), sig_of(v.smart, i)?))).collect();
+        let (keep, gone): (Vec<ItemView>, Vec<ItemView>) = std::mem::take(&mut built.views).into_iter().partition(|view| sigs.iter().any(|(k, s)| *k == view.key && *s == view.sig));
         for view in gone {
             cx.engine.flow.drop_lift(view.id);
         }
@@ -429,17 +491,16 @@ impl Card {
             if views.iter().any(|view| view.key == item.id) {
                 continue;
             }
-            let Some(rect) = plan.rect(i, 0) else { continue };
-            let look = parts::look_of(plan.placed[i].size, grid.style);
-            let view = make_view(cx, scroller, &scene, item, i, rect, look)?;
+            let (Some(rect), Some(cell)) = (plan.rect(i, 0), v.smart.cell(i)) else { continue };
+            let Some(sig) = sig_of(v.smart, i) else { continue };
+            let view = make_view(cx, scroller, &scene, v, item, i, rect, cell, sig)?;
             views.push(view);
         }
         for view in views.iter_mut() {
             let Some(i) = v.smart.items().iter().position(|it| it.id == view.key) else { continue };
             let item = v.smart.items()[i].clone();
-            let look = parts::look_of(plan.placed[i].size, grid.style);
             let Some(rect) = plan.rect(i, 0) else { continue };
-            // a cell that moved or changed its size (the grid was made again for the same items): its glass goes there
+            // a card that moved (the grid was made again for the same items): its glass goes there
             if view.rect != rect {
                 view.rect = rect;
                 let rest = GroupPose { x: rect.x, y: rect.y, pivot_x: rect.w / 2.0, pivot_y: rect.h / 2.0, ..GroupPose::IDENTITY };
@@ -447,10 +508,11 @@ impl Card {
                 if view.lift.is_none() {
                     view.flat.set(Props::at(rect.x, rect.y));
                 }
+                place_content(view);
             }
-            update_view(cx, scroller, view, &item, look, v)?;
+            update_view(cx, scroller, view, &item, i, v)?;
         }
-        // the lift of an item that has settled back goes: the glass at rest looks the same
+        // the lift of a card that has settled back goes: the glass at rest looks the same
         for view in views.iter_mut() {
             if view.lift.is_some() && Some(view.id) != *front && !view.pressed && view.left_ms.is_some_and(|at| cx.now_ms >= at + SETTLE_MS) {
                 lower(cx.engine, view);
@@ -477,7 +539,7 @@ impl Card {
         Ok(())
     }
 
-    /// The item in front lifts, the one that was lifts back: the flowing focus, from wherever each is. The lift of the one that comes to the
+    /// The card in front lifts, the one that was lifts back: the flowing focus, from wherever each is. The lift of the one that comes to the
     /// front is made now, and the one that was in front keeps its own until it has settled back.
     fn focus(&mut self, cx: &mut Cx, v: &View) -> std::io::Result<()> {
         let Some(built) = self.built.as_mut() else { return Ok(()) };
@@ -497,54 +559,6 @@ impl Card {
         Ok(())
     }
 
-    // ---- the heading
-
-    /// The glyph of the Menu key, small and quiet, with its drawing ending where the card's content does and centred on the title's line.
-    fn menu_glyph(&mut self, cx: &mut Cx) -> std::io::Result<()> {
-        if self.menu_hint.is_some() {
-            return Ok(());
-        }
-        let kit = &mut *cx.kit;
-        let kept = cx.engine.flow.kept(cx.lift.id).ok_or_else(|| std::io::Error::other("the card's kept group"))?;
-        let scene = kit.ui.scene.clone();
-        let line = kit.line(TypeRole::Label);
-        let side = (line * 0.8).round();
-        let (x, y) = (PAD_SIDE + self.w - side + parts::optical(side), PAD_TOP + ((line - side) / 2.0).round());
-        let at = Props::at(x, y);
-        let colour = kit.ui.look.ink3();
-        let mut layer = scene.adopting(kept, || kit.ui.scene.image(side as u32, side as u32, Z_CARDS + 14, Props { visible: false, opacity: 0.0, ..at }))?;
-        let mut px = vec![0u8; (side * side * 4.0) as usize];
-        glyph::draw("key-menu", side as u32, colour, &mut px);
-        layer.pixels_mut().copy_from_slice(&px);
-        layer.damage(None);
-        self.menu_hint = Some(Quiet { layer, at });
-        Ok(())
-    }
-
-    /// The heading: the card's title; at its right the notice, or while an item that has a menu is in front the one glyph of the key that opens
-    /// it. Nothing when the card has no room for a heading.
-    fn heading_words(&mut self, cx: &mut Cx, v: &View, room: bool) {
-        let (ink, ink2) = (cx.kit.ui.look.ink(), cx.kit.ui.look.ink2());
-        let notice = v.notice.filter(|_| room).unwrap_or("");
-        let in_front = v.smart.focused().and_then(|i| v.smart.items().get(i));
-        let menu = room && v.entered && notice.is_empty() && v.smart.arrange.is_none() && in_front.is_some_and(|i| i.kind != Kind::Camera);
-        if menu && self.menu_hint.is_none() {
-            let _ = self.menu_glyph(cx);
-        }
-        let key = (notice.to_owned(), room, menu);
-        if key == self.said {
-            return;
-        }
-        self.said = key;
-        let title = if room { self.title.clone() } else { String::new() };
-        let caption = cx.kit.ty(TypeRole::Caption);
-        let right = if room { ellipsise(&mut cx.kit.ui.fonts, notice, caption, self.w * 0.55) } else { String::new() };
-        self.heading.set_many(cx.kit, &[(0, title.as_str(), ink), (1, right.as_str(), if notice.is_empty() { ink2 } else { ink })]);
-        if let Some(q) = &self.menu_hint {
-            q.layer.set(Props { visible: menu, opacity: if menu { 1.0 } else { 0.0 }, ..q.at });
-        }
-    }
-
     // ---- the note
 
     /// The card with no item: one plate that says why, with its glyph (the helper's own words).
@@ -556,9 +570,8 @@ impl Card {
         }
         let kit = &mut *cx.kit;
         let m = metrics_of(kit);
-        let room = (self.h - m.heading_h()).max(m.mini_h());
-        let height = room.min((m.compact_h() * 1.0).max(m.mini_h())).floor();
-        let top = (m.heading_h() + ((self.h - m.heading_h() - height) / 2.0).max(0.0)).floor();
+        let height = self.h.min(m.compact_h().max(m.mini_h())).floor();
+        let top = ((self.h - height) / 2.0).max(0.0).floor();
         let frame = Frame::new(0.0, top, self.w.floor(), height);
         let colour = tone_colour(kit, tone);
         let (ink, ink2) = (kit.ui.look.ink(), kit.ui.look.ink2());
@@ -595,89 +608,24 @@ impl Card {
         Ok(())
     }
 
-    // ---- the item menu
-
-    fn menu(&mut self, cx: &mut Cx, v: &View) -> std::io::Result<()> {
-        let Some(a) = v.smart.arrange.as_ref().filter(|a| !a.moving) else {
-            self.strip = None;
-            return Ok(());
-        };
-        let Some(i) = v.smart.items().iter().position(|it| it.id == a.id) else {
-            self.strip = None;
-            return Ok(());
-        };
-        let key = format!("{}|{:?}", a.id, a.at);
-        if self.strip.as_ref().is_some_and(|s| s.key == key) {
-            return Ok(());
-        }
-        let plan = v.smart.plan();
-        let Some(cell) = plan.rect(i, v.smart.offset()) else { return Ok(()) };
-        let kit = &mut *cx.kit;
-        let m = metrics_of(kit);
-        let b = (48.0 * kit.text_scale.clamp(1.0, 1.5)).round();
-        let (gap, pad) = (kit.space(2), kit.space(2));
-        let wide = kit.space(4);
-        let width = 5.0 * b + 3.0 * gap + wide + 2.0 * pad;
-        let height = b + 2.0 * pad;
-        // above the item, centred on it, inside the card's content; below it when there is no room above
-        let x = (cell.x + (cell.w - width) / 2.0).round().clamp(-PAD_SIDE + 8.0, self.w + PAD_SIDE - 8.0 - width);
-        let above = cell.y - height - 8.0;
-        let y = if above >= -PAD_TOP + 8.0 { above } else { cell.bottom() + 8.0 }.round();
-        let frame = Frame::new(x, y, width, height);
-        let reuse = self.strip.as_ref().is_some_and(|s| s.frame == frame);
-        let kept = cx.engine.flow.kept(cx.lift.id).ok_or_else(|| std::io::Error::other("the card's kept group"))?;
-        let scene = kit.ui.scene.clone();
-        let (ink, accent_ink) = (kit.ui.look.ink(), kit.ui.look.accent_ink());
-        let slot = |n: usize| pad + n as f32 * (b + gap) + if n >= 3 { wide - gap } else { 0.0 };
-        let at = STRIP.iter().position(|s| *s == a.at).unwrap_or(0);
-        if !reuse {
-            let pane = scene.adopting(kept, || kit.ui.scene.glass(width as u32, height as u32, Z_STRIP, pane::glass(kit, PaneKind::Pill, height, false), Props::at(PAD_SIDE + x, PAD_TOP + y)));
-            let marker = scene.adopting(kept, || kit.ui.scene.shape(b as u32, b as u32, Z_STRIP + 1, plate::solid(kit.ui.look.accent(), b / 2.0), Props::at(PAD_SIDE + x + slot(at), PAD_TOP + y + pad)));
-            let art = scene.adopting(kept, || kit.ui.scene.image(width as u32, height as u32, Z_STRIP + 2, Props::at(PAD_SIDE + x, PAD_TOP + y)))?;
-            self.strip = Some(StripView { _pane: pane, marker, art, frame, at: None, key: String::new() });
-        }
-        let Some(s) = self.strip.as_mut() else { return Ok(()) };
-        let to = Props::at(PAD_SIDE + x + slot(at), PAD_TOP + y + pad);
-        let ms = kit.beat_ms(Beat::Label);
-        if reuse && s.at.is_some() && ms > 0 {
-            s.marker.animate(to, ms, Ease::Out);
-        } else {
-            s.marker.set(to);
-        }
-        s.at = Some(a.at);
-        s.art.clear();
-        let (aw, ah) = (s.art.width(), s.art.height());
-        {
-            let mut canvas = Canvas { px: s.art.pixels_mut(), w: aw, h: ah };
-            let side = (b * 0.6).round() as u32;
-            for (n, strip) in STRIP.iter().enumerate() {
-                let colour = if n == at { accent_ink } else { ink };
-                if let Some(px) = kit.icons.draw(strip.glyph(), side, colour) {
-                    let pic = Picture { width: side, height: side, rgba: px };
-                    canvas.picture(&pic, (slot(n) + (b - side as f32) / 2.0).round() as i32, (pad + (b - side as f32) / 2.0).round() as i32, side, side);
-                }
-            }
-        }
-        s.art.damage(None);
-        s.key = key;
-        let _ = m;
-        Ok(())
-    }
-
-    /// The lint's view of the card: the heading, and the words of each item in view, in its cell.
+    /// The lint's view of the card: the room row, and the words of each card in view, in its box.
     #[allow(clippy::too_many_arguments)]
     pub fn lint(&self, kit: &mut Kit, lint: &mut crate::kit::lint::Lint, name: &str, card: Frame, off: (f32, f32), bounds: Frame, paint: Rgba) {
         let origin = (card.x + PAD_SIDE, card.y + PAD_TOP);
+        if let Some(row) = &self.row {
+            let rows = lint.panel(&format!("{name}.rooms"), Frame::new(origin.0, origin.1, self.w, row.seg.frame().h), paint, true);
+            row.seg.feed_lint(kit, lint, &format!("{name}.rooms"), rows);
+        }
         for view in self.built.iter().flat_map(|b| &b.views) {
             let cell = Frame::new(origin.0 + view.rect.x - off.0, origin.1 + view.rect.y - off.1, view.rect.w, view.rect.h);
-            // a neighbour that peeks in past the last whole stride, faded, is not read, and one scrolled out is not drawn
+            // a card scrolled out, or faded at an edge of the view, is not read
             if cell.x < origin.0 + bounds.x - 1.0 || cell.y < origin.1 + bounds.y - 1.0 || cell.right() > origin.0 + bounds.right() + 1.0 || cell.bottom() > origin.1 + bounds.bottom() + 1.0 {
                 continue;
             }
             // a camera's picture is under its words: they are read on the plate, whatever the picture is
             let shown = if view.still.is_some() && view.drawn.as_ref().is_some_and(|d| d.still != 0) { plate_for(kit) } else { paint };
             let panel = lint.panel(&format!("{name}.{}", view.key), cell, shown, true);
-            let g = view.parts.glyph;
+            let g = view.cell.header.glyph;
             // what is seen of the glyph is its drawing, which stands in from its box ([`parts::optical`])
             let o = parts::optical(g.w);
             lint.word_at(&format!("{name}.{}.glyph", view.key), Frame::new(cell.x + g.x + o, cell.y + g.y + o, g.w - 2.0 * o, g.h - 2.0 * o), kit.ui.look.ink2(), g.h as u32, true, Some(panel));
@@ -688,7 +636,7 @@ impl Card {
         }
     }
 
-    /// The items' lifted plates, for the lint's check that no clip squares one off.
+    /// The cards' lifted plates, for the lint's check that no clip squares one off.
     pub fn plates(&self, engine: &Engine, at_ns: u64) -> Vec<(String, Frame, Option<Frame>)> {
         let Some(b) = &self.built else { return Vec::new() };
         b.views.iter().filter_map(|view| engine.flow.lifted_plate(view.id, at_ns).map(|(f, c)| (view.key.clone(), f, c))).collect()
@@ -699,69 +647,188 @@ impl Card {
     }
 }
 
-/// The clip of the viewport the items scroll under, and how it fades. Across the scroll it leaves a margin for a lifted item's growth and its
-/// shadow. Along it the stride before the view ends a gutter short of the clip, so that none of it ever shows (a sliver of a tile is
-/// worse than none); at the far end the clip reaches `peek` past the next gutter and fades over all of it, so that the next stride shows as
-/// a tile that is cut off, which reads as more to come. Without a peek that end is as tight as the near one.
-fn viewport_clip(grid: &Grid, peek: f32, w: f32) -> (Rect, Edges) {
-    let (mx, my) = (PAD_SIDE - 8.0, PAD_TOP - 8.0);
-    let b = grid.bounds();
-    let near = grid.gap - 1.0;
-    let (far, fade) = if peek > 0.0 { (grid.gap + peek, peek) } else { (near, near) };
-    match grid.axis {
-        Axis::Horizontal => {
-            // above the first row there is the heading, a gutter clear of it
-            let top = b.y - if grid.heading.is_some() { near } else { my };
-            (Rect { x: b.x - near, y: top, w: b.w + near + far, h: b.bottom() + my - top }, Edges::new(near, fade, 0.0, my - 8.0))
-        }
-        Axis::Vertical => (Rect { x: -mx, y: b.y - near, w: w + 2.0 * mx, h: b.h + near + far }, Edges::new(0.0, 0.0, near, fade)),
-    }
+/// A track that takes `group`'s opacity from `from` to `to` over `ms`, on the compositor's clock. Dropping it frees the group's binding.
+fn fade(kit: &Kit, group: &Group, from: f32, to: f32, ms: u32) -> Result<Motion, ui::error::UiError> {
+    let track = kit.ui.scene.motion(0.0, MotionBounds::range(0.0, 1.0, Units::Progress))?;
+    let pose = |opacity: f32| GroupPose { opacity, ..GroupPose::IDENTITY };
+    group.bind(&track, PoseBinding { values: [0.0, 1.0], from: pose(from), to: pose(to), properties: PoseProperties::OPACITY })?;
+    track.settle(Some(1.0), Some(0.0), Settle::Timed(MotionToken { duration_ms: ms, ease: Ease::Out }))?;
+    Ok(track)
 }
 
-/// The structure the views are made for: the grid, and every item's id and size.
+/// The clip of the viewport the cards scroll under, in the content box, and how it fades. Across the scroll it leaves a margin for a lifted
+/// card's growth and its shadow. Along it the view is the grid's own, and a third of a card of it fades at the top where the cards have
+/// scrolled under the room row and at the foot where more follow; an end with nothing beyond it is as tight as a gutter, so that a card at the
+/// end is never cut or faded.
+fn viewport_clip(plan: &Plan, _off: usize, feather: (bool, bool), w: f32) -> (Rect, Edges) {
+    let g = &plan.grid;
+    let mx = PAD_SIDE - 8.0;
+    let near = g.gap - 1.0;
+    let fade = (g.cell.1 / 3.0).round();
+    let top = g.origin.1;
+    let view = plan.view_h();
+    let (y0, t) = if feather.0 { (top, fade) } else { (top - near, 0.0) };
+    let (y1, b) = if feather.1 { (top + view, fade) } else { (top + view + near, 0.0) };
+    (Rect { x: -mx, y: y0, w: w + 2.0 * mx, h: y1 - y0 }, Edges::new(0.0, 0.0, t, b))
+}
+
+/// The structure the views are made for: the grid, the room, and every card's id, size and place.
 fn shape_of(smart: &Smart) -> String {
     let plan = smart.plan();
     let g = &plan.grid;
     let placed: Vec<String> = smart.items().iter().zip(&plan.placed).map(|(i, p)| format!("{}:{}@{},{}", i.id, p.size.id(), p.col, p.row)).collect();
-    format!("{}x{} {:?}/{:?} {:?} {:?}|{}", g.cols, g.rows, g.cell, g.origin, g.style, g.heading, placed.join(","))
+    format!("{}x{} {:?}/{:?} {:?}|{}|{:?}|{}", g.cols, g.rows, g.cell, g.origin, g.heading, smart.view(), plan.heights, placed.join(","))
 }
 
-// ---- one item
+/// What a card's layers are made for: its box, where its words and read-outs stand, and how many words the read-outs have.
+fn sig_of(smart: &Smart, i: usize) -> Option<String> {
+    let item = smart.items().get(i)?;
+    let rect = smart.plan().rect(i, 0)?;
+    let cell = smart.cell(i)?;
+    Some(format!("{}x{}|{:?}|{}|{}|{}|{}", rect.w, rect.h, cell, item.ctl.steps.len(), item.ctl.modes.len(), swatches(item).len(), smart.view() == ALL))
+}
 
-fn make_view(cx: &mut Cx, scroller: &Group, scene: &ui::scene::Scene, item: &Item, index: usize, rect: Frame, look: Look) -> std::io::Result<ItemView> {
+// ---- one card
+
+fn grey(kit: &Kit) -> Rgba {
+    kit.ui.look.theme.materials.track_off
+}
+
+/// The words of a card as lines: the room (up to two, in capitals), the name (up to two), the state, and the words of the read-outs; each
+/// with its box in the card, its style and its text. A part with no place has an empty box and says nothing.
+fn line_specs(kit: &mut Kit, item: &Item, cell: &parts::Cell, caption: Option<&str>, said: Option<&str>, m: &Metrics) -> Vec<(Frame, Style, String)> {
+    let (ink, ink2) = (kit.ui.look.ink(), kit.ui.look.ink2());
+    let h = &cell.header;
+    let none = Frame::new(h.name.x, h.name.y, 0.0, 0.0);
+    let mut out = Vec::new();
+    let cap = text_style(kit, Line::Caption, ink2, false);
+    let caps = match (h.caption, caption) {
+        (Some(f), Some(t)) => wrap_to(&mut kit.ui.fonts, &t.to_uppercase(), cap.ty, f.w, usize::from(h.caption_lines)).into_iter().map(|l| ellipsise(&mut kit.ui.fonts, &l, cap.ty, f.w)).collect(),
+        _ => Vec::new(),
+    };
+    for k in 0..2 {
+        match (h.caption, caps.get(k)) {
+            (Some(f), Some(t)) => out.push((Frame::new(f.x, f.y + k as f32 * m.caption, f.w, m.caption), cap, t.clone())),
+            _ => out.push((none, cap, String::new())),
+        }
+    }
+    let name = text_style(kit, h.name_line, ink, true);
+    let names: Vec<String> = wrap_to(&mut kit.ui.fonts, &item.title(), name.ty, h.name.w, usize::from(h.name_lines)).into_iter().map(|l| ellipsise(&mut kit.ui.fonts, &l, name.ty, h.name.w)).collect();
+    for k in 0..2 {
+        match names.get(k) {
+            Some(t) => out.push((Frame::new(h.name.x, h.name.y + k as f32 * h.name_line.height(m), h.name.w, h.name_line.height(m)), name, t.clone())),
+            None => out.push((none, name, String::new())),
+        }
+    }
+    match h.state {
+        Some(f) => out.push((f, cap, ellipsise(&mut kit.ui.fonts, said.unwrap_or(&item.words), cap.ty, f.w))),
+        None => out.push((none, cap, String::new())),
+    }
+    for s in &cell.spots {
+        let shape = s.shape;
+        match s.kind {
+            Readout::Target => {
+                if let Some(t) = item.ctl.target {
+                    out.push((shape, role_style(kit, TypeRole::Title, Some(Weight::SemiBold), ink, Align::Right), degrees(t)));
+                }
+            }
+            Readout::Current => {
+                let mut said = item.ctl.current.map_or_else(String::new, |c| format!("Now {}", degrees(c)));
+                if let Some(hum) = item.ctl.humidity {
+                    said.push_str(&format!(" \u{b7} {}% humidity", hum.round()));
+                }
+                out.push((shape, text_style(kit, Line::Body, ink2, false), said));
+            }
+            Readout::Speed | Readout::Modes => {
+                let (labels, chosen) = segments_of(item, s.kind);
+                let n = labels.len().max(1) as f32;
+                let line = m.label;
+                for (k, label) in labels.iter().enumerate() {
+                    let f = Frame::new(shape.x + k as f32 * shape.w / n, (shape.y + (shape.h - line) / 2.0).round(), shape.w / n, line);
+                    let on = chosen == Some(k);
+                    let style = role_style(kit, TypeRole::Label, on.then_some(Weight::SemiBold), if on { ink } else { ink2 }, Align::Centre);
+                    out.push((f, style, ellipsise(&mut kit.ui.fonts, label, style.ty, f.w - 8.0)));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A temperature as the card writes it: whole when it is, else to the tenth.
+fn degrees(v: f64) -> String {
+    if (v - v.round()).abs() < 0.05 { format!("{:.0}\u{b0}", v) } else { format!("{v:.1}\u{b0}") }
+}
+
+/// The words of the segments of a fan's speeds or a thermostat's modes, and the one it is at.
+fn segments_of(item: &Item, kind: Readout) -> (Vec<String>, Option<usize>) {
+    if kind == Readout::Modes {
+        let words = item.ctl.modes.iter().map(|m| title_case(m)).collect();
+        return (words, item.ctl.modes.iter().position(|m| *m == item.ctl.mode));
+    }
+    let steps = &item.ctl.steps;
+    let words = match steps.len() {
+        2 => vec!["Low".to_owned(), "High".to_owned()],
+        3 => vec!["Low".to_owned(), "Medium".to_owned(), "High".to_owned()],
+        _ => steps.iter().map(|p| format!("{p}%")).collect(),
+    };
+    (words, (item.ctl.speed > 0).then(|| (item.ctl.speed as usize - 1).min(steps.len().saturating_sub(1))))
+}
+
+fn title_case(word: &str) -> String {
+    let mut chars = word.replace('_', " ").chars().collect::<Vec<_>>();
+    if let Some(c) = chars.first_mut() {
+        *c = c.to_ascii_uppercase();
+    }
+    chars.into_iter().collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_view(cx: &mut Cx, scroller: &Group, scene: &ui::scene::Scene, v: &View, item: &Item, index: usize, rect: Frame, cell: &parts::Cell, sig: String) -> std::io::Result<ItemView> {
     let id = Id(ITEM_ID + index as u32);
     let kit = &mut *cx.kit;
     let flat = scene.adopting(scroller, || kit.ui.scene.glass(rect.w as u32, rect.h as u32, Z_PANE, item_glass(kit, rect.h, Glassy::Rest, item.gone), Props::at(rect.x, rect.y)));
     let m = metrics_of(kit);
-    let (ink, ink2) = (kit.ui.look.ink(), kit.ui.look.ink2());
-    let (first, second) = parts::lines_of(look, item.headline(), rect.h, &m);
-    let switch = item.has_switch().then(|| Toggle::size(kit));
-    let sizes = Sizes { main: first.height(&m), second: second.height(&m), switch, headline: item.headline() };
-    let p = parts::parts(look, rect.w, rect.h, &sizes, &m);
-    let tags = layout::tags(look, rect.w, &p, &m, item.headline(), !item.area.is_empty());
-    // the name, the status, the first line of a name of two lines, the room; a part with no place has an empty box and says nothing
-    let none = Frame::new(p.main.x, p.main.y, 0.0, 0.0);
-    let lines = vec![
-        (p.main, text_style(kit, first, ink, true), String::new()),
-        (p.second, text_style(kit, second, ink2, false), String::new()),
-        (tags.lead.unwrap_or(none), text_style(kit, first, ink, true), String::new()),
-        (tags.area.unwrap_or(none), text_style(kit, parts::Line::Caption, ink2, false), String::new()),
-    ];
-    let mut words = scene.adopting(scroller, || Words::new(kit, Frame::new(0.0, 0.0, rect.w, rect.h), Z_WORDS, lines))?;
+    let caption = (v.smart.view() == ALL && !item.area.is_empty()).then_some(item.area.as_str());
+    let specs = line_specs(kit, item, cell, caption, None, &m);
+    let mut words = scene.adopting(scroller, || Words::new(kit, Frame::new(0.0, 0.0, rect.w, rect.h), Z_WORDS, specs.clone()))?;
     words.set_props(Props::at(rect.x, rect.y));
-    let toggle = p.switch.map(|f| {
-        let at = Frame::new(rect.x + f.x, rect.y + f.y, f.w, f.h);
+    let toggle = cell.spots.iter().find(|s| s.kind == Readout::Switch).map(|s| {
+        let at = Frame::new(rect.x + s.shape.x, rect.y + s.shape.y, s.shape.w, s.shape.h);
         scene.adopting(scroller, || Toggle::new(kit, at, Z_SWITCH, item.on))
     });
-    Ok(ItemView { id, key: item.id.clone(), flat, lift: None, left_ms: None, rect, parts: p, tags, drawn: None, glyph: None, still: None, zoomed: None, lit: Vec::new(), retired: Vec::new(), words, toggle, pressed: false, cue: None })
+    Ok(ItemView { id, key: item.id.clone(), sig, flat, lift: None, left_ms: None, rect, cell: cell.clone(), drawn: None, glyph: None, glyph_px: Vec::new(), art: None, still: None, zoomed: None, zoomed_glyph: None, zoomed_words: None, lit: Vec::new(), retired: Vec::new(), words, specs, toggle, pressed: false, cue: None })
 }
 
-/// How long after an item left the front its lift is kept: the spring that puts it back settles in about 300 ms.
+/// The layers that stand at the card's own place are put where its box moved to.
+fn place_content(view: &mut ItemView) {
+    let at = Props::at(view.rect.x, view.rect.y);
+    if view.zoomed_words.is_none() {
+        view.words.set_props(at);
+    }
+    if let Some(a) = &view.art {
+        a.set(at);
+    }
+    if let Some(s) = view.still.as_ref().filter(|_| view.zoomed.is_none()) {
+        s.set(at);
+    }
+    let g = view.cell.header.glyph;
+    if let Some(l) = view.glyph.as_ref().filter(|_| view.zoomed_glyph.is_none() && view.still.is_none()) {
+        l.set(Props::at(view.rect.x + g.x, view.rect.y + g.y));
+    }
+    if let Some(t) = &view.toggle {
+        let f = t.frame();
+        let _ = f;
+    }
+}
+
+/// How long after a card left the front its lift is kept: the spring that puts it back settles in about 300 ms.
 const SETTLE_MS: u64 = 600;
-/// The most lifts an item card keeps at once (each is two of the scene's groups): the item in front, those settling back, and one more.
+/// The most lifts the cards keep at once (each is two of the scene's groups): the card in front, those settling back, and one more.
 const MAX_LIFTS: usize = 5;
 
-/// The look of the lit glass of an item in front: the raised glass of a card, but none for a picture (a camera's still), whose focus is its zoom
+/// The look of the lit glass of a card in front: the raised glass of a card, but none for a picture (a camera's still), whose focus is its zoom
 /// alone, with no lighter plate or edge behind it.
 fn lit_look(view: &ItemView) -> Glassy {
     if view.still.is_some() {
@@ -773,26 +840,53 @@ fn lit_look(view: &ItemView) -> Glassy {
     }
 }
 
-/// A camera's still copied into its lift's group, so that it grows with the lift in the shape it is drawn in. It stands in for the still at rest
-/// until the lift goes.
+/// A camera's picture, glyph and words copied into its lift's group, so that they grow with the lift in the shape they are drawn in. They
+/// stand in for the ones at rest until the lift goes.
 fn zoom_still(kit: &mut Kit, engine: &Engine, view: &mut ItemView, pic: &Picture) {
     let (w, h) = (view.rect.w as u32, view.rect.h as u32);
     let radius = kit.tokens.radius(Radius::Tile).min(view.rect.h / 2.0);
     let scene = kit.ui.scene.clone();
     let made = view.lift.as_ref().and_then(|l| l.adopting(engine, &scene, || kit.ui.scene.image(w, h, Z_ART - 1, Props::at(0.0, 0.0))));
     let Some(Ok(mut layer)) = made else { return };
-    paint_still(kit, &mut layer, pic, radius, view.parts.main.y.min(view.parts.second.y));
+    paint_still(kit, &mut layer, pic, radius, label_top(&view.cell));
     if let Some(still) = &view.still {
         still.set(HIDDEN);
     }
     view.zoomed = Some(layer);
+    let g = view.cell.header.glyph;
+    let side = g.w as u32;
+    let glyph = view.lift.as_ref().and_then(|l| {
+        l.adopting(engine, &scene, || {
+            let mut img = kit.ui.scene.image(side, side, Z_ART, Props::at(g.x, g.y)).ok()?;
+            paint_glyph(&mut img, &view.glyph_px);
+            Some(img)
+        })
+    });
+    if let Some(Some(img)) = glyph {
+        if let Some(own) = &view.glyph {
+            own.set(HIDDEN);
+        }
+        view.zoomed_glyph = Some(img);
+    }
+    let specs = view.specs.clone();
+    let words = view.lift.as_ref().and_then(|l| l.adopting(engine, &scene, || Words::new(kit, Frame::new(0.0, 0.0, w as f32, h as f32), Z_WORDS, specs)));
+    if let Some(Ok(mut words)) = words {
+        words.set_props(Props::at(0.0, 0.0));
+        view.words.set_props(HIDDEN);
+        view.zoomed_words = Some(words);
+    }
     if let Some(lift) = &view.lift {
         // a still that came after the lift was made: no lit plate behind it either
         lift.lit.restyle(item_glass(kit, view.rect.h, Glassy::Rest, false));
     }
 }
 
-/// The lift of an item that is to come to the front (or is pressed): made now, its glass standing in the place of the glass at rest.
+/// The top of a card's words (the caption, else the name): where the plate under a camera's label starts.
+fn label_top(cell: &parts::Cell) -> f32 {
+    cell.header.caption.map_or(cell.header.name.y, |c| c.y)
+}
+
+/// The lift of a card that is to come to the front (or is pressed): made now, its glass standing in the place of the glass at rest.
 fn raise(cx: &mut Cx, scroller: &Group, view: &mut ItemView) -> std::io::Result<()> {
     view.left_ms = None;
     if view.lift.is_some() {
@@ -811,18 +905,28 @@ fn raise(cx: &mut Cx, scroller: &Group, view: &mut ItemView) -> std::io::Result<
     Ok(())
 }
 
-/// The lift of an item that is at rest goes, and the glass at rest is shown again where it was: the two look the same at rest.
+/// The lift of a card that is at rest goes, and the glass at rest is shown again where it was: the two look the same at rest.
 fn lower(engine: &mut Engine, view: &mut ItemView) {
     if view.lift.take().is_some() {
         engine.flow.drop_lift(view.id);
     }
+    let at = Props::at(view.rect.x, view.rect.y);
     if view.zoomed.take().is_some()
         && let Some(still) = &view.still
     {
-        still.set(Props::at(view.rect.x, view.rect.y));
+        still.set(at);
+    }
+    if view.zoomed_glyph.take().is_some()
+        && let Some(own) = &view.glyph
+    {
+        let g = view.cell.header.glyph;
+        own.set(Props::at(view.rect.x + g.x, view.rect.y + g.y));
+    }
+    if view.zoomed_words.take().is_some() {
+        view.words.set_props(at);
     }
     view.left_ms = None;
-    view.flat.set(Props::at(view.rect.x, view.rect.y));
+    view.flat.set(at);
 }
 
 /// Keeps the lifts to [`MAX_LIFTS`]: the one that left the front longest ago goes first, never the one in front or under the finger.
@@ -834,7 +938,18 @@ fn trim(cx: &mut Cx, views: &mut [ItemView], front: Option<Id>) {
             None => break,
         }
     }
+}
 
+/// The measure `Smart::fit_words` lays the words out by: the width of a line of text as the card sets it, for each of the lines and weights.
+pub fn measure_with(kit: &mut Kit) -> impl Fn(Line, bool, &str) -> f32 + '_ {
+    let lines = [Line::Display, Line::Title, Line::Body, Line::Label, Line::Caption];
+    let ink = kit.ui.look.ink();
+    let tys: Vec<(Line, bool, ui::text::Type)> = lines.iter().flat_map(|&l| [false, true].map(|b| (l, b, text_style(kit, l, ink, b).ty))).collect();
+    let fonts = std::cell::RefCell::new(&mut kit.ui.fonts);
+    move |line, strong, text| {
+        let ty = tys.iter().find(|(l, b, _)| *l == line && *b == strong).map(|t| t.2).unwrap_or(tys[0].2);
+        fonts.borrow_mut().measure(text, ty).width
+    }
 }
 
 fn text_style(kit: &Kit, line: parts::Line, colour: Rgba, strong: bool) -> ui::components::Style {
@@ -947,7 +1062,99 @@ fn paint_glyph(layer: &mut ImageLayer, px: &[u8]) {
     layer.damage(None);
 }
 
-fn update_view(cx: &mut Cx, scroller: &Group, view: &mut ItemView, item: &Item, look: Look, v: &View) -> std::io::Result<()> {
+/// Lays `src` (premultiplied, `sw` by `sh`) over `dst` (`dw` wide) with its corner at (`x`, `y`).
+fn lay(dst: &mut [u8], dw: u32, src: &[u8], sw: u32, sh: u32, x: u32, y: u32) {
+    for row in 0..sh {
+        for col in 0..sw {
+            let (si, di) = (((row * sw + col) * 4) as usize, (((y + row) * dw + x + col) * 4) as usize);
+            if di + 3 >= dst.len() {
+                continue;
+            }
+            let inv = 1.0 - f32::from(src[si + 3]) / 255.0;
+            for k in 0..4 {
+                dst[di + k] = (f32::from(src[si + k]) + f32::from(dst[di + k]) * inv).round().min(255.0) as u8;
+            }
+        }
+    }
+}
+
+/// The read-outs of a card, painted into its one picture: the brightness bar, the swatches, the tray of speeds or modes, the trend or the chart,
+/// and the dot of a pinned card. What they say in words is in the card's text layer.
+fn paint_art(kit: &Kit, art: &mut ImageLayer, item: &Item, cell: &parts::Cell, series: Option<&super::sensor::Doc>, pinned: bool, m: &Metrics) {
+    art.clear();
+    let (w, h) = (art.width(), art.height());
+    let (ink, accent, track) = (kit.ui.look.ink(), kit.ui.look.accent(), grey(kit));
+    let mut canvas = Canvas { px: art.pixels_mut(), w, h };
+    for s in &cell.spots {
+        let f = s.shape;
+        match s.kind {
+            Readout::Brightness => {
+                canvas.rounded(f, f.h / 2.0, track);
+                let level = if item.on { item.level.clamp(0.0, 1.0) } else { 0.0 };
+                if level > 0.0 {
+                    let fill = item.rgb.filter(|_| item.is_lamp()).map_or(accent, |c| Rgba(c[0], c[1], c[2], 255));
+                    canvas.rounded(Frame::new(f.x, f.y, (f.w * level).max(f.h), f.h), f.h / 2.0, fill);
+                }
+            }
+            Readout::Swatches => {
+                let list = swatches(item);
+                let n = list.len().max(1) as f32;
+                let chosen = list.iter().position(|s| match s {
+                    Swatch::White(k) => item.on && item.ctl.kelvin.is_some_and(|c| (c as i64 - i64::from(*k)).abs() < 400) && item.rgb.is_none_or(|c| c == paint::kelvin_rgb(*k as f32)),
+                    Swatch::Colour(c) => item.on && item.rgb == Some(*c),
+                });
+                let r = (f.h / 2.0).min(f.w / n / 2.0);
+                for (k, s) in list.iter().enumerate() {
+                    let rgb = match s {
+                        Swatch::White(t) => paint::kelvin_rgb(*t as f32),
+                        Swatch::Colour(c) => *c,
+                    };
+                    let (cx, cy) = (f.x + (k as f32 + 0.5) * f.w / n, f.y + f.h / 2.0);
+                    let c = Rgba(rgb[0], rgb[1], rgb[2], 255);
+                    if chosen == Some(k) {
+                        canvas.disc(cx, cy, r, Rgba(rgb[0], rgb[1], rgb[2], 90));
+                        canvas.disc(cx, cy, r * 0.82, c);
+                    } else {
+                        canvas.disc(cx, cy, r * 0.62, c);
+                    }
+                }
+            }
+            Readout::Speed | Readout::Modes => {
+                let (labels, chosen) = segments_of(item, s.kind);
+                let n = labels.len().max(1) as f32;
+                canvas.rounded(f, f.h / 2.0, track);
+                if let Some(k) = chosen {
+                    let inset = 3.0;
+                    canvas.rounded(Frame::new(f.x + k as f32 * f.w / n + inset, f.y + inset, f.w / n - 2.0 * inset, f.h - 2.0 * inset), (f.h - 2.0 * inset) / 2.0, faded(ink, 0.2));
+                }
+            }
+            Readout::Trend | Readout::Chart => {
+                let Some(super::sensor::Doc::Number { from, to, unit, class, points, stats: Some(st), .. }) = series else { continue };
+                let (pw, ph) = (f.w as u32, f.h as u32);
+                if pw < 8 || ph < 8 || points.is_empty() {
+                    continue;
+                }
+                let percent = super::chart::is_percent(class, unit, st.min, st.max);
+                let axis = super::chart::axis(st.min, st.max, percent, 2);
+                let inset = if s.kind == Readout::Chart { 10.0 } else { 4.0 };
+                let mut buf = vec![0u8; (pw * ph * 4) as usize];
+                let colours = super::chart::Colours { line: accent, fill: faded(accent, 0.3), grid: faded(ink, if s.kind == Readout::Chart { 0.12 } else { 0.0 }), mark: accent, halo: Rgba(0, 0, 0, 0) };
+                let plot = super::chart::Plot { w: pw, h: ph, inset, from: *from, to: *to, axis: &axis, points };
+                let marks: Vec<(f64, f64)> = if s.kind == Readout::Chart { vec![(st.min_at, st.min), (st.max_at, st.max)] } else { Vec::new() };
+                super::chart::paint(&mut buf, &plot, &colours, (3.0 * m.scale.min(1.5)).round().max(2.0), &marks);
+                lay(canvas.px, w, &buf, pw, ph, f.x.max(0.0) as u32, f.y.max(0.0) as u32);
+            }
+            _ => {}
+        }
+    }
+    if pinned {
+        let r = (m.caption * 0.2).round().max(3.0);
+        canvas.disc(w as f32 - m.pad_x * 0.7 - r, m.pad_y * 0.7 + r, r, accent);
+    }
+    art.damage(None);
+}
+
+fn update_view(cx: &mut Cx, scroller: &Group, view: &mut ItemView, item: &Item, index: usize, v: &View) -> std::io::Result<()> {
     let now = cx.now_ms;
     view.retired.retain(|(_, until)| now < *until);
     let (w, h) = (view.rect.w as u32, view.rect.h as u32);
@@ -955,9 +1162,13 @@ fn update_view(cx: &mut Cx, scroller: &Group, view: &mut ItemView, item: &Item, 
     let camera = items::camera_of(&item.id);
     // (borrowed: a copy of the picture, some 0.7 MB for a camera, made for every apply that found the item as it was, was most of its time)
     let still = camera.and_then(|c| cx.stills.picture(c));
-    let said = v.notice.filter(|_| v.smart.focus_id() == Some(item.id.as_str()) && v.smart.plan().grid.heading.is_none()).map(str::to_owned);
+    let said = v.notice.filter(|_| v.smart.focus_id() == Some(item.id.as_str())).map(str::to_owned);
     let lamp = (item.is_lamp() && item.on && !item.gone).then_some(item.rgb).flatten().map(|c| (c, level));
-    let drawn = Drawn { look, w, h, name: item.name.clone(), area: item.area.clone(), words: item.words.clone(), icon: item.icon.clone(), gone: item.gone, on: item.on, tone: item.tone.clone(), still: camera.filter(|_| still.is_some()).map_or(0, |c| cx.stills.revision_of(c)), lamp, said: said.clone() };
+    let series = v.smart.series(&item.id);
+    let c = &item.ctl;
+    let readout = format!("{:?}", (c.brightness, c.kelvin, item.rgb, c.speed, &c.mode, c.target, c.current, c.humidity, &c.value, item.on, series.map(|d| format!("{d:?}").len())));
+    let pinned = v.smart.is_pinned(item);
+    let drawn = Drawn { name: item.name.clone(), area: item.area.clone(), words: item.words.clone(), icon: item.icon.clone(), gone: item.gone, on: item.on, tone: item.tone.clone(), still: camera.filter(|_| still.is_some()).map_or(0, |c| cx.stills.revision_of(c)), lamp, pinned, readout, said: said.clone() };
     if view.drawn.as_ref() == Some(&drawn) {
         return Ok(());
     }
@@ -965,30 +1176,18 @@ fn update_view(cx: &mut Cx, scroller: &Group, view: &mut ItemView, item: &Item, 
     let first = before.is_none();
     let scene = cx.kit.ui.scene.clone();
     let kit = &mut *cx.kit;
-    let (ink, ink2) = (kit.ui.look.ink(), kit.ui.look.ink2());
     let m = metrics_of(kit);
     let radius = kit.tokens.radius(Radius::Tile).min(view.rect.h / 2.0);
-    // the words: the name over the status, or the reading over the name; one line in a cell that has room for one
-    let said_or = |words: &str| said.clone().unwrap_or_else(|| words.to_owned());
-    if before.as_ref().is_none_or(|b| (&b.name, &b.area, &b.words, b.gone, &b.said) != (&drawn.name, &drawn.area, &drawn.words, drawn.gone, &drawn.said)) {
-        let (first_line, second_line) = parts::lines_of(look, item.headline(), view.rect.h, &m);
-        let (s1, s2) = (text_style(kit, first_line, ink, true), text_style(kit, second_line, ink2, false));
-        let title = item.title();
-        let (main, second) = if item.headline() { (said_or(&item.words), title) } else { (title, said_or(&item.words)) };
-        // a long name that has the room goes onto two lines, the first over the name's own, before any of it is cut
-        let (lead, a) = if view.tags.lead.is_some() {
-            let mut lines = wrap_to(&mut kit.ui.fonts, &main, s1.ty, view.parts.main.w, 2);
-            let last = lines.pop().unwrap_or_default();
-            let lead = lines.pop().map(|l| ellipsise(&mut kit.ui.fonts, &l, s1.ty, view.parts.main.w)).unwrap_or_default();
-            (lead, ellipsise(&mut kit.ui.fonts, &last, s1.ty, view.parts.main.w))
-        } else {
-            (String::new(), ellipsise(&mut kit.ui.fonts, &main, s1.ty, view.parts.main.w))
-        };
-        let b = if look == Look::Mini { String::new() } else { ellipsise(&mut kit.ui.fonts, &second, s2.ty, view.parts.second.w) };
-        let room_ty = text_style(kit, parts::Line::Caption, ink2, false).ty;
-        let room = view.tags.area.map(|f| ellipsise(&mut kit.ui.fonts, &item.area, room_ty, f.w)).unwrap_or_default();
-        view.words.set_many(kit, &[(0, a.as_str(), ink), (1, b.as_str(), ink2), (2, lead.as_str(), ink), (3, room.as_str(), ink2)]);
+    let _ = index;
+    // the words: the room, the name over the state, and the words of the read-outs
+    let caption = (v.smart.view() == ALL && !item.area.is_empty()).then_some(item.area.as_str());
+    let specs = line_specs(kit, item, &view.cell, caption, said.as_deref(), &m);
+    let changes: Vec<(usize, &str, Rgba)> = specs.iter().enumerate().map(|(i, (_, s, t))| (i, t.as_str(), s.colour)).collect();
+    view.words.set_many(kit, &changes);
+    if let Some(z) = view.zoomed_words.as_mut() {
+        z.set_many(kit, &changes);
     }
+    view.specs = specs;
     // the glass of a thing that cannot be reached lies flat
     if before.as_ref().is_some_and(|b| b.gone != drawn.gone) {
         view.flat.restyle(item_glass(kit, view.rect.h, Glassy::Rest, drawn.gone));
@@ -998,8 +1197,9 @@ fn update_view(cx: &mut Cx, scroller: &Group, view: &mut ItemView, item: &Item, 
         }
     }
     // the glyph: dim and neutral for a lamp that is off (the lit one is laid over it), the tone's colour for what is on, dimmer when gone
-    let g = parts::glyph_side(look, item.headline(), &m) as u32;
-    let glyph_at = Props::at(view.rect.x + view.parts.glyph.x, view.rect.y + view.parts.glyph.y);
+    let gl = view.cell.header.glyph;
+    let g = gl.w as u32;
+    let glyph_at = Props::at(view.rect.x + gl.x, view.rect.y + gl.y);
     let with_still = camera.is_some() && still.is_some();
     if before.as_ref().is_none_or(|b| (&b.icon, b.gone, b.on, &b.tone) != (&drawn.icon, drawn.gone, drawn.on, &drawn.tone)) || view.glyph.is_none() {
         let colour = if item.gone {
@@ -1017,24 +1217,34 @@ fn update_view(cx: &mut Cx, scroller: &Group, view: &mut ItemView, item: &Item, 
             if let Some(layer) = view.glyph.as_mut() {
                 paint_glyph(layer, &px);
             }
+            view.glyph_px = px;
         }
     }
     if let Some(layer) = &view.glyph {
-        layer.set(if with_still { HIDDEN } else { glyph_at });
+        layer.set(if with_still || view.zoomed_glyph.is_some() { HIDDEN } else { glyph_at });
     }
     // the camera's still
     if let (Some(pic), true) = (&still, camera.is_some()) {
         if view.still.is_none() {
             view.still = Some(scene.adopting(scroller, || kit.ui.scene.image(w, h, Z_ART - 1, Props::at(view.rect.x, view.rect.y)))?);
         }
-        let label_top = view.parts.main.y.min(view.parts.second.y);
         if let Some(layer) = view.still.as_mut() {
-            paint_still(kit, layer, pic, radius, label_top);
+            paint_still(kit, layer, pic, radius, label_top(&view.cell));
         }
         if let Some(layer) = view.zoomed.as_mut() {
-            paint_still(kit, layer, pic, radius, label_top);
+            paint_still(kit, layer, pic, radius, label_top(&view.cell));
         } else if view.lift.is_some() {
             zoom_still(kit, &*cx.engine, view, pic);
+        }
+    }
+    // the read-outs, in one picture
+    let needs_art = pinned || view.cell.spots.iter().any(|s| matches!(s.kind, Readout::Brightness | Readout::Swatches | Readout::Speed | Readout::Modes | Readout::Trend | Readout::Chart));
+    if needs_art {
+        if view.art.is_none() {
+            view.art = Some(scene.adopting(scroller, || kit.ui.scene.image(w, h, Z_READ, Props::at(view.rect.x, view.rect.y)))?);
+        }
+        if let Some(art) = view.art.as_mut() {
+            paint_art(kit, art, item, &view.cell, series, pinned, &m);
         }
     }
     // the lamp: lit in its own colour, with a glow that follows its level; the change is a fade, and a change of colour goes by the way the
@@ -1057,7 +1267,7 @@ fn set_lit(cx: &mut Cx, scroller: &Group, scene: &ui::scene::Scene, view: &mut I
     let (fade_on, fade_colour) = (kit.beat_ms(Beat::Label), kit.beat_ms(Beat::Card));
     let cell = (view.rect.w, view.rect.h);
     let origin = (view.rect.x, view.rect.y);
-    let glyph = view.parts.glyph;
+    let glyph = view.cell.header.glyph;
     // the lit layers fade out and are dropped once they are gone
     let retire = |view: &mut ItemView, ms: u32| {
         for l in std::mem::take(&mut view.lit) {

@@ -93,6 +93,8 @@ pub const UNLOCK_TAG: u64 = 331;
 pub const ARRANGE_TAG: u64 = 332;
 /// The read of a sensor's history (`GET /v1/onhome/history`).
 pub const HISTORY_TAG: u64 = 333;
+/// The history a sensor's card draws its trend or chart from (`GET /v1/onhome/history`, 24 h), asked for each card without a sheet.
+pub const SERIES_TAG: u64 = 334;
 /// The answers of the controls an item sends: the number says which, so that a refusal takes back that item's state and no other's.
 pub const ACT_TAG: u64 = 3_300_000;
 /// The read of the profile kept from the last time the helper answered (`last-profile.json`).
@@ -1272,6 +1274,11 @@ impl Home {
 
     fn tick(&mut self, out: &mut Vec<Effect>) {
         let now = self.now;
+        for (_, s) in &mut self.smarts {
+            for id in s.series_wanted(now) {
+                out.push(Effect::Request { tag: SERIES_TAG, method: "GET".into(), path: format!("/v1/onhome/history?id={id}&range=24h"), body: None });
+            }
+        }
         if let Some(at) = self.ok_down_at
             && !self.ok_held
             && now >= at + self.hold_ms
@@ -1694,6 +1701,13 @@ impl Home {
                 if let Some(h) = self.history.as_mut()
                     && h.arrived(status, data)
                 {
+                    self.redraw(out);
+                }
+            }
+            SERIES_TAG if status == 200 => {
+                let now = self.now;
+                let shown = data.get("history").is_some_and(|doc| self.smarts.iter_mut().fold(false, |any, (_, s)| s.set_series(doc, now) || any));
+                if shown {
                     self.redraw(out);
                 }
             }
@@ -2426,6 +2440,15 @@ impl Home {
         }
     }
 
+    /// The words of the cards are measured: they are laid out by those numbers. Whether a layout changed.
+    pub fn fit_onhome(&mut self, measure: super::onhome::parts::Measure) -> bool {
+        let changed = self.smarts.iter_mut().fold(false, |any, (_, s)| s.fit_words(measure) || any);
+        if changed {
+            self.dirty = true;
+        }
+        changed
+    }
+
     /// A key on the entered smart-home card: its items have it, until Back or a key they do not have.
     fn smart_key(&mut self, wid: &str, name: &str, out: &mut Vec<Effect>) {
         let now = self.now;
@@ -3112,54 +3135,7 @@ impl Home {
         self.redraw(out);
     }
 
-    /// Whether the layout editor is arranging the items of the smart-home card `wid`: the card is entered and its items take the keys.
-    pub fn items_editing(&self, wid: &str) -> bool {
-        self.layer == Layer::Edit && self.editor.as_ref().is_some_and(|e| e.zone == super::editor::Zone::Items && e.sel == wid)
-    }
-
-    /// A key while the layout editor arranges the items of its chosen card: the arrows choose an item, OK (or Menu) opens its menu (size, place,
-    /// hide) and then the menu has the keys, Back closes the menu and then leaves the items for the bar. OK never switches the item: this is not
-    /// the card's own use of it.
-    fn items_key(&mut self, name: &str, out: &mut Vec<Effect>) {
-        let Some(wid) = self.editor.as_ref().map(|e| e.sel.clone()) else { return };
-        let now = self.now;
-        let arranging = self.smart_of(&wid).is_some_and(|s| s.arrange.is_some());
-        let Some(s) = self.smart_mut(&wid) else {
-            self.items_done();
-            return;
-        };
-        if !arranging {
-            match name {
-                "back" => {
-                    s.leave();
-                    self.items_done();
-                    return;
-                }
-                "ok" | "menu" => {
-                    s.open_arrange();
-                    return;
-                }
-                _ => {}
-            }
-        }
-        if let Some(done) = s.key(name, now) {
-            self.smart_out(&wid, done, out);
-        }
-    }
-
-    /// The items are done: the bar has the keys again, on the button that brought the person here.
-    fn items_done(&mut self) {
-        if let Some(ed) = &mut self.editor {
-            ed.zone = super::editor::Zone::Bar;
-            ed.register(&mut self.focus, SCOPE_EDIT);
-        }
-    }
-
     fn edit_key(&mut self, name: &str, dir: Option<Dir>, out: &mut Vec<Effect>) {
-        if self.editor.as_ref().is_some_and(|e| e.zone == super::editor::Zone::Items) {
-            self.items_key(name, out);
-            return;
-        }
         let Some(ed) = &mut self.editor else { return };
         let outs = ed.key(name, dir, self.now, &self.theme, &self.onhome_metrics);
         self.edit_outs(outs, out);
@@ -3788,11 +3764,6 @@ impl Home {
         for o in outs {
             match o {
                 EditorOut::Preview(l) => self.preview_layout(l),
-                EditorOut::Items(wid) => {
-                    if let Some(s) = self.smart_mut(&wid) {
-                        s.enter();
-                    }
-                }
                 EditorOut::Save(l) => {
                     if let Some(edit) = &mut self.dashboard_edit {
                         if self.editor.as_ref().is_some_and(|ed| ed.start.is_new()) {
@@ -4439,24 +4410,6 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_key_on_the_entered_card_opens_the_menu_of_the_item_in_front_and_not_the_apps() {
-        let mut h = smart_home(json!([lamp(), thermostat()]));
-        into_smart_card(&mut h);
-        press(&mut h, "menu", 2100);
-        assert_eq!(h.layer, Layer::None, "the apps are not opened over the card");
-        assert!(h.smart_of("smart").is_some_and(|s| s.arrange.is_some()), "the item's menu is open");
-        // Back closes the menu and leaves the card entered; the next Back leaves the card
-        press(&mut h, "back", 2200);
-        assert!(h.smart_of("smart").is_some_and(|s| s.arrange.is_none()));
-        assert_eq!(h.inner.as_deref(), Some("smart"));
-        press(&mut h, "back", 2300);
-        assert!(h.inner.is_none());
-        // off the card, Menu is the apps, as it was
-        press(&mut h, "menu", 2400);
-        assert_eq!(h.layer, Layer::Apps);
-    }
-
-    #[test]
     fn ok_on_a_lamp_turns_it_at_once_a_refusal_puts_it_back_and_says_why_and_an_answer_keeps_it() {
         let mut h = smart_home(json!([lamp(), thermostat(), sensor()]));
         into_smart_card(&mut h);
@@ -4651,7 +4604,6 @@ mod tests {
             assert_eq!(act_of(&out), Some(json!({"id": id, "verb": "toggle", "value": null})), "{id}: one control, sent in the step of the key");
             assert_eq!(item_on(&h, id), Some(!was), "{id}: shown switched before Home Assistant has said anything");
             assert!(h.layer == Layer::None && h.sheet.is_none() && h.history.is_none() && h.colour.is_none() && h.thermostat.is_none(), "{id}: no sheet, no other screen");
-            assert!(h.smart_of("smart").is_some_and(|s| s.arrange.is_none()), "{id}: no item menu");
             at += 100;
         }
     }
@@ -4694,7 +4646,6 @@ mod tests {
         assert!(act_of(&out).is_none(), "nothing to send");
         assert_eq!(h.onhome_notice(), Some("Home Assistant does not let the TV control this"));
         assert!(h.layer == Layer::None && h.sheet.is_none() && h.colour.is_none(), "and no screen with nothing on it");
-        assert!(h.smart_of("smart").is_some_and(|s| s.arrange.is_none()));
         hold_ok(&mut h, 2300);
         assert!(h.layer == Layer::None && h.colour.is_none(), "a hold has nothing under it either");
         h.update(&Input::Tick, 8000);
@@ -4814,46 +4765,6 @@ mod tests {
         for c in grid::entries(&ed.work).iter().filter(|c| !c.hidden) {
             assert!(h.rect(c).y >= bar_bottom, "{} clears the bar: {:?} under {bar_bottom}", c.id, h.rect(c));
         }
-    }
-
-    #[test]
-    fn the_layout_editor_arranges_the_items_of_a_smart_home_card_with_its_items_button_and_never_switches_one() {
-        use super::super::editor::Zone;
-        let mut h = smart_home(json!([lamp(), number_sensor()]));
-        let mut out = Vec::new();
-        h.edit_home("smart", &mut out);
-        let ed = h.editor.as_mut().expect("the editor");
-        assert!(ed.arrangeable(), "a smart-home card has items to arrange");
-        let items = ed.buttons().iter().position(|b| b.id == "items").expect("the Items button");
-        assert!(ed.buttons()[items].enabled);
-        // the bar's button: OK on it hands the keys to the card
-        ed.zone = Zone::Bar;
-        ed.bar_index = items;
-        press(&mut h, "ok", 2000);
-        assert_eq!(h.editor.as_ref().map(|e| e.zone), Some(Zone::Items));
-        assert!(h.items_editing("smart"), "the card is drawn entered");
-        assert_eq!(h.smart_of("smart").and_then(Smart::focused), Some(0));
-        // the arrows choose an item; OK opens its menu and does not switch it
-        let out = press(&mut h, "right", 2100);
-        assert!(act_of(&out).is_none());
-        let chosen = h.smart_of("smart").and_then(Smart::focused);
-        assert!(chosen.is_some());
-        let out = press(&mut h, "ok", 2200);
-        assert!(act_of(&out).is_none(), "OK here opens the menu: it is not the card's own use of OK");
-        assert!(h.smart_of("smart").is_some_and(|s| s.arrange.is_some()));
-        // Right picks the next size and OK keeps it: the owner's change goes to the helper
-        press(&mut h, "right", 2300);
-        let out = press(&mut h, "ok", 2400);
-        assert!(out.iter().any(|e| matches!(e, Effect::Request { path, body: Some(b), .. } if path == "/v1/onhome/arrange" && b.get("size").is_some())), "{out:?}");
-        assert!(h.smart_of("smart").is_some_and(|s| s.arrange.is_none()));
-        // Back leaves the items for the bar, on the button that brought it here; Back from the bar asks nothing (nothing changed on the layout)
-        press(&mut h, "back", 2500);
-        assert_eq!(h.editor.as_ref().map(|e| e.zone), Some(Zone::Bar));
-        assert!(!h.items_editing("smart"));
-        // a card that is not a smart-home card has no items to arrange
-        let ed = h.editor.as_mut().unwrap();
-        ed.sel = "weather".into();
-        assert!(!ed.arrangeable() && !ed.buttons().iter().find(|b| b.id == "items").unwrap().enabled);
     }
 
     fn lock_tile(state: &str, can: &str) -> Value {

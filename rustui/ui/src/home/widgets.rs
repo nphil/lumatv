@@ -261,7 +261,7 @@ impl Content {
             Content::Clock(c) => c.show(at),
             Content::Weather(c) => c.show(at),
             Content::News(c) => c.show(at),
-            Content::OnHome(c) => c.show(at),
+            Content::OnHome(_) => {}
             Content::Unknown(b) => b.set_props(at),
         }
     }
@@ -276,13 +276,14 @@ impl Content {
         }
     }
 
-    pub fn words(&self) -> &Words {
+    /// The words of the card, when it has one block of them (a smart-home card has a text layer for each of its cards).
+    pub fn words(&self) -> Option<&Words> {
         match self {
-            Content::Clock(c) => &c.block,
-            Content::Weather(c) => &c.block,
-            Content::News(c) => &c.block,
-            Content::OnHome(c) => &c.heading,
-            Content::Unknown(b) => b,
+            Content::Clock(c) => Some(&c.block),
+            Content::Weather(c) => Some(&c.block),
+            Content::News(c) => Some(&c.block),
+            Content::OnHome(_) => None,
+            Content::Unknown(b) => Some(b),
         }
     }
 }

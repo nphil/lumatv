@@ -542,7 +542,7 @@ impl LayoutSurface {
             let dirs = Hint { keys: vec![(Key::Up, false), (Key::Down, false), (Key::Left, false), (Key::Right, false)], action: Some(Action::Move), label: None };
             vec![dirs, Hint::key(Key::Ok, Action::Confirm), Hint::labelled(Key::Back, "Put back")]
         } else if view.focus == "buttons" {
-            vec![two(Key::Left, Key::Right, "Choose"), Hint::key(Key::Ok, Action::Confirm), Hint::labelled(Key::Up, "Items")]
+            vec![two(Key::Left, Key::Right, "Choose"), Hint::key(Key::Ok, Action::Confirm)]
         } else {
             vec![two(Key::Left, Key::Right, "Choose"), Hint::key(Key::Ok, Action::Move), Hint::labelled(Key::Down, "Buttons"), Hint::key(Key::Back, Action::Close)]
         }

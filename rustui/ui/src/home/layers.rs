@@ -751,7 +751,7 @@ impl EditorSurface {
             let hint = ui::components::text::ellipsise(&mut kit.ui.fonts, self.hint_key, ty, w);
             self.bar_text.set_many(&mut kit.ui, &[(1, &hint, ink2)]);
         }
-        let controls_up = !matches!(ed.zone, Zone::Add | Zone::Size | Zone::Ask | Zone::Items);
+        let controls_up = !matches!(ed.zone, Zone::Add | Zone::Size | Zone::Ask);
         let mut control = None;
         for (i, (b, spec)) in self.buttons.iter_mut().zip(ed.buttons()).enumerate() {
             let enabled = spec.enabled && controls_up;

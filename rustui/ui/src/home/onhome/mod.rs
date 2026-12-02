@@ -8,7 +8,7 @@
 //! **The card** ([`card`], with [`layout`], [`items`], [`parts`], [`smart`]). Items are raised glass mini cards in a grid the card's room
 //! makes: small, wide and large, the owner's choice per item. OK on the card enters it, the D-pad moves between items, OK does the item's one
 //! thing (a lamp or a switch is switched at once, shown before Home Assistant says so; a camera opens the viewer; a sensor opens its
-//! history), a held OK opens a lamp's colour sheet, the Menu key opens the item's own menu (size, place, hide), Back leaves. With no item
+//! history), a held OK opens a lamp's colour sheet, Back leaves. With no item
 //! the card says why in one plate and OK opens Settings at the page.
 //!
 //! **The sheet** ([`Sheet`], drawn by [`SheetSurface`]): the controls of one tile as rows (a switch, a slider, an action) with

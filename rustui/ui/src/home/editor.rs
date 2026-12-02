@@ -36,8 +36,6 @@ pub enum Zone {
     Size,
     /// Keep editing or discard the unsaved work.
     Ask,
-    /// The items of the chosen smart-home card: the arrows choose one, OK opens its menu (size, place, hide), Back is done.
-    Items,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -45,8 +43,6 @@ pub enum EditorOut {
     Preview(Value),
     Save(Value),
     Leave,
-    /// The items of the smart-home card with this id are to be arranged: the card takes the keys.
-    Items(String),
 }
 
 pub struct Button {
@@ -207,13 +203,7 @@ impl Editor {
             Zone::Add => "add",
             Zone::Size => "size",
             Zone::Ask => "ask",
-            Zone::Items => "items",
         }
-    }
-
-    /// Whether the chosen card is one whose items can be arranged: a smart-home card.
-    pub fn arrangeable(&self) -> bool {
-        !self.start.is_new() && self.card().is_some_and(|c| c.kind == "onhome")
     }
 
     pub fn has_widget(&self) -> bool {
@@ -225,7 +215,7 @@ impl Editor {
     }
 
     /// A separate prompt line keeps the tools usable even at 200% text size.
-    pub fn buttons(&self) -> [Button; 8] {
+    pub fn buttons(&self) -> [Button; 7] {
         let editing = self.mode == Mode::Select && !self.saving;
         let card = self.card();
         let specs = [
@@ -233,7 +223,6 @@ impl Editor {
             ("move", "Move", "move", editing && card.is_some(), 178.0),
             ("size", "Size", "maximize-2", editing && card.as_ref().is_some_and(|c| grid::type_of(&c.kind).is_some()), 162.0),
             ("remove", "Remove", "trash-2", editing && card.as_ref().is_some_and(|c| !c.is_dock()), 218.0),
-            ("items", "Items", "layout-grid", editing && !self.start.is_new() && card.as_ref().is_some_and(|c| c.kind == "onhome"), 160.0),
             ("undo", "Undo", "undo-2", editing && !self.history.is_empty(), 166.0),
             ("cancel", if self.start.guided() { "Skip" } else { "Cancel" }, "x", !self.saving, 178.0),
             ("save", if self.start.is_new() { "Finish" } else { "Save" }, "check", self.can_save(), 184.0),
@@ -306,7 +295,7 @@ impl Editor {
         for (i, b) in self.buttons().iter().enumerate() {
             let id = Id(BAR_ID + i as u32);
             focus.register(id, b.frame, BAR, scope);
-            focus.set_enabled(id, b.enabled && !matches!(self.zone, Zone::Add | Zone::Size | Zone::Ask | Zone::Items));
+            focus.set_enabled(id, b.enabled && !matches!(self.zone, Zone::Add | Zone::Size | Zone::Ask));
         }
         let count = self.options_len();
         for i in 0..OPTION_MAX {
@@ -330,7 +319,7 @@ impl Editor {
             Zone::Bar => Some(Id(BAR_ID + self.bar_index as u32)),
             Zone::Add | Zone::Size => Some(Id(ADD_ID + self.add_index as u32)),
             Zone::Ask => Some(Id(ASK_ID + self.ask_index as u32)),
-            Zone::Grid | Zone::Items => None,
+            Zone::Grid => None,
         };
         match current {
             Some(id) => {
@@ -587,10 +576,6 @@ impl Editor {
             }
             "size" => self.open_sizes(None, theme, metrics),
             "remove" => self.remove_card(now, outs),
-            "items" if self.arrangeable() => {
-                self.zone = Zone::Items;
-                outs.push(EditorOut::Items(self.sel.clone()));
-            }
             "undo" => self.undo(outs),
             "cancel" => self.back(outs),
             "save" => self.save_now(outs),
@@ -657,12 +642,6 @@ impl Editor {
                 _ => {}
             },
             Zone::Grid => self.grid_key(name, dir, now, &mut outs),
-            // the card has the keys (the model sends them there): a key that gets here is not one of its
-            Zone::Items => {
-                if name == "back" {
-                    self.zone = Zone::Bar;
-                }
-            }
         }
         outs
     }
@@ -807,7 +786,6 @@ impl Editor {
                 }
                 return outs;
             }
-            Zone::Items => return outs,
             _ => {}
         }
         if let Some(i) = hit.and_then(|id| id.0.checked_sub(BAR_ID))
@@ -932,7 +910,6 @@ impl Editor {
         match (self.zone, self.mode) {
             (Zone::Add, _) => "Choose a widget",
             (Zone::Size, _) => "Choose a size",
-            (Zone::Items, _) => "Arrange the items in this widget",
             (_, Mode::Move) => "Point and click, or use arrows then OK",
             (_, Mode::Resize) => "Adjust the highlighted corner",
             _ if self.start.is_new() && !self.has_widget() => "Choose Add to place your first widget",
