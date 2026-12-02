@@ -21,6 +21,8 @@ pub const KEEP_MS: u64 = 5000;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Doc {
     pub rev: u64,
+    /// The signed-in profile's id; empty while the profiles are not up.
+    pub profile: String,
     /// The room last chosen.
     pub view: String,
     /// The pinned cards of each view, in order; the key of All is [`ALL`].
@@ -42,6 +44,7 @@ impl Doc {
         let strings = |v: Option<&Value>| -> Vec<String> { v.and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default() };
         Self {
             rev: v.get("rev").and_then(Value::as_u64).unwrap_or(0),
+            profile: v.get("profile").and_then(Value::as_str).unwrap_or_default().to_owned(),
             view: v.get("view").and_then(Value::as_str).unwrap_or(ALL).to_owned(),
             pins: v.get("pins").and_then(Value::as_object).map(|o| o.iter().map(|(k, l)| (k.clone(), strings(Some(l)))).collect()).unwrap_or_default(),
             hidden: strings(v.get("hidden")),
@@ -88,14 +91,14 @@ impl Arrangement {
     }
 
     /// The topic says the arrangement. `in_use`: a card has the focus or the pointer is over the widget, so the sorted order is not taken up.
-    /// A document that is older than the last is another profile's: what the person had changed and what was lifted go. Whether anything shown
-    /// may have changed.
+    /// A document of another profile replaces everything: what the person had changed and what was lifted go. Whether anything shown may have
+    /// changed.
     pub fn set_topic(&mut self, v: &Value, in_use: bool) -> bool {
         let doc = Doc::from_topic(v);
         if doc == self.topic {
             return false;
         }
-        if doc.rev <= self.topic.rev && !doc.same_choices(&self.topic) {
+        if doc.profile != self.topic.profile {
             self.local = None;
             self.moving = None;
         }
@@ -336,7 +339,7 @@ mod tests {
     }
 
     fn topic(extra: Value) -> Value {
-        let mut t = json!({"rev": 1, "view": "All", "pins": {}, "hidden": [], "sizes": {}, "order": []});
+        let mut t = json!({"rev": 1, "profile": "ana", "view": "All", "pins": {}, "hidden": [], "sizes": {}, "order": []});
         for (k, v) in extra.as_object().unwrap() {
             t[k] = v.clone();
         }
@@ -442,9 +445,13 @@ mod tests {
     #[test]
     fn another_profiles_arrangement_replaces_everything_including_what_was_asked_and_lifted() {
         let mut a = arr(json!({"rev": 9, "pins": {"All": ["light.a", "light.b"]}}));
+        // the same profile's newer document keeps what was asked and lifted
+        a.hide("fan.c", 0);
+        a.set_topic(&topic(json!({"rev": 10, "pins": {"All": ["light.a", "light.b"]}, "order": ["x"]})), false);
+        assert!(a.due_at().is_some());
         a.hide("fan.c", 0);
         assert!(a.begin_move(ALL, "light.a"));
-        a.set_topic(&topic(json!({"rev": 2, "view": "Kitchen", "pins": {"Kitchen": ["fan.c"]}, "hidden": ["light.b"]})), false);
+        a.set_topic(&topic(json!({"rev": 2, "profile": "isabel", "view": "Kitchen", "pins": {"Kitchen": ["fan.c"]}, "hidden": ["light.b"]})), false);
         assert!(a.moving().is_none() && a.due_at().is_none());
         assert_eq!((a.current().view.as_str(), a.current().hidden.clone(), a.pins_of(ALL)), ("Kitchen", vec!["light.b".to_owned()], Vec::<String>::new()));
     }

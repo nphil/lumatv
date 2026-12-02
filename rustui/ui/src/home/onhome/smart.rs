@@ -1499,11 +1499,11 @@ mod tests {
     #[test]
     fn another_profile_swaps_the_rooms_pins_hidden_and_sizes_at_once() {
         let tiles = json!([in_room(lamp("light.a", false), "Kitchen"), in_room(lamp("light.b", false), "Bedroom"), lamp("light.c", false)]);
-        let mut s = tall(tiles, Value::Null, arrangement(json!({"rev": 9, "view": "Kitchen", "hidden": ["light.c"], "sizes": {"light.a": "large"}})));
+        let mut s = tall(tiles, Value::Null, arrangement(json!({"rev": 9, "profile": "ana", "view": "Kitchen", "hidden": ["light.c"], "sizes": {"light.a": "large"}})));
         assert_eq!((s.view(), ids(&s)), ("Kitchen", vec!["light.a".to_owned()]));
         s.pin(0, 1);
         assert!(s.due_at().is_some());
-        s.set_arrangement(&arrangement(json!({"rev": 2, "view": "Bedroom", "pins": {"All": ["light.c"]}})));
+        s.set_arrangement(&arrangement(json!({"rev": 2, "profile": "isabel", "view": "Bedroom", "pins": {"All": ["light.c"]}})));
         assert_eq!((s.view(), ids(&s)), ("Bedroom", vec!["light.b".to_owned()]));
         assert_eq!(s.due_at(), None, "what the last profile changed is not shown to this one");
         assert_eq!(s.key("chdown", 2), Some(Out::Arrange(json!({"view": "All"}))));
