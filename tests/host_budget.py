@@ -169,8 +169,8 @@ SMART_ARRANGE = {"profile": "walk", "rev": 1, "view": "All", "order": [], "pins"
 SMART_STEPS = [
     ('pin two', {"pins": {"All": ["switch.fan", "light.strip"]}}),
     ('resize', {"pins": {"All": ["switch.fan", "light.strip"]}, "sizes": {"light.strip": "wide"}}),
-    ('hide', {"pins": {"All": ["switch.fan", "light.strip"]}, "sizes": {"light.strip": "wide"}, "hidden": ["switch.heater"]}),
-    ('unpin', {"sizes": {"light.strip": "wide"}, "hidden": ["switch.heater"]}),
+    ('hide', {"pins": {"All": ["switch.fan", "light.strip"]}, "sizes": {"light.strip": "wide"}, "hidden": ["light.kitchen"]}),
+    ('unpin', {"sizes": {"light.strip": "wide"}, "hidden": ["light.kitchen"]}),
 ]
 
 
