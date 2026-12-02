@@ -16,13 +16,12 @@ use crate::kit::button::faded;
 use crate::kit::focus::{Id, Region, Scope};
 use crate::kit::hint::{Action, Hint, HintRow, Key, RowAt, glyph_side};
 use crate::kit::lint::Lint;
-use crate::kit::motion::Beat;
 use crate::kit::pane::{Pane, PaneKind};
 use crate::kit::pointer::Sample;
 use crate::kit::text::{role_style, width_of};
 use crate::kit::widgets::{Lift, Plate, Px, Spot, glyph_of};
 use crate::kit::wrap;
-use crate::kit::{Engine, Kit};
+use crate::kit::{Engine, Kit, Label, Segmented, segmented};
 use crate::settings::surface::paint::Paint;
 use compositor_protocol::{Fill, Props, Rgba, Shape};
 use lumatv_tokens::{Radius, TypeRole};
@@ -63,12 +62,11 @@ impl Target {
     }
 }
 
-/// The tray of a row with options: its place in the row, a segment's width and the labels.
+/// The slider of a row with options: its place in the row and where its segments are.
 #[derive(Clone, Debug, PartialEq)]
 struct SegLay {
     tray: Frame,
-    seg_w: f32,
-    labels: Vec<String>,
+    segments: segmented::Layout,
 }
 
 /// One row laid out: everything inside it is placed from the row's own top left.
@@ -110,17 +108,15 @@ fn layout(kit: &mut Kit, spec: &Spec) -> Layout {
     let (label_line, caption_line) = (kit.line(TypeRole::Label), kit.line(TypeRole::Caption));
     let pad = s3;
     let tile = (kit.tokens.target * 0.75).round();
-    let target = kit.tokens.target.round();
     let base_h = (kit.tokens.row * 0.8).round();
-    // the tray holds a line of captions with air above and below, which a large text size makes taller than the target
-    let tray_h = target.max(caption_line + 2.0 * s2).ceil();
+    let tray_h = segmented::height(kit, TypeRole::Caption);
     let detail_h = kit.tokens.row + s2;
 
     // what each row needs at its right, and so how wide the card must be to hold a tray under the words
     struct Pre {
         text_x: f32,
         hint_w: f32,
-        seg_w: f32,
+        seg: Option<segmented::Layout>,
         need: f32,
     }
     let mut pre = Vec::new();
@@ -129,13 +125,13 @@ fn layout(kit: &mut Kit, spec: &Spec) -> Layout {
         let text_x = s6 + if it.icon.is_empty() { 0.0 } else { tile + s5 };
         if it.options.is_empty() {
             let hint_w = if it.hint.is_empty() { 0.0 } else { width_of(kit, caption_style, &it.hint).ceil() };
-            pre.push(Pre { text_x, hint_w, seg_w: 0.0, need: 0.0 });
+            pre.push(Pre { text_x, hint_w, seg: None, need: 0.0 });
         } else {
-            let widest = it.options.iter().map(|o| width_of(kit, caption_style, o)).fold(0.0f32, f32::max).ceil();
-            let seg_w = target.max(widest + 2.0 * s4 + 2.0 * s1).ceil();
-            let need = seg_w * it.options.len() as f32;
+            // the card grows to hold every option whole: the slider never scrolls in a menu
+            let seg = segmented::fit(kit, &Label::words(&it.options), TypeRole::Caption, f32::INFINITY);
+            let need = seg.tray;
             widest_need = widest_need.max(text_x + need + s6);
-            pre.push(Pre { text_x, hint_w: 0.0, seg_w, need });
+            pre.push(Pre { text_x, hint_w: 0.0, seg: Some(seg), need });
         }
     }
     let card_w = spec.width.max(widest_need + 2.0 * pad).min(1920.0 - 2.0 * MARGIN).round();
@@ -159,9 +155,9 @@ fn layout(kit: &mut Kit, spec: &Spec) -> Layout {
         let h =
             if stacked { want.max(s3 + words_h + s2 + tray_h + s3) } else { want.max(words_h + s4).max(if p.need > 0.0 { tray_h + s2 } else { 0.0 }) }.ceil();
         let words_y = if stacked { s3 } else { ((h - words_h) / 2.0).round() };
-        let seg = (p.need > 0.0).then(|| {
+        let seg = p.seg.as_ref().map(|segments| {
             let (x, y) = if beside { (inner - s6 - p.need, ((h - tray_h) / 2.0).round()) } else { (p.text_x, s3 + words_h + s2) };
-            SegLay { tray: Frame::new(x, y, p.need, tray_h), seg_w: p.seg_w, labels: it.options.clone() }
+            SegLay { tray: Frame::new(x, y, p.need, tray_h), segments: segments.clone() }
         });
         let hint = (p.hint_w > 0.0).then(|| (it.hint.clone(), p.hint_w, inner - s6 - p.hint_w, ((h - caption_line) / 2.0).round()));
         rows.push(RowLay {
@@ -212,10 +208,7 @@ fn tile_px(kit: &mut Kit, side: u32, name: &str, ink: Rgba) -> Px {
 }
 
 struct SegParts {
-    _tray: ShapeLayer,
-    _chosen: Option<ShapeLayer>,
-    focus: ShapeLayer,
-    _labels: Vec<Words>,
+    bar: Segmented,
 }
 
 struct RowParts {
@@ -250,7 +243,7 @@ struct Built {
     over_video: bool,
     lay: Layout,
     layers: usize,
-    /// Where the segment plate is now: (row, segment), none while it is hidden.
+    /// Where the cursor is on a row of options now: (row, segment), none while it is on a row without.
     seg_at: Option<(usize, usize)>,
 }
 
@@ -273,10 +266,6 @@ impl MenuSurface {
 
     fn signature(kit: &Kit, spec: &Spec, lay: &Layout) -> String {
         format!("{}|{}|{:?}|{:?}", kit.generation(), kit.text_scale, spec, lay.card)
-    }
-
-    fn seg_frame(lay: &RowLay, seg: usize) -> Option<Frame> {
-        lay.seg.as_ref().map(|s| Frame::new(lay.frame.x + s.tray.x + seg as f32 * s.seg_w, lay.frame.y + s.tray.y, s.seg_w, s.tray.h))
     }
 
     fn build(kit: &mut Kit, engine: &mut Engine, root: &Group, z: i32, v: &View, lay: Layout, sig: String) -> std::io::Result<Built> {
@@ -361,33 +350,10 @@ impl MenuSurface {
                     };
                     let seg = match &rl.seg {
                         Some(s) => {
-                            let tray_at = Frame::new(f.x + s.tray.x, f.y + s.tray.y, s.tray.w, s.tray.h);
-                            let control = kit.tokens.radius(Radius::Control);
-                            let tray = plate::shape(&kit.ui, tray_at, z + 4, plate::solid(paint.tray(), control));
-                            let chosen = (!it.options.is_empty()).then(|| {
-                                let at = Frame::new(tray_at.x + it.index.min(s.labels.len() - 1) as f32 * s.seg_w, tray_at.y, s.seg_w, tray_at.h);
-                                plate::shape(&kit.ui, at, z + 5, plate::solid(paint.seg_selected(), control))
-                            });
-                            let focus = kit.ui.scene.shape(
-                                s.seg_w as u32,
-                                tray_at.h as u32,
-                                z + 5,
-                                plate::solid(paint.seg_focus(), control),
-                                crate::kit::widgets::HIDDEN,
-                            );
-                            let mut labels = Vec::new();
-                            for (k, text) in s.labels.iter().enumerate() {
-                                let line = kit.line(TypeRole::Caption);
-                                labels.push(Words::new(
-                                    kit,
-                                    tray_at.x + k as f32 * s.seg_w,
-                                    tray_at.y + ((tray_at.h - line) / 2.0).round(),
-                                    s.seg_w,
-                                    z + 6,
-                                    &[WordLine::new(text, TypeRole::Caption, dim(ink)).aligned(Align::Centre)],
-                                )?);
-                            }
-                            Some(SegParts { _tray: tray, _chosen: chosen, focus, _labels: labels })
+                            let spec = segmented::Spec { labels: Label::words(&it.options), ask: segmented::Ask::Equal(s.tray.w), role: TypeRole::Caption, dimmed: it.disabled };
+                            let mut bar = Segmented::new(kit, None, (f.x + s.tray.x, f.y + s.tray.y), z + 4, spec)?;
+                            bar.set(kit, segmented::State { chosen: Some(it.index.min(s.segments.count() - 1)), ..Default::default() }, true)?;
+                            Some(SegParts { bar })
                         }
                         None => None,
                     };
@@ -456,26 +422,19 @@ impl MenuSurface {
         Ok(true)
     }
 
-    /// The plate under the focused segment follows the model: it is shown on the focused row of options and glides along it.
-    fn seg_focus(kit: &Kit, b: &mut Built, v: &View) {
+    /// The cursor on a row of options follows the model: the pill there is lit and moves with it, and every other row of options keeps
+    /// its pill on its choice.
+    fn seg_focus(kit: &mut Kit, b: &mut Built, v: &View) {
         let want = b.rows.get(v.index).filter(|r| r.seg.is_some()).map(|_| (v.index, v.seg));
         if want == b.seg_at {
             return;
         }
-        if let Some((i, _)) = b.seg_at.filter(|(i, _)| Some(*i) != want.map(|w| w.0))
-            && let Some(s) = b.rows.get(i).and_then(|r| r.seg.as_ref())
-        {
-            s.focus.set(crate::kit::widgets::HIDDEN);
-        }
-        if let Some((i, k)) = want
-            && let Some(f) = Self::seg_frame(&b.rows[i].lay, k)
-            && let Some(s) = b.rows[i].seg.as_ref()
-        {
-            let to = Props::at(f.x, f.y);
-            if b.seg_at.map(|(r, _)| r) == Some(i) {
-                kit.glide(&s.focus, to, Beat::Focus);
-            } else {
-                s.focus.set(to);
+        for (i, r) in b.rows.iter_mut().enumerate() {
+            if let Some(s) = &mut r.seg {
+                let cursor = want.filter(|w| w.0 == i).map(|w| w.1);
+                let state = segmented::State { chosen: Some(r.item.index.min(s.bar.count() - 1)), cursor, hover: None };
+                // A failed track leaves the pill where it was.
+                let _ = s.bar.set(kit, state, false);
             }
         }
         b.seg_at = want;
@@ -498,7 +457,7 @@ impl MenuSurface {
             Target::Row(i) => self.built.as_ref().and_then(|b| b.rows.get(i)).and_then(|r| {
                 let s = r.lay.seg.as_ref()?;
                 let x0 = r.lay.frame.x + s.tray.x;
-                (s_x >= x0 && s_x < x0 + s.tray.w).then(|| (((s_x - x0) / s.seg_w) as usize).min(s.labels.len() - 1))
+                s.segments.at(s_x - x0, 0.0)
             }),
             Target::Backdrop => None,
         };
@@ -534,7 +493,6 @@ impl MenuSurface {
     /// Describes what is on the screen to a lint: the card, the words on it, the rows' captions and the trays.
     pub fn feed_lint(&self, kit: &mut Kit, lint: &mut Lint) {
         let Some(b) = &self.built else { return };
-        let paint = Paint::of(kit);
         let card = lint.panel("menu card", b.lay.card, kit.ui.look.colour(PaletteRole::Sheet), false);
         if let Some(h) = &b.head {
             h.title.feed_lint(kit, lint, "menu title", Some(card), (0.0, 0.0));
@@ -547,20 +505,8 @@ impl MenuSurface {
             if let Some(h) = &r.hint {
                 h.feed_lint(kit, lint, &format!("menu row {i} hint"), Some(card), (0.0, 0.0));
             }
-            if let (Some(seg), Some(sl)) = (&r.seg, &r.lay.seg) {
-                let at = Frame::new(r.lay.frame.x + sl.tray.x, r.lay.frame.y + sl.tray.y, sl.tray.w, sl.tray.h);
-                let tray = lint.panel_on(&format!("menu row {i} tray"), at, paint.tray(), false, card);
-                let chosen = r.item.index.min(sl.labels.len().saturating_sub(1));
-                let under = lint.panel_on(
-                    &format!("menu row {i} chosen"),
-                    Frame::new(at.x + chosen as f32 * sl.seg_w, at.y, sl.seg_w, at.h),
-                    paint.seg_selected(),
-                    false,
-                    tray,
-                );
-                for (k, w) in seg._labels.iter().enumerate() {
-                    w.feed_lint(kit, lint, &format!("menu row {i} option {k}"), Some(if k == chosen { under } else { tray }), (0.0, 0.0));
-                }
+            if let Some(seg) = &r.seg {
+                seg.bar.feed_lint(kit, lint, &format!("menu row {i}"), card);
             }
         }
     }
@@ -665,23 +611,23 @@ mod tests {
     }
 
     #[test]
-    fn the_focus_skips_what_is_disabled_flies_between_rows_and_a_segment_moves_in_place() {
+    fn the_focus_skips_what_is_disabled_flies_between_rows_and_the_pill_moves_in_place() {
         let mut u = Up::new(Mode::Dark, 1.0, dock());
         assert!(!u.engine.flow.settling_at(u.t * 1_000_000));
         u.key(K::Down);
         assert_eq!(u.s.geometry(&u.engine)["focus"], 2);
         assert!(u.engine.flow.settling_at(u.t * 1_000_000));
         let mut p = Up::new(Mode::Dark, 1.0, power());
-        assert_eq!(p.s.geometry(&p.engine)["seg"], 1, "the plate is under the current choice");
+        assert_eq!(p.s.geometry(&p.engine)["seg"], 1, "the cursor starts on the current choice");
         let layers = p.kit.room().layers;
         p.key(K::Right);
         p.key(K::Right);
         assert_eq!(p.s.geometry(&p.engine)["seg"], 3);
         p.key(K::Down);
-        assert_eq!(p.s.geometry(&p.engine)["seg"], Value::Null, "no plate on a row without segments");
+        assert_eq!(p.s.geometry(&p.engine)["seg"], Value::Null, "no cursor on a row without segments");
         p.key(K::Up);
         assert_eq!(p.s.geometry(&p.engine)["seg"], 1);
-        assert_eq!(p.kit.room().layers, layers, "keys make no layer: the focus and the plate are moved");
+        assert_eq!(p.kit.room().layers, layers, "keys make no layer: the focus and the pill are moved");
     }
 
     #[test]
@@ -710,9 +656,8 @@ mod tests {
         let row = &g["rows"][0]["frame"];
         let (rx, ry, rh) = (row["x"].as_f64().unwrap() as f32, row["y"].as_f64().unwrap() as f32, row["h"].as_f64().unwrap() as f32);
         let b = u.s.built.as_ref().unwrap();
-        let tray = b.rows[0].lay.seg.as_ref().unwrap().tray;
-        let seg_w = b.rows[0].lay.seg.as_ref().unwrap().seg_w;
-        let x = rx + tray.x + seg_w * 2.5;
+        let sl = b.rows[0].lay.seg.as_ref().unwrap();
+        let x = rx + sl.tray.x + sl.segments.x[2] + sl.segments.w[2] / 2.0;
         let t = |n: u64| (3000 + n) * 1_000_000;
         let f1 = u.engine.focus.frame(Target::Row(1).id()).expect("a row");
         assert_eq!(u.s.pointer(&u.kit, &mut u.engine, t(0), at(f1.x + 20.0, f1.y + 10.0, 0)), None);

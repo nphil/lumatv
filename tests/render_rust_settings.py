@@ -89,8 +89,8 @@ BUTTONS_SET = {'remote': {'buttons': {'netflix': 'app:plex', 'amazon': 'nothing'
 
 
 class Scene:
-    def __init__(self, name, page, keys=(), routes=None, topics=None, theme=None, lg=None, tab=None, layout=None, foreground='com.webos.app.home'):
-        self.name, self.page, self.keys, self.foreground = name, page, list(keys), foreground
+    def __init__(self, name, page, keys=(), routes=None, topics=None, theme=None, lg=None, tab=None, layout=None, foreground='com.webos.app.home', menu=None):
+        self.name, self.page, self.keys, self.foreground, self.menu = name, page, list(keys), foreground, menu
         self.routes, self.topics, self.theme, self.lg, self.tab, self.layout = routes or {}, topics or {}, theme, lg, tab, layout
 
     def helper_routes(self):
@@ -218,6 +218,22 @@ SCENES += [
     Scene('ai-allowed', 'ai', routes=AI_ROUTES, topics={'ai': AI}, keys=['right', 'up', 'right', 'right', 'down', 'down']),
     # access can only be turned on from the phone's approval, which is not connected here: the answer says so
     Scene('ai-unavailable', 'ai', routes=AI_ROUTES, topics={'ai': AI_OFF}, keys=['right', 'right', 'ok']),
+]
+
+# ---- The glass slider: the tab bar, a segmented row of the Home & look page, a context menu's, and a hug row wider than its room
+SLIDER_ASSISTANTS = ['Claude', 'Voice assistant', 'Kitchen display', 'Garage controller', 'Workshop bench', 'Guest room hub', 'Porch camera']
+AI_MANY = dict(AI, assistants=[{'id': 'a%d' % i, 'name': name, 'paused': False, 'levels': {'state': 'always', 'playback': 'ask', 'launch': 'never', 'power': 'never'}}
+                               for i, name in enumerate(SLIDER_ASSISTANTS)])
+SLIDER_TO_WHO = ['right', 'up', 'right', 'right', 'down']
+SCENES += [
+    Scene('slider-picture', 'picture', keys=['right', 'up', 'right']),
+    Scene('slider-look', 'look', keys=['right', 'down']),
+    Scene('slider-menu', None, keys=['right'], menu={'title': 'Power', 'icon': 'power', 'width': 480, 'items': [
+        {'id': 'sleep', 'icon': 'moon', 'label': 'Sleep timer', 'options': ['Off', '15 min', '30 min', '60 min', '90 min'], 'index': 1},
+        {'id': 'restart', 'icon': 'refresh-cw', 'label': 'Restart'},
+        {'id': 'off', 'icon': 'power', 'label': 'Turn off', 'danger': True, 'detail': 'The TV goes to standby'}], 'hint': 'OK'}),
+    Scene('slider-hug-start', 'ai', routes=AI_ROUTES, topics={'ai': AI_MANY}, keys=SLIDER_TO_WHO),
+    Scene('slider-hug-end', 'ai', routes=AI_ROUTES, topics={'ai': AI_MANY}, keys=SLIDER_TO_WHO + ['right'] * 6),
 ]
 
 # ---- Home Assistant and Cameras: the schemas the helper serves for the two plugins
@@ -419,11 +435,13 @@ def play(scene, mode='dark', scale=1.0, wait=None, shot=None):
             # OK acts on its release (a hold is the help)
             extra += ['--key', '%d:ok:up' % (at + 80)]
     extra += ['--eval', '%d:lint' % (t - 200), '--eval', '%d:state' % (t - 200), '--snap', '%d:%s' % (t, shot)]
+    # a context menu is opened by its owner with its spec; the page is opened by `show`
+    opening = (lambda c: c.push('menu.open', scene.menu)) if scene.menu else (lambda c: c.push('show', {'kind': 'settings', 'page': scene.page}))
     steps = [(OPEN_AT - 300, lambda c: c.push('foreground', {'app': scene.foreground, 'home': scene.foreground == 'com.webos.app.home'})),
-             (OPEN_AT, lambda c: c.push('show', {'kind': 'settings', 'page': scene.page}))]
+             (OPEN_AT, opening)]
     helper = host.FakeHelper(scene.helper_routes())
     lg = scene.lg() if callable(scene.lg) else scene.lg or lgsettings.LgService(answers=ONLINE)
-    rc, text, chan, lg, helper = host.run(steps=steps, wait=wait or t + 800, extra=extra, lg=lg, helper=helper, text_scale=scale, mode=mode, theme=scene.theme)
+    rc, text, chan, lg, helper = host.run(steps=steps, wait=wait or t + 800, extra=extra, lg=lg, helper=helper, text_scale=scale, mode=mode, theme=scene.theme, kinds='settings,menu' if scene.menu else 'settings')
     evals = host.evals(text)
     findings = evals[0] if evals and isinstance(evals[0], list) else []
     return rc, text, helper, findings, shot if os.path.exists(shot) else None

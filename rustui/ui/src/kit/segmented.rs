@@ -14,6 +14,7 @@
 //! tray, one pill and the labels (one text layer, an image for each icon). A control sits in any group (a card, a sheet, a Settings page).
 
 use super::Kit;
+use super::lint::Lint;
 use super::button::faded;
 use super::pane::{PaneKind, decorate};
 use compositor_protocol::{Backdrop, Ease, Edges, Glass, GroupPose, PoseBinding, PoseProperties, Props, Rect, Rgba};
@@ -244,11 +245,15 @@ pub fn height(kit: &Kit, role: TypeRole) -> f32 {
     Dims::of(kit, role).height
 }
 
+/// The well's own colour: the quiet track tone of the theme.
+fn tray_tint(kit: &Kit) -> Rgba {
+    if kit.mode == Mode::Light { kit.ui.look.theme.materials.track_off } else { Rgba(0, 0, 0, 56) }
+}
+
 /// The well the segments sit in: the theme's inset material over the quiet track colour.
 fn tray_glass(kit: &Kit, h: f32) -> Glass {
     let pair = kit.ui.look.material(SmartMaterial::TimerDialWell, &ControlState::default(), MaterialContext::Nested);
-    let tint = if kit.mode == Mode::Light { kit.ui.look.theme.materials.track_off } else { Rgba(0, 0, 0, 56) };
-    let mut glass = Glass { corner_radius: (h / 2.0).floor(), tint, backdrop: Backdrop::None, tint_gradient: None, ..pair.rest };
+    let mut glass = Glass { corner_radius: (h / 2.0).floor(), tint: tray_tint(kit), backdrop: Backdrop::None, tint_gradient: None, ..pair.rest };
     let depth = kit.tokens.depth_scale.max(0.0);
     if let Some(d) = &mut glass.depth {
         d.offset *= depth;
@@ -423,6 +428,30 @@ impl Segmented {
     /// The pill's layer, to find it on the screen.
     pub fn pill_layer(&self) -> &GlassLayer {
         &self.pill
+    }
+
+    /// Describes the control to a lint: the tray under `under`, the pill on the tray and each label that shows, on the tray or the pill.
+    pub fn feed_lint(&self, kit: &mut Kit, lint: &mut Lint, name: &str, under: usize) {
+        let dims = self.layout.dims;
+        let tray = lint.panel_on(&format!("{name} tray"), self.frame(), tray_tint(kit), false, under);
+        let pill = self.state.pill().map(|i| {
+            let at = self.at.0 + self.layout.x[i] - self.scroll;
+            lint.panel_on(&format!("{name} pill"), Frame::new(at, self.at.1 + dims.inset, self.layout.w[i], dims.pill_h()), kit.ui.look.colour(PaletteRole::GlassRaised), false, tray)
+        });
+        let ink = Inks::of(kit, self.dimmed);
+        let plain = kit.ty(self.role);
+        for (i, l) in self.labels.iter().enumerate() {
+            let Some(seg) = self.segment(i) else { continue };
+            let on = if self.state.pill() == Some(i) { pill.unwrap_or(tray) } else { tray };
+            let colour = ink.of_segment(i, self.state);
+            let (w, h) = match l {
+                Label::Word(w) => (kit.ui.fonts.measure(w, if self.state.chosen == Some(i) { heavy(kit, self.role) } else { plain }).width, line_height(plain)),
+                Label::Icon(_) => (dims.glyph, dims.glyph),
+            };
+            // the text sits centred in its segment; the box that holds it starts on a whole pixel
+            let rect = Frame::new((self.at.0 + self.layout.x[i] - self.scroll + (self.layout.w[i] - w) / 2.0).floor(), (seg.y + (dims.height - h) / 2.0).round(), w.ceil() + 1.0, h);
+            lint.word_at(&format!("{name} option {i}"), rect, colour, plain.px, colour == ink.quiet, Some(on));
+        }
     }
 
     pub fn set_dimmed(&mut self, kit: &mut Kit, dimmed: bool) {
