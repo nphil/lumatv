@@ -443,7 +443,12 @@ impl Home {
             click_press: None,
             helper_up: false,
             dock: Dock::default(),
-            focus: Focus::new(),
+            focus: {
+                // the bar is entered and left by where its controls are drawn, never by what it remembers
+                let mut focus = Focus::new();
+                focus.set_framed(STATUS);
+                focus
+            },
             apps: Apps::default(),
             search: Search::default(),
             editor: None,
@@ -520,6 +525,13 @@ impl Home {
         let file = grid::for_file(layout, &self.shipped_layout);
         let text = serde_json::to_string_pretty(&file).unwrap_or_default() + "\n";
         out.push(Effect::Write { path: "theme/layout.json".into(), text });
+    }
+
+    /// The cards are drawn again: the editor's bar pushes the grid down (and its close lifts it back), so the same layout is drawn in other frames, and a
+    /// layout that is the same as before would not bring the cards to them.
+    fn restage_cards(&mut self) {
+        self.layout_rev += 1;
+        self.dirty = true;
     }
 
     /// Home draws `layout` now (the editor's preview); nothing is written.
@@ -2858,6 +2870,7 @@ impl Home {
                     ed.unregister(&mut self.focus);
                     for (_, s) in &mut self.smarts { s.leave(); }
                     self.apply_layout(ed.orig);
+                    self.restage_cards();
                 }
             }
             self.close_layer();
@@ -2913,6 +2926,7 @@ impl Home {
         let preview = ed.work.clone();
         self.editor = Some(ed);
         self.preview_layout(preview);
+        self.restage_cards();
         self.open_layer(Layer::Edit, SCOPE_EDIT);
         self.register_editor();
         self.redraw(out);
@@ -3080,6 +3094,7 @@ impl Home {
         self.close_layer();
         ed.unregister(&mut self.focus);
         self.apply_layout(ed.orig);
+        self.restage_cards();
         // no item menu is left open on a card the editor was arranging
         for (_, s) in &mut self.smarts {
             s.leave();
@@ -3388,19 +3403,22 @@ impl Home {
     // ---- the tile menu
     fn open_tile_menu(&mut self, out: &mut Vec<Effect>) {
         if let Some(p) = self.dock.focused().cloned() {
-            let app = json!({"id": p.id, "title": p.title, "iconUrl": p.icon, "params": p.params, "onDock": true, "unmovable": p.unmovable, "removable": p.removable});
+            let app = json!({"id": p.id, "title": p.title, "iconUrl": p.icon, "params": p.params, "onDock": true, "permanent": p.permanent, "removable": p.removable});
             self.open_menu(app, "dock", out);
         }
     }
 
     pub fn menu_rows(app: &Value, source: &str) -> Vec<MenuRow> {
         let on_dock = app.get("onDock").and_then(Value::as_bool).unwrap_or(false);
-        let unmovable = app.get("unmovable").and_then(Value::as_bool).unwrap_or(false);
+        let permanent = app.get("permanent").and_then(Value::as_bool).unwrap_or(false);
         let hidden = app.get("hidden").and_then(Value::as_bool).unwrap_or(false);
         let mut rows = vec![MenuRow { id: "open", label: "Open".into(), danger: false }];
-        if on_dock && !unmovable {
+        if on_dock {
             rows.push(MenuRow { id: "move", label: "Move on the dock".into(), danger: false });
-            rows.push(MenuRow { id: "hide-dock", label: "Hide from the dock".into(), danger: false });
+            // All Apps moves like any tile but is never hidden, so the library stays reachable
+            if !permanent {
+                rows.push(MenuRow { id: "hide-dock", label: "Hide from the dock".into(), danger: false });
+            }
         }
         if source == "library" {
             rows.push(MenuRow { id: if hidden { "show" } else { "hide" }, label: if hidden { "Show".into() } else { "Hide".into() }, danger: false });
@@ -4702,6 +4720,22 @@ mod tests {
     }
 
     #[test]
+    fn on_opening_the_editor_the_cards_are_drawn_in_its_grid_clear_of_the_bar_and_the_ring_is_the_selected_cards_frame() {
+        let mut h = smart_home(json!([lamp()]));
+        let rev = h.chrome_rev();
+        let mut out = Vec::new();
+        h.edit_home("smart", &mut out);
+        assert_ne!(h.chrome_rev(), rev, "the cards are drawn again in the editor's grid, though the layout is the same");
+        let ed = h.editor.as_ref().expect("the editor");
+        let card = ed.card().expect("the selected card");
+        assert_eq!(Some(h.rect(&card)), ed.sel_rect(), "the card is drawn where the editor puts its ring");
+        let bar_bottom = (super::super::editor::BAR_Y + ed.bar_h()) as i32;
+        for c in grid::entries(&ed.work).iter().filter(|c| !c.hidden) {
+            assert!(h.rect(c).y >= bar_bottom, "{} clears the bar: {:?} under {bar_bottom}", c.id, h.rect(c));
+        }
+    }
+
+    #[test]
     fn the_layout_editor_arranges_the_items_of_a_smart_home_card_with_its_items_button_and_never_switches_one() {
         use super::super::editor::Zone;
         let mut h = smart_home(json!([lamp(), number_sensor()]));
@@ -5141,6 +5175,14 @@ mod tests {
         let out = press(&mut h, "ok", 4300);
         assert!(out.iter().any(|e| matches!(e, Effect::Write { path, text } if path == "theme/theme.json" && text.contains("dockOrder"))));
         assert!(!h.dock.moving);
+    }
+
+    #[test]
+    fn all_apps_can_be_moved_from_its_menu_and_never_hidden_or_removed() {
+        let mut h = home();
+        h.dock.focus(0);
+        h.open_tile_menu(&mut Vec::new());
+        assert_eq!(h.menu.iter().map(|r| r.id).collect::<Vec<_>>(), vec!["open", "move", "rename"]);
     }
 
     fn removals(out: &[Effect]) -> usize {

@@ -17,7 +17,7 @@ use crate::kit::glyph;
 use crate::kit::mend::Mend;
 use crate::kit::motion::Beat;
 use crate::kit::{Engine, Kit, Lifted, icon};
-use crate::settings::row::{Face, Kind, Row, Tone};
+use crate::settings::row::{Face, Kind, Nest, Row, Tone};
 use compositor_protocol::{Edges, Fill, GroupPose, Props, Rect, Rgba, Shape};
 use lumatv_tokens::{Radius, TypeRole};
 use ui::components::Align;
@@ -135,6 +135,8 @@ pub struct RowArt {
     _plate: Option<ShapeLayer>,
     _arrows: Vec<ImageLayer>,
     _bars: Vec<ShapeLayer>,
+    /// A child row's connector: the stem down from its parent and the elbow to its tile.
+    _stem: Vec<ShapeLayer>,
     /// A code row's QR code.
     _code: Option<ImageLayer>,
     mark: Option<ImageLayer>,
@@ -157,7 +159,7 @@ pub fn signature(row: &Row) -> String {
     let value = if row.kind == Kind::Slider { String::new() } else { row.value.clone() };
     let own = if row.kind == Kind::Value { format!("{}", row.selected) } else { String::new() };
     format!(
-        "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{:?}|{}",
+        "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{:?}|{}|{:?}|{}",
         row.kind,
         row.icon,
         row.label,
@@ -180,7 +182,9 @@ pub fn signature(row: &Row) -> String {
         row.zones,
         face,
         row.tone,
-        row.mark.is_some()
+        row.mark.is_some(),
+        row.nest,
+        row.accent
     )
 }
 
@@ -331,6 +335,7 @@ impl RowArt {
             _plate: None,
             _arrows: Vec::new(),
             _bars: Vec::new(),
+            _stem: Vec::new(),
             _code: None,
             mark: None,
             trailing: Trailing::None,
@@ -539,8 +544,20 @@ impl RowArt {
         let sz = env.sz;
         // the tile
         let side = sz.tile.round() as u32;
-        let at = Props::at(self.rect.x + sz.s6, mid(&self.rect, side as f32));
+        let tile_x = self.rect.x + sz.s6 + self.geom.indent;
+        let at = Props::at(tile_x, mid(&self.rect, side as f32));
         self.tile = make_tile(env, (&row.icon, row.face.as_ref()), (row.enabled, row.accent), at, side, sz.glyph)?;
+        if row.nest != Nest::None {
+            // the stem hangs from the middle of the parent's tile; the last child's ends at its own elbow
+            let (thin, ink) = (2.0, faded(env.paint.ink3, 0.6));
+            let stem_x = self.rect.x + sz.s6 + (sz.tile / 2.0).round() - thin / 2.0;
+            let elbow_y = mid(&self.rect, thin);
+            let down = if row.nest == Nest::LastChild { elbow_y + thin - self.rect.y } else { self.rect.h };
+            let z = env.z + 2;
+            let stem = make_shape(env, thin, down, z, pill(ink, CLEAR, 0.0, 0.0), Props::at(stem_x, self.rect.y));
+            let elbow = make_shape(env, (tile_x - sz.s2 - stem_x).max(thin), thin, z, pill(ink, CLEAR, 0.0, 0.0), Props::at(stem_x, elbow_y));
+            self._stem.extend([stem, elbow]);
+        }
         // the words
         let geom = self.geom.clone();
         let (tl, tc) = (env.kit.ty(TypeRole::Label), env.kit.ty(TypeRole::Caption));

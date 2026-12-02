@@ -25,8 +25,15 @@ use std::time::Duration;
 pub const HOST: &str = "cloudfront.xp-assets.aiv-cdn.net";
 pub const CERT_DIR: &str = "/media/cryptofs/apps/usr/palm/applications/amazon/bin/certs";
 pub const JAIL_HOSTS: &str = "/var/palm/jail/amazon/etc/hosts";
+const APPINFO: &str = "/media/cryptofs/apps/usr/palm/applications/amazon/appinfo.json";
 /// Prime Video's application id.
 pub const APP: &str = "amazon";
+/// The Prime Video version installed on the TV, as its `appinfo.json` names it (`None`: not installed or not readable). The privacy
+/// status carries it so a player the filter does not know is reported with the version that came with it.
+pub fn installed_version(paths: &Paths) -> Option<String> {
+    let info = read_json(&paths.system(APPINFO)).ok()?;
+    info.get("version")?.as_str().filter(|v| !v.is_empty()).map(str::to_owned)
+}
 const OLD_CA_SHA: &str = "4ca2f57b4a9958bf7743c9234aa12e80efaf7dcd8351ad624874666b700ef4f6";
 #[derive(Serialize, Deserialize)]
 struct Identity {
@@ -439,6 +446,16 @@ fn note(notes: &Mutex<Vec<String>>, line: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_installed_prime_version_is_the_one_its_appinfo_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths { root: dir.path().join("root"), data: dir.path().join("state") };
+        assert_eq!(installed_version(&paths), None, "not installed");
+        atomic(&paths.system(APPINFO), br#"{"id":"amazon","version":"3.0.412"}"#, false).unwrap();
+        assert_eq!(installed_version(&paths).as_deref(), Some("3.0.412"));
+        atomic(&paths.system(APPINFO), br#"{"id":"amazon"}"#, false).unwrap();
+        assert_eq!(installed_version(&paths), None, "no version named");
+    }
     #[test]
     fn per_tv_ca_is_unique_and_server_has_no_ca_key() {
         let a = identity().unwrap();

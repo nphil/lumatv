@@ -70,6 +70,7 @@ fn rows(c: &Ctx) -> Vec<Row> {
         .label("Keep apps ready")
         .help("Marquee, Netflix, Prime Video, Apple TV and Live TV wait in the background, so a press of their button opens them faster. They use memory: the last in the list is closed first when it runs short.")
         .on(on)
+        .admin()
         .act(|a| match a {
             Arg::Toggle(v) => vec![Op::Patch(patch_of("system.prewarm.on", json!(v)))],
             _ => Vec::new(),
@@ -79,7 +80,7 @@ fn rows(c: &Ctx) -> Vec<Row> {
     for (i, id) in now.iter().enumerate() {
         let (_, name, icon) = APPS.iter().find(|a| a.0 == *id).copied().unwrap_or(("", id, "tv"));
         let list = now.clone();
-        let mut row = Row::nudge(&format!("app:{id}")).tab(0).icon(icon).label(name).value(&format!("{}", i + 1)).enabled(on);
+        let mut row = Row::nudge(&format!("app:{id}")).tab(0).icon(icon).label(name).value(&format!("{}", i + 1)).enabled(on).admin();
         row.detail = state_of(c, id).into();
         rows.push(row.act(move |a| match a {
             // Left is earlier (kept longer), right is later.

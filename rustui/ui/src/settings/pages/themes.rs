@@ -24,7 +24,8 @@ fn rows(c: &Ctx) -> Vec<Row> {
                 icon: format!("theme:{name}:{}", family.id),
                 ..Card::default()
             }).collect();
-            let mut row = Row::cards(&format!("themes:{name}:{line}"), cards).tab(tab).admin();
+            // the palette, colours and material are the signed-in profile's own keys (`profile-scope.json`), so any profile may choose
+            let mut row = Row::cards(&format!("themes:{name}:{line}"), cards).tab(tab);
             row.cols = columns;
             row.index = families.iter().position(|family| selected == Some(family.id));
             row = row.act(move |arg| match arg {

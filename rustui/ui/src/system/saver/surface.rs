@@ -1,4 +1,4 @@
-//! The saver drawn: black over everything, and in it one block of a few dim marks that moves, drifts and dims (the numbers are
+//! The saver drawn: black over everything, and in it one block of a few dim marks that glides and dims (the numbers are
 //! [`look`](super::look)'s, the timeline [`model`](super::model)'s): an analog clock (a hairline ring and twelve ticks, an hour and a minute
 //! hand and a second hand that sweeps, each with a hint of glow), the date, the weather, and the rows of the saver's small areas
 //! ([`glance`]: slots and notices). Nothing is brighter than the cap: every colour is made from the dark material's inks at a fraction of it
@@ -6,13 +6,14 @@
 //!
 //! The clock is three pictures of the CPU's raster (the compositor draws pictures, not rotated shapes): the face once, the hands every
 //! [`HANDS_MS`], the second hand every [`SWEEP_MS`] over the small region it touched. A reduced-motion setting steps the second hand once a
-//! second and keeps the moves of the block (they are burn-in care). The layers are made when the saver comes up (or what it says changes)
+//! second and keeps the glide of the block (it is burn-in care). The glide is the compositor's: one linear run of every layer's position (and
+//! its brightness) from bounce to bounce, issued when the last one ends, so a frame costs this process nothing and no clock is drawn again for it. The layers are made when the saver comes up (or what it says changes)
 //! and dropped when it has gone: nothing hidden is kept alive.
 
 use super::clock::{self, Canvas, Palette, Px};
 use super::glance::{Glance, Kind as RowKind};
-use super::look::{self, INK1, INK2};
-use super::model::{Saver, View};
+use super::look::{self, FADE_IN_MS, INK1, INK2};
+use super::model::{Run, Saver, View};
 use crate::host::clock::{civil_at, system_offset_s};
 use crate::kit::Kit;
 use crate::kit::icon;
@@ -36,8 +37,6 @@ pub const SWEEP_MS: u64 = 100;
 pub const SWEEP_REDUCED_MS: u64 = 1000;
 /// The hour and minute hands are drawn again this often (the minute hand's tip moves 1.5 pixels).
 pub const HANDS_MS: u64 = 6000;
-/// Black comes in over this long when the saver comes up.
-pub const FADE_IN_MS: u32 = 700;
 /// The gap between the clock and the words.
 const GAP: f32 = 64.0;
 
@@ -144,9 +143,14 @@ pub struct SaverSurface {
     built: Option<Built>,
     plate: Option<ShapeLayer>,
     shown: bool,
-    faded: bool,
     reduced: bool,
-    last: Option<((i32, i32), f32)>,
+    /// Where the block was and how bright when it was last drawn.
+    last: Option<((f32, f32), f32)>,
+    /// The run the layers are flying, and when it was sent.
+    flight: Option<(u64, Run)>,
+    /// When the glide is to be looked at again: the end of the run, or the start of the glide while the black comes in.
+    again: Option<u64>,
+    carry: bool,
     sweep_at: u64,
     hands_at: u64,
     minute: u64,
@@ -182,7 +186,7 @@ fn fit(kit: &mut Kit, style: ui::components::Style, text: &str, max: f32) -> Str
 
 impl SaverSurface {
     pub fn new(z: i32) -> Self {
-        Self { z, built: None, plate: None, shown: false, faded: false, reduced: false, last: None, sweep_at: 0, hands_at: 0, minute: 0, leaving_until: None }
+        Self { z, built: None, plate: None, shown: false, reduced: false, last: None, flight: None, again: None, carry: false, sweep_at: 0, hands_at: 0, minute: 0, leaving_until: None }
     }
 
     pub fn is_up(&self) -> bool {
@@ -410,7 +414,7 @@ impl SaverSurface {
         self.leaving_until = None;
         self.put_plate(kit);
         let b = self.built.as_ref().expect("built above");
-        let pos = (view.pos.0 as f32, view.pos.1 as f32);
+        let pos = view.pos;
         let fading_in = !self.shown;
         if fading_in {
             if let Some(p) = &self.plate {
@@ -422,52 +426,72 @@ impl SaverSurface {
                 layer.animate(lit((pos.0 + at.0, pos.1 + at.1), view.level), FADE_IN_MS, Ease::Out);
             }
             self.shown = true;
-            self.faded = false;
             self.sweep_at = now_ms;
             self.hands_at = now_ms + HANDS_MS;
             self.minute = now_ms / 60_000;
         } else if rebuilt {
             // what it says changed: the new layers take the place of the old at once
             for (layer, at) in Self::each(b) {
-                layer.set(if self.faded { gone((pos.0 + at.0, pos.1 + at.1)) } else { lit((pos.0 + at.0, pos.1 + at.1), view.level) });
+                layer.set(lit((pos.0 + at.0, pos.1 + at.1), view.level));
             }
-        } else {
-            let out = view.fade <= 0.0;
-            if out && !self.faded {
-                for (layer, at) in Self::each(b) {
-                    layer.animate(gone((pos.0 + at.0, pos.1 + at.1)), view.fade_ms.max(1), Ease::In);
+        }
+        if fading_in || rebuilt {
+            self.flight = None;
+            self.again = None;
+        }
+        match view.run {
+            // a run is sent when the last one has ended (or there was none), and again when the panel takes the dim over or gives it back: the
+            // brightness it flies to changes with it. A layer is never set while it flies, which would cut the run short.
+            Some(run) => {
+                if self.again.is_none_or(|t| now_ms >= t) || view.carry != self.carry {
+                    let ms = u32::try_from(run.until.saturating_sub(now_ms)).unwrap_or(u32::MAX).max(1);
+                    for (layer, at) in Self::each(b) {
+                        layer.animate(lit((run.to.0 + at.0, run.to.1 + at.1), run.level), ms, Ease::Linear);
+                    }
+                    self.flight = Some((now_ms, run));
+                    self.again = Some(run.until);
                 }
-                self.faded = true;
-            } else if !out && self.faded {
-                for (layer, at) in Self::each(b) {
-                    layer.set(Props { opacity: 0.0, ..Props::at(pos.0 + at.0, pos.1 + at.1) });
-                    layer.animate(lit((pos.0 + at.0, pos.1 + at.1), view.level), view.fade_ms.max(1), Ease::Out);
-                }
-                self.faded = false;
-            } else if !self.faded && self.last != Some((view.pos, view.level)) {
-                for (layer, at) in Self::each(b) {
-                    layer.set(lit((pos.0 + at.0, pos.1 + at.1), view.level));
+            }
+            // no run: the black is still coming in, or the block has no room to glide in and only dims
+            None => {
+                self.flight = None;
+                self.again = (now_ms < view.glide_at).then_some(view.glide_at);
+                if now_ms >= view.glide_at && !rebuilt && self.last.is_some_and(|(_, level)| level != view.level) {
+                    for (layer, at) in Self::each(b) {
+                        layer.set(lit((pos.0 + at.0, pos.1 + at.1), view.level));
+                    }
                 }
             }
         }
+        self.carry = view.carry;
         self.last = Some((view.pos, view.level));
         Ok(true)
+    }
+
+    /// Where the block is `at` ms on the clock of `apply`, along the run the layers are flying.
+    fn glide_at(&self, at: u64) -> Option<(f32, f32)> {
+        let (sent, run) = self.flight?;
+        let done = (at.min(run.until).saturating_sub(sent)) as f32 / (run.until.saturating_sub(sent)).max(1) as f32;
+        Some((run.from.0 + (run.to.0 - run.from.0) * done, run.from.1 + (run.to.1 - run.from.1) * done))
     }
 
     /// Takes the saver off the screen over a layer beat; the layers are dropped when it has gone (`tick`).
     fn leave(&mut self, kit: &Kit, now_ms: u64) -> bool {
         if self.shown {
             let ms = kit.beat_ms(Beat::Layer).max(1);
-            if let (Some(b), Some((pos, _))) = (&self.built, self.last) {
+            // it goes on gliding while it fades
+            let pos = self.glide_at(now_ms + u64::from(ms)).or(self.last.map(|(p, _)| p));
+            if let (Some(b), Some(pos)) = (&self.built, pos) {
                 for (layer, at) in Self::each(b) {
-                    layer.animate(gone((pos.0 as f32 + at.0, pos.1 as f32 + at.1)), ms, Ease::In);
+                    layer.animate(gone((pos.0 + at.0, pos.1 + at.1)), ms, Ease::In);
                 }
             }
             if let Some(p) = &self.plate {
                 p.animate(gone((0.0, 0.0)), ms, Ease::In);
             }
             self.shown = false;
-            self.faded = false;
+            self.flight = None;
+            self.again = None;
             self.leaving_until = Some(now_ms + u64::from(ms) + 40);
         }
         self.leaving_until.is_some()
@@ -484,7 +508,7 @@ impl SaverSurface {
                 self.last = None;
             }
         }
-        if !self.shown || self.faded {
+        if !self.shown {
             return false;
         }
         let Some(b) = &mut self.built else { return false };
@@ -498,16 +522,24 @@ impl SaverSurface {
             self.sweep_at = (now_ms / step + 1) * step;
         }
         let minute = now_ms / 60_000;
-        if minute != self.minute {
-            self.minute = minute;
-            return true;
-        }
-        false
+        let turned = minute != self.minute;
+        self.minute = minute;
+        turned
+    }
+
+    /// The glide's next run is to be sent (the layers fly each run themselves: this is asked once a run, not once a frame).
+    pub fn glide_due(&self, now_ms: u64) -> bool {
+        self.shown && self.again.is_some_and(|t| now_ms >= t)
+    }
+
+    /// When the glide is next looked at.
+    pub fn glide_next_at(&self) -> Option<u64> {
+        self.again.filter(|_| self.shown)
     }
 
     pub fn due_at(&self) -> Option<u64> {
         let mut due = self.leaving_until;
-        if self.shown && !self.faded {
+        if self.shown {
             due = [due, Some(self.sweep_at), Some(self.hands_at), Some((self.minute + 1) * 60_000)].into_iter().flatten().min();
         }
         due
@@ -517,16 +549,17 @@ impl SaverSurface {
     pub fn restyle(&mut self) {
         self.built = None;
         self.last = None;
+        self.flight = None;
+        self.again = None;
     }
 
     /// Where things are, for the harness and the tests: the block, the clock, every word, in screen pixels.
     pub fn geometry(&self) -> Value {
         let Some(b) = &self.built else { return json!({"up": false}) };
-        let pos = self.last.map_or((0.0, 0.0), |(p, _)| (p.0 as f32, p.1 as f32));
+        let pos = self.last.map_or((0.0, 0.0), |(p, _)| p);
         let r = |f: Frame| json!({"x": f.x + pos.0, "y": f.y + pos.1, "w": f.w, "h": f.h});
         json!({
             "up": self.shown,
-            "faded": self.faded,
             "block": {"x": pos.0, "y": pos.1, "w": b.block.0, "h": b.block.1},
             "clock": {"x": pos.0 + b.clock.at.0, "y": pos.1 + b.clock.at.1, "d": b.clock.d},
             "level": self.last.map(|(_, l)| l),
@@ -547,8 +580,10 @@ impl SaverSurface {
             return;
         }
         let (Some(b), Some((pos, _))) = (&self.built, self.last) else { return };
+        // audited at the whole pixel the block rests on: it glides between pixels, but the words are laid out on whole ones
+        let pos = (pos.0.round(), pos.1.round());
         for w in &b.words {
-            let f = Frame::new(w.frame.x + pos.0 as f32, w.frame.y + pos.1 as f32, w.frame.w, w.frame.h);
+            let f = Frame::new(w.frame.x + pos.0, w.frame.y + pos.1, w.frame.w, w.frame.h);
             lint.word_at(&w.name, f, w.ink, w.px, true, None);
         }
     }
@@ -569,7 +604,7 @@ mod tests {
 
     fn rig(scale: f32) -> (ui::testing::Harness, Kit, Saver, SaverSurface) {
         let (h, kit) = testkit::kit(scale);
-        let cfg = Config::from_theme(&json!({}), false, 90);
+        let cfg = Config::from_theme(&json!({}), false);
         let mut saver = Saver::new(cfg, "test", 7);
         saver.force(true, NOW);
         (h, kit, saver, SaverSurface::new(1020))
@@ -648,22 +683,27 @@ mod tests {
     }
 
     #[test]
-    fn it_comes_in_on_black_moves_through_a_fade_dims_and_goes_when_the_saver_does() {
+    fn it_comes_in_on_black_glides_run_after_run_without_a_stop_dims_and_goes_when_the_saver_does() {
         let (_h, mut kit, mut saver, mut s) = rig(1.0);
         let g = glance_of(1, false);
         assert!(s.apply(&mut kit, &mut saver, &g, NOW).unwrap());
         assert!(s.is_up() && s.due_at().is_some(), "the sweep wants a tick");
-        let spot = s.geometry()["block"].clone();
-        // a move: faded out for its time, then the new spot
-        let move_at = NOW + 60_000 + 2000 + 10;
-        saver.update(&Input::Tick, move_at);
-        s.apply(&mut kit, &mut saver, &g, move_at).unwrap();
-        assert!(s.geometry()["faded"].as_bool().unwrap(), "fading out for the move");
-        let again = move_at + 2000 + 10;
-        saver.update(&Input::Tick, again);
-        s.apply(&mut kit, &mut saver, &g, again).unwrap();
-        assert!(!s.geometry()["faded"].as_bool().unwrap());
-        assert_ne!(s.geometry()["block"], spot, "at another spot");
+        assert!(s.flight.is_none() && s.again == Some(NOW + u64::from(FADE_IN_MS)), "the block holds while the black comes in, then glides");
+        // every run is sent when the last has ended and none is cut short or sent again in between
+        let mut now = NOW + u64::from(FADE_IN_MS);
+        let mut ends = Vec::new();
+        for _ in 0..12 {
+            saver.update(&Input::Tick, now);
+            assert!(s.glide_due(now) && s.glide_next_at() <= Some(now), "the glide is looked at again at {now}");
+            s.apply(&mut kit, &mut saver, &g, now).unwrap();
+            let (sent, run) = s.flight.expect("a run is flying");
+            assert!(run.until > now && s.glide_next_at() == Some(run.until), "{now} {run:?}");
+            s.apply(&mut kit, &mut saver, &g, now + 1).unwrap();
+            assert_eq!(s.flight.unwrap().0, sent, "a run is not sent twice");
+            ends.push(run.until);
+            now = run.until;
+        }
+        assert!(ends.windows(2).all(|w| w[1] > w[0]), "{ends:?}");
         // dimmed over the minutes
         let late = NOW + 25 * 60_000;
         saver.update(&Input::Tick, late);
@@ -690,7 +730,7 @@ mod tests {
         assert!(next > first && next - first <= SWEEP_MS, "{first} {next}");
         let (_h2, kit2) = testkit::kit(1.0);
         let mut kit2 = kit2;
-        let mut saver2 = Saver::new(Config::from_theme(&json!({}), true, 90), "t", 1);
+        let mut saver2 = Saver::new(Config::from_theme(&json!({}), true), "t", 1);
         saver2.force(true, NOW);
         let mut s2 = SaverSurface::new(1020);
         s2.apply(&mut kit2, &mut saver2, &g, NOW).unwrap();

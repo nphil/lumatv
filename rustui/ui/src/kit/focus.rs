@@ -98,6 +98,8 @@ pub struct Focus {
     memory: Vec<(Region, Id)>,
     /// The control under the pointer while the cue is live; never the focus.
     hover: Option<Id>,
+    /// Regions whose controls are picked by their frames alone, never by what the region remembers (the status bar).
+    framed: Vec<Region>,
 }
 
 impl Focus {
@@ -155,6 +157,28 @@ impl Focus {
 
     pub fn frame(&self, id: Id) -> Option<Frame> {
         self.entries.iter().find(|e| e.id == id).map(|e| e.frame)
+    }
+
+    /// Marks `region` as picked by frames: a vertical move into or out of it takes the control whose frame overlaps the mover's, the nearest
+    /// centre among those, else the nearest; the region's memory is not asked. Any arrangement of the controls works.
+    pub fn set_framed(&mut self, region: Region) {
+        if !self.framed.contains(&region) {
+            self.framed.push(region);
+        }
+    }
+
+    /// The control of `region` that `dir` from `from` (at `frame`) lands on by frames: overlapping first, then the nearest centre across the axis,
+    /// else the nearest.
+    fn by_frames(&self, from: Id, frame: Frame, dir: Dir, region: Region, fallback: Id) -> Id {
+        let fc = frame.centre();
+        let mine: Vec<&Entry> = self.directional(from, frame, dir).filter(|c| c.region == region).collect();
+        let across = |c: &&Entry| match dir {
+            Dir::Left | Dir::Right => (c.frame.centre().1 - fc.1).abs(),
+            Dir::Up | Dir::Down => (c.frame.centre().0 - fc.0).abs(),
+        };
+        let over = mine.iter().filter(|c| Self::in_beam(&frame, &c.frame, dir)).min_by(|a, b| across(a).total_cmp(&across(b)));
+        let pick = over.or_else(|| mine.iter().min_by(|a, b| Self::cost(&frame, &a.frame, dir).total_cmp(&Self::cost(&frame, &b.frame, dir))));
+        pick.map_or(fallback, |c| c.id)
     }
 
     pub fn region(&self, id: Id) -> Option<Region> {
@@ -348,6 +372,9 @@ impl Focus {
             None if vertical => nearest(&|c| c.region != region)?,
             None => return None,
         };
+        if best.region != region && (self.framed.contains(&region) || self.framed.contains(&best.region)) {
+            return Some(self.by_frames(from, frame, dir, best.region, best.id));
+        }
         if best.region != region
             && let Some(m) = self.remembered(best.region).filter(|m| *m != from && self.is_live(*m))
             && let Some(me) = self.entry(m)
@@ -553,5 +580,61 @@ mod tests {
         fo.focus(Id(2));
         assert_eq!(fo.step(Dir::Right), Moved::To(Id(2), Id(3)));
         assert_eq!(fo.step(Dir::Up), Moved::To(Id(3), Id(1)));
+    }
+
+    /// A bar of controls `(x, w)` over two cards, the clock's (20, left) and weather's (21, right); the bar's memory is its last control.
+    fn bar_over_cards(bar: &[(f32, f32)]) -> Focus {
+        let mut fo = Focus::new();
+        fo.set_framed(BAR);
+        for (i, &(x, w)) in bar.iter().enumerate() {
+            fo.register(Id(10 + i as u32), f(x, 54.0, w, 60.0), BAR, Scope::BASE);
+        }
+        fo.register(Id(20), f(64.0, 134.0, 584.0, 222.0), WIDGETS, Scope::BASE);
+        fo.register(Id(21), f(1423.0, 134.0, 433.0, 480.0), WIDGETS, Scope::BASE);
+        fo.focus(Id(10 + bar.len() as u32 - 1));
+        fo
+    }
+
+    #[test]
+    fn up_from_the_clock_lands_on_the_profile_pill_and_from_weather_on_the_button_over_it_not_the_bars_last() {
+        // a pill over the clock, three buttons across the right; the bar's memory (the last button) is over neither
+        let mut fo = bar_over_cards(&[(64.0, 200.0), (1450.0, 60.0), (1550.0, 60.0), (1760.0, 60.0)]);
+        fo.focus(Id(20));
+        assert_eq!(fo.step(Dir::Up), Moved::To(Id(20), Id(10)));
+        assert_eq!(fo.step(Dir::Down), Moved::To(Id(10), Id(20)));
+        fo.focus(Id(21));
+        assert_eq!(fo.step(Dir::Up), Moved::To(Id(21), Id(12)), "weather's centre 1639 is nearest the control centred at 1580");
+        assert_eq!(fo.step(Dir::Down), Moved::To(Id(12), Id(21)));
+    }
+
+    #[test]
+    fn any_bar_arrangement_is_reached_and_left_by_frames() {
+        // (bar, the control Up from the clock reaches, the control Up from weather reaches)
+        type Bar = &'static [(f32, f32)];
+        let cases: [(Bar, u32, u32); 3] = [
+            // the pill in the middle of the bar, over neither card: the nearest to each
+            (&[(700.0, 300.0), (1500.0, 60.0)], 10, 11),
+            // the buttons moved to the left, over the clock: the one whose centre is nearest the card's
+            (&[(64.0, 60.0), (140.0, 60.0), (300.0, 60.0), (1500.0, 60.0)], 12, 13),
+            // a narrow bar over weather alone
+            (&[(1600.0, 80.0)], 10, 10),
+        ];
+        for (bar, clock_up, weather_up) in cases {
+            let mut fo = bar_over_cards(bar);
+            fo.focus(Id(20));
+            assert_eq!(fo.step(Dir::Up), Moved::To(Id(20), Id(clock_up)), "clock up: {bar:?}");
+            fo.focus(Id(21));
+            assert_eq!(fo.step(Dir::Up), Moved::To(Id(21), Id(weather_up)), "weather up: {bar:?}");
+        }
+        // down from each control of the buttons-left bar goes to the card under it
+        let mut fo = bar_over_cards(&[(64.0, 60.0), (140.0, 60.0), (300.0, 60.0), (1500.0, 60.0)]);
+        for (control, card) in [(10, 20), (11, 20), (12, 20), (13, 21)] {
+            fo.focus(Id(control));
+            assert_eq!(fo.step(Dir::Down), Moved::To(Id(control), Id(card)), "down from {control}");
+        }
+        // a pill over the gap between the cards goes down to the nearest card
+        let mut fo = bar_over_cards(&[(700.0, 300.0), (1500.0, 60.0)]);
+        fo.focus(Id(10));
+        assert_eq!(fo.step(Dir::Down), Moved::To(Id(10), Id(20)));
     }
 }

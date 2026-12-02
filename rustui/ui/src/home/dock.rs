@@ -1,7 +1,8 @@
 //! The dock's model (`Dock.qml`'s logic without its drawing): the launch points as the person has them (LG's list is what is installed;
 //! theme `apps.dockHide` and `apps.dockOrder` are the person's own, and a tile they never placed keeps its place after the ones they did;
-//! LG's own first tile stays first), the tile size and columns that fit the card, the row that is scrolled to, a tile picked up and moved along the
-//! order (`orderChanged` is Home's to keep as `apps.dockOrder`), and the accent a tile lends the glow behind it.
+//! the All Apps tile is placed like any other but is never hidden or removed, so it is always reachable), the tile size and columns that fit the
+//! card, the row that is scrolled to, a tile picked up and moved along the
+//! order (`orderChanged` is Home's to keep as `apps.dockOrder`).
 //!
 //! The layout entry's `tile`, `gap`, `padX` and `padY` are the legacy size and the least it may be: a card with room to spare grows the tiles
 //! (the gap keeping the legacy ratio to them) up to `tileMax` (1.5 x `tile` unless the entry says; `tileMax` = `tile` keeps the legacy layout),
@@ -22,9 +23,8 @@ pub struct Point {
     pub icon: String,
     /// The plate colour under a floating icon (`#rrggbb`), from LG's `iconColor`/`bgColor` or the theme's `tiles.plates`.
     pub plate: String,
-    pub forced_plate: bool,
-    pub neutral_plate: bool,
-    pub unmovable: bool,
+    /// The tile can be moved but never hidden from the dock or uninstalled: the All Apps tile, which keeps the library reachable.
+    pub permanent: bool,
     /// LG says the app can be removed and it is not a system app nor one LumaTV protects ([`removable_app`]): the tile menu offers Uninstall only then.
     pub removable: bool,
 }
@@ -56,7 +56,6 @@ fn one_per_port(list: &[Value]) -> Vec<&Value> {
 }
 
 pub const APPS_TILE: &str = "com.webos.app.discovery";
-const NEUTRAL: &[&str] = &["#ffffff", "#fff", "#000000", "#000", "#060606", "#1e1e1e"];
 
 #[derive(Clone, Debug, Default)]
 pub struct Dock {
@@ -243,15 +242,20 @@ impl Dock {
         let mut list: Vec<(usize, &Value)> = one_per_port(list)
             .into_iter()
             .filter(|p| p.get("hidden").and_then(Value::as_bool) != Some(true))
-            .filter(|p| !hide.contains(&p.get("id").and_then(Value::as_str).unwrap_or("")))
+            .filter(|p| {
+                let id = p.get("id").and_then(Value::as_str).unwrap_or("");
+                id == APPS_TILE || !hide.contains(&id)
+            })
             .enumerate()
             .collect();
         if !order.is_empty() {
-            let rank = |i: usize, p: &Value| {
-                let id = p.get("id").and_then(Value::as_str).unwrap_or("");
-                order.iter().position(|o| *o == id).unwrap_or(order.len() + i)
-            };
-            list.sort_by_key(|(i, p)| (!p.get("unmovable").and_then(Value::as_bool).unwrap_or(false), rank(*i, p)));
+            // All Apps, when an older order never placed it, stays first as it was pinned before
+            let id = |p: &Value| p.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+            list.sort_by_key(|(i, p)| match order.iter().position(|o| *o == id(p)) {
+                Some(r) => r + 1,
+                None if id(p) == APPS_TILE => 0,
+                None => order.len() + 1 + *i,
+            });
         }
         list.into_iter().map(|(_, p)| p.clone()).collect()
     }
@@ -303,7 +307,7 @@ impl Dock {
         list.iter()
             .map(|p| {
                 let id = p.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
-                // none named: the tile takes the theme's sheet and the focus the theme's accent
+                // none named: the tile takes the theme's sheet
                 let raw = p.get("iconColor").or_else(|| p.get("bgColor")).and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
                 let forced = plates.get(&id).and_then(Value::as_str).map(str::to_ascii_lowercase).unwrap_or_default();
                 let icon = overrides.get(&id).and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| Self::icon_of(p));
@@ -313,10 +317,8 @@ impl Dock {
                     title: title.or_else(|| p.get("title").and_then(Value::as_str).map(str::to_owned)).unwrap_or_else(|| id.clone()),
                     params: p.get("params").cloned().unwrap_or_else(|| Value::Object(Default::default())),
                     icon,
-                    neutral_plate: forced.is_empty() && NEUTRAL.contains(&raw.as_str()),
-                    forced_plate: !forced.is_empty(),
                     plate: if forced.is_empty() { raw } else { forced },
-                    unmovable: p.get("unmovable").and_then(Value::as_bool).unwrap_or(false),
+                    permanent: id == APPS_TILE,
                     removable: removable_app(p),
                     id,
                 }
@@ -338,48 +340,6 @@ impl Dock {
 
     pub fn ids(&self) -> Vec<String> {
         self.points.iter().map(|p| p.id.clone()).collect()
-    }
-
-    /// The accent a tile lends: theme `accent` is `tile` (its own plate; a neutral plate takes the wallpaper's, Netflix its red),
-    /// `wallpaper`, or a fixed colour.
-    pub fn accent_for(&self, p: Option<&Point>, theme: &Value, wall_accent: &str) -> String {
-        let t = theme.get("accent").and_then(Value::as_str).unwrap_or("tile");
-        match (p, t) {
-            (_, "wallpaper") => wall_accent.to_owned(),
-            (_, fixed) if fixed.starts_with('#') => fixed.to_owned(),
-            (None, _) => wall_accent.to_owned(),
-            (Some(p), _) if p.neutral_plate => {
-                if p.title.to_ascii_lowercase().contains("netflix") || p.id.to_ascii_lowercase().contains("netflix") {
-                    "#e50914".to_owned()
-                } else {
-                    wall_accent.to_owned()
-                }
-            }
-            (Some(p), _) => p.plate.clone(),
-        }
-    }
-
-    /// Whether tile `i`'s name stands above it: the dock's top visible row puts it above so the name never covers the row beneath
-    /// (`Dock.qml` `labelAbove`, a row against `scrollRow`, whether or not the dock scrolls); every other row puts it below.
-    pub fn label_above(&self, i: usize) -> bool {
-        self.row_of(i) == self.scroll_row
-    }
-
-    /// The top of tile `i`'s name pill (`pill_h` high, whole pixels, in the card), the tile lifted by `lift`: on the side `label_above` names, moved
-    /// into the card when it would cross the card's edge, as long as it still clears the lifted tile; when it cannot (a large text size makes the
-    /// pill tall and the card holds two rows) on the other side, over the neighbouring row's near edge; where neither fits, pinned inside the card
-    /// on its own side. `edge` is the margin kept to the card's top and bottom.
-    pub fn label_top(&self, i: usize, pill_h: f32, lift: f32, edge: f32) -> f32 {
-        let top = (self.slot(i).1 - self.scroll_px() as i32) as f32;
-        let pin = |y: f32| y.clamp(edge, (self.height as f32 - edge - pill_h).max(edge));
-        // A dock 7 of 16 grid rows high on a 1080 screen is 379 px: two rows leave 62 above the first, and the pill at its 14 px gap would start at -2.
-        let above = pin(top - lift - 14.0 - pill_h);
-        let below = pin(top + self.tile as f32 + lift + 6.0);
-        let clears_above = above + pill_h <= top - lift;
-        let clears_below = below >= top + self.tile as f32 + lift;
-        let (first, other) = if self.label_above(i) { ((above, clears_above), (below, clears_below)) } else { ((below, clears_below), (above, clears_above)) };
-        let y = if first.1 || !other.1 { first.0 } else { other.0 };
-        y.round()
     }
 
     // ---- navigation
@@ -436,14 +396,12 @@ impl Dock {
 
     // ---- rearranging
     pub fn begin_move(&mut self) -> bool {
-        match self.points.get(self.index) {
-            Some(p) if !p.unmovable => {
-                self.moving = true;
-                self.move_origin = Some(self.index);
-                true
-            }
-            _ => false,
+        if self.index >= self.points.len() {
+            return false;
         }
+        self.moving = true;
+        self.move_origin = Some(self.index);
+        true
     }
 
     /// Puts the tile down; the new order when it changed.
@@ -475,7 +433,7 @@ impl Dock {
 
     /// The picked-up tile to slot `j`: the neighbours slide across.
     pub fn swap_to(&mut self, j: usize) -> bool {
-        if j >= self.points.len() || j == self.index || self.points[j].unmovable {
+        if j >= self.points.len() || j == self.index {
             return false;
         }
         let p = self.points.remove(self.index);
@@ -521,8 +479,7 @@ mod tests {
     fn dock(theme: Value) -> Dock {
         let mut d = Dock::default();
         d.configure(&json!({"tile": 120, "gap": 16, "padY": 40, "fade": 110}), 1792, 392);
-        let mut apps = json!(lp(APPS_TILE, "Apps"));
-        apps["unmovable"] = json!(true);
+        let apps = lp(APPS_TILE, "Apps");
         d.set_points(&[apps, lp("netflix", "Netflix"), lp("youtube", "YouTube"), lp("plex", "Plex"), lp("hidden", "Hidden")], &theme);
         d
     }
@@ -637,8 +594,7 @@ mod tests {
         let d = dock(json!({"apps": {"dockHide": ["hidden"], "dockOrder": ["plex", "netflix"], "names": {"plex": "Films"}}}));
         assert_eq!(d.ids(), vec![APPS_TILE, "plex", "netflix", "youtube"]);
         assert_eq!(d.points[1].title, "Films");
-        assert_eq!(d.accent_for(d.points.get(2), &json!({}), "#9a8cf0"), "#101010");
-        assert_eq!(d.accent_for(d.points.get(2), &json!({"accent": "wallpaper"}), "#9a8cf0"), "#9a8cf0");
+        assert_eq!(d.points[2].plate, "#101010");
     }
 
     #[test]
@@ -678,42 +634,26 @@ mod tests {
         d.cancel_move();
         assert_eq!(d.ids()[3], "youtube");
         assert_eq!(d.index, 3);
+    }
+
+    #[test]
+    fn all_apps_moves_like_any_tile_and_the_order_keeps_it_where_it_was_put_but_it_is_never_hidden() {
+        let mut d = dock(json!({}));
         d.focus(0);
-        assert!(!d.begin_move(), "LG's Apps tile stays first");
-    }
-
-    #[test]
-    fn a_name_goes_where_the_card_has_room_for_it() {
-        let mut d = Dock::default();
-        let list: Vec<Value> = (0..20).map(|i| lp(&format!("app{i}"), "App")).collect();
-        // 392 high: two rows of 120 leave 68 above and below; a 43 pill stands above the top row and below the second
-        d.configure(&pinned(), 1792, 392);
-        d.set_points(&list, &json!({}));
-        assert_eq!((d.total_rows(), d.scrollable(), d.grid_top()), (2, false, 68));
-        assert_eq!((d.label_top(0, 43.0, 7.0, 2.0), d.label_top(12, 43.0, 7.0, 2.0)), (4.0, 68.0 + 136.0 + 120.0 + 13.0));
-        // 360 high and a 70 pill (200 % text): no room above row 1 or below row 2, so each name stands on the row's other side
-        d.configure(&pinned(), 1792, 360);
-        for (i, ph) in [(0, 70.0), (12, 70.0), (0, 43.0), (12, 43.0)] {
-            let y = d.label_top(i, ph, 7.0, 2.0);
-            assert!(y >= 2.0 && y + ph <= 358.0, "tile {i}, pill {ph}: {y}");
+        assert!(d.begin_move());
+        for _ in 0..4 {
+            assert!(d.move_held(1, 0));
         }
-        let top = d.grid_top() as f32;
-        assert!(d.label_top(0, 70.0, 7.0, 2.0) > top + 120.0, "row 1's name falls below its tile");
-        assert!(d.label_top(12, 70.0, 7.0, 2.0) + 70.0 < top + 136.0 + 120.0, "row 2's name rises above its tile");
-    }
-
-    #[test]
-    fn the_top_rows_name_stands_above_it_and_the_last_rows_below_it_on_a_card_with_no_room_to_spare() {
-        let mut d = Dock::default();
-        // the owner's dock: 7 of 16 grid rows, 379 high, so the top row's pill at its usual gap would start 2 px over the card's edge
-        d.configure(&pinned(), 1792, 379);
-        d.set_points(&(0..20).map(|i| lp(&format!("app{i}"), "App")).collect::<Vec<_>>(), &json!({}));
-        assert_eq!((d.total_rows(), d.grid_top()), (2, 62));
-        let lift = 7.2;
-        let (first, last) = (d.label_top(0, 43.0, lift, 2.0), d.label_top(19, 43.0, lift, 2.0));
-        assert_eq!(first, 2.0, "pinned to the card's edge");
-        assert!(first + 43.0 <= 62.0 - lift, "row 1's name is above its lifted tile: {first}");
-        assert!(last >= 62.0 + 136.0 + 120.0 + lift && last + 43.0 <= 377.0, "row 2's name is below its lifted tile: {last}");
+        let order = d.end_move().expect("it moved");
+        assert_eq!(order, ["netflix", "youtube", "plex", "hidden", APPS_TILE]);
+        // saved as the person's order it comes back at the end; hiding it is ignored
+        let theme = json!({"apps": {"dockOrder": order, "dockHide": [APPS_TILE, "plex"]}});
+        d.refresh(&theme);
+        assert_eq!(d.ids(), ["netflix", "youtube", "hidden", APPS_TILE]);
+        assert!(d.points.iter().all(|p| p.permanent == (p.id == APPS_TILE)));
+        // an order that never placed it leaves it first
+        d.refresh(&json!({"apps": {"dockOrder": ["plex", "netflix"]}}));
+        assert_eq!(d.ids()[..3], [APPS_TILE, "plex", "netflix"]);
     }
 
     #[test]

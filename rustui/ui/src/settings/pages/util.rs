@@ -126,11 +126,12 @@ pub fn saver_wait(c: &Ctx) -> u64 {
 }
 
 /// An idle timer's row (id, tab, icon, label, help) on the theme's `path`: a picker of [`IDLE_WAITS`] whose pick is a patch of that one key.
+/// The timers are the household's panel care, so the row is the owner's (`profile-scope.json` keeps them out of every profile).
 pub fn idle_wait_row(c: &Ctx, row: (&str, usize, &str, &str, &str), path: &str, default: u64) -> Row {
     let (id, tab, icon, label, help) = row;
     let min = idle_wait(c, path, default);
     let path = path.to_string();
-    Row::link(id).tab(tab).icon(icon).label(label).help(help).value(&idle_wait_text(min)).does(vec![Op::Pick(Rc::new(ChoiceSpec {
+    Row::link(id).tab(tab).icon(icon).label(label).help(help).value(&idle_wait_text(min)).admin().does(vec![Op::Pick(Rc::new(ChoiceSpec {
         title: label.into(),
         options: IDLE_WAITS.iter().map(|m| Pick::new(&m.to_string(), &idle_wait_text(*m))).collect(),
         current: min.to_string(),

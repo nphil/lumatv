@@ -224,35 +224,40 @@ fn rows(c: &Ctx) -> Vec<Row> {
 }
 
 /// Prime Video's ad blocker restarts Prime Video and switches the old AmazOff app off, so it is a status with one question, not a
-/// switch. The helper does the setup itself (`helper/privacy/src/prime.rs`).
+/// switch. The helper does the setup itself (`helper/privacy/src/prime.rs`). What the row says comes from the filter's own result for
+/// the Prime Video that is installed (`protection`), not from the switch: on and patched is Blocked, on while Prime's player was left as
+/// it is (a version the filter does not know) is Needs an update, in the danger colour with the version seen.
 fn prime_ads(c: &Ctx, it: &Value) -> Row {
     let available = it.get("available").and_then(Value::as_bool) != Some(false);
     let on = it.get("on").and_then(Value::as_bool) == Some(true);
     let busy = c.local.flag("busy:amazoff");
+    let stale = on && ["partial", "unmodified"].contains(&text(it, "protection"));
     let value = if busy {
         "Working\u{2026}"
     } else if !available {
         "Not available"
     } else if !on {
-        "Allowed"
+        "Off"
     } else {
         match text(it, "protection") {
-            "partial" => "Partly blocked",
-            "waiting" => "Ready",
-            "unmodified" => "Ads may show",
+            "active" => "Blocked",
+            "partial" | "unmodified" => "Needs an update",
             "unavailable" => "Not running",
-            _ => "Blocked",
+            _ => "Ready",
         }
     };
     let detail = if !available {
         detail_words(it)
     } else if busy {
         String::new()
+    } else if stale {
+        match text(it, "version") {
+            "" => "Ads may play. LumaTV needs an update for this Prime Video.".to_string(),
+            version => format!("Ads may play. LumaTV needs an update for Prime Video {version}."),
+        }
     } else {
         match (on, text(it, "protection")) {
             (true, "waiting") => "Starts when Prime Video plays".into(),
-            (true, "partial") => "Prime Video changed part of its player".into(),
-            (true, "unmodified") => "Prime Video changed its player".into(),
             (true, "unavailable") if !text(it, "reason").is_empty() && text(it, "reason").len() <= 60 => text(it, "reason").to_string(),
             _ => String::new(),
         }
@@ -264,6 +269,7 @@ fn prime_ads(c: &Ctx, it: &Value) -> Row {
     };
     let ops = ask("clapperboard", title, body, yes, "Cancel", false, vec![Op::Set("busy:amazoff".into(), json!(true)), Op::Send { name: Some("privacy.prepare:amazoff".into()), method: "POST", path: "/v1/privacy/prepare".into(), body: Some(json!({"id": "amazoff", "enabled": !on})) }]);
     let mut r = Row::link("privacy:amazoff").tab(0).icon(icon_of("amazoff")).label("Prime Video ads").value(value).detail(&detail).admin().enabled(available && !busy).does(ops);
+    r.danger = stale && available && !busy;
     r.help = "Takes the ads out of Prime Video.".into();
     r
 }
@@ -628,7 +634,7 @@ mod tests {
         doc["privacy"]["items"][4]["on"] = json!(false);
         w.docs.set("privacy", doc);
         let off = find(&w);
-        assert_eq!((off.value.as_str(), off.detail.as_str()), ("Allowed", ""));
+        assert_eq!((off.value.as_str(), off.detail.as_str(), off.danger), ("Off", "", false));
         let ops = (off.act.as_ref().unwrap())(Arg::Press);
         let a = ask_of(&ops);
         assert_eq!((a.title.as_str(), a.answers[1].label.as_str()), ("Block Prime Video ads?", "Block ads"));
@@ -642,15 +648,45 @@ mod tests {
         w.docs.set("privacy", doc);
         let none = find(&w);
         assert_eq!((none.value.as_str(), none.detail.as_str(), none.enabled), ("Not available", "Prime Video is not installed on this TV", false));
-        // Prime Video changed its player: the helper left it as it is, so the row says ads may show and the rail does not count it
-        for (protection, value, detail) in [("unmodified", "Ads may show", "Prime Video changed its player"), ("partial", "Partly blocked", "Prime Video changed part of its player")] {
+        // Prime Video changed its player: the helper left it as it is, so the row says ads may play and the rail does not count it
+        for protection in ["unmodified", "partial"] {
             let mut doc = menu_doc();
             doc["privacy"]["items"][4]["protection"] = json!(protection);
             w.docs.set("privacy", doc);
             let row = find(&w);
-            assert_eq!((row.value.as_str(), row.detail.as_str()), (value, detail));
+            assert_eq!((row.value.as_str(), row.danger), ("Needs an update", true), "{protection}");
             assert_eq!(summary(&w.ctx()), "3 of 6 blocking", "{protection}");
         }
+    }
+
+    /// The row follows what the filter did to the Prime Video that is installed, not the switch: Blocked only once the player was
+    /// patched, Needs an update (danger, with the version) when it was left as it is, Off when the switch is off.
+    #[test]
+    fn prime_video_ads_say_blocked_needs_an_update_or_off_from_the_filters_result() {
+        let mut w = world();
+        let mut state = |on: bool, protection: &str, version: Option<&str>| {
+            let mut doc = menu_doc();
+            doc["privacy"]["items"][4]["on"] = json!(on);
+            doc["privacy"]["items"][4]["protection"] = json!(protection);
+            doc["privacy"]["items"][4]["version"] = json!(version);
+            w.docs.set("privacy", doc);
+            let row = rows(&w.ctx()).into_iter().find(|x| x.id == "privacy:amazoff").unwrap();
+            (row.value, row.detail, row.danger, summary(&w.ctx()))
+        };
+        let (value, detail, danger, rail) = state(true, "active", Some("3.0.412"));
+        assert_eq!((value.as_str(), detail.as_str(), danger, rail.as_str()), ("Blocked", "", false, "4 of 6 blocking"));
+        let (value, detail, danger, rail) = state(true, "unmodified", Some("3.0.412"));
+        assert_eq!((value.as_str(), danger, rail.as_str()), ("Needs an update", true, "3 of 6 blocking"));
+        assert_eq!(detail, "Ads may play. LumaTV needs an update for Prime Video 3.0.412.");
+        let (value, detail, danger, _) = state(true, "partial", Some("3.0.412"));
+        assert_eq!((value.as_str(), danger), ("Needs an update", true), "a player only partly patched still lets ads play");
+        assert!(detail.contains("3.0.412"));
+        // a Prime Video whose version the helper could not read is still reported, without a version in the line
+        let (value, detail, danger, _) = state(true, "unmodified", None);
+        assert_eq!((value.as_str(), detail.as_str(), danger), ("Needs an update", "Ads may play. LumaTV needs an update for this Prime Video.", true));
+        // the switch is off: nothing is claimed, whatever the filter last saw
+        let (value, detail, danger, _) = state(false, "unmodified", Some("3.0.412"));
+        assert_eq!((value.as_str(), detail.as_str(), danger), ("Off", "", false));
     }
 
     #[test]

@@ -4,8 +4,9 @@
 //! LG keeps one picture mode per input and dynamic range (`pictureMode`'s dimension is `[input, dynamicRange]`), and LumaTV, Home
 //! and every app share the input `default`. So the colourful shell and a film in Marquee or Netflix get the same mode unless
 //! something switches it. This module does: a video app in front ([`VIDEO_APPS`] with theme.json's `apps.video`, for [`APP`]) or
-//! SDR video playing full screen in any other app (for [`PLAY`]) switches to the `video` slot's mode, and [`STOP`] without either
-//! switches back to the `ui` slot's. HDMI inputs and Live TV have inputs of their own and keep LG's memory; HDR and Dolby Vision
+//! SDR video playing full screen in any other app (for [`PLAY`]) switches to the `video` slot's mode. Home (or another LumaTV
+//! surface) taking the front without either switches back to the `ui` slot's after [`HOME`], the compositor's return animation;
+//! any other app in front waits [`STOP`]. HDMI inputs and Live TV have inputs of their own and keep LG's memory; HDR and Dolby Vision
 //! have their own range and are LG's; nothing is switched while a game is in front or LG's Game mode is in force. A mode the
 //! owner picks while a slot is in force (LG's menu, Quick Settings, Settings) becomes that slot's.
 //!
@@ -45,6 +46,10 @@ const LG_GAME: &str = "game";
 pub const PLAY: Duration = Duration::from_secs(2);
 /// No playback this long switches back: a seek, a rebuffer or the gap to the next episode does not.
 pub const STOP: Duration = Duration::from_secs(3);
+/// Home in front this long, with neither playback nor a video app, switches back to the ui slot at once: long enough that a
+/// pass through Home to another app writes nothing (the compositor's own leave animation is 180 ms), short enough that the
+/// shell is already in its own mode by the time the person looks at it.
+pub const HOME: Duration = Duration::from_millis(200);
 /// A video app in front this long switches to the video slot: a quick pass through it to another app changes nothing.
 pub const APP: Duration = Duration::from_secs(1);
 /// The streaming and player apps whose whole time in front, menus included, belongs to the video slot. Ids are from the TV's own
@@ -320,6 +325,8 @@ pub struct Engine {
     /// The app in front, and whether it is a video app (and since when that has been so); `None` before it is first known.
     front: Option<String>,
     front_video: Option<(bool, Instant)>,
+    /// When the app in front last changed: [`HOME`] is counted from it.
+    front_since: Option<Instant>,
     /// theme.json's `apps.video`: apps added to and removed from [`VIDEO_APPS`].
     video_add: Vec<String>,
     video_remove: Vec<String>,
@@ -347,6 +354,7 @@ impl Engine {
             eligible: None,
             front: None,
             front_video: None,
+            front_since: None,
             video_add: Vec::new(),
             video_remove: Vec::new(),
             active: None,
@@ -392,6 +400,21 @@ impl Engine {
             && (self.video_add.iter().any(|a| a == app) || (VIDEO_APPS.contains(&app) && !self.video_remove.iter().any(|a| a == app)))
     }
 
+    /// Whether LumaTV's own surface (Home) is what is in front now: the ui slot's mode is its own.
+    fn front_is_ours(&self) -> bool {
+        self.front.as_deref().is_some_and(|a| !a.is_empty() && self.is_ours(a))
+    }
+
+    /// The moment and the wait for the ui slot, once neither playback nor a video app holds the video slot: [`HOME`] after Home
+    /// took the front, else [`STOP`] after the last of them ended.
+    fn ui_due(&self, play_since: Instant, app_since: Instant) -> (Instant, Duration) {
+        let ended = play_since.max(app_since);
+        match self.front_since {
+            Some(at) if self.front_is_ours() => (ended.max(at), HOME),
+            _ => (ended, STOP),
+        }
+    }
+
     fn refresh_front(&mut self, now: Instant) {
         let video = self.front.as_deref().is_some_and(|a| self.is_video_app(a));
         if self.front_video.is_none_or(|(was, _)| was != video) {
@@ -401,6 +424,9 @@ impl Engine {
 
     /// The app in front, from the foreground-priority topic (`None` when none is).
     pub fn set_front(&mut self, now: Instant, app: Option<String>) {
+        if self.front != app {
+            self.front_since = Some(now);
+        }
         self.front = app;
         self.refresh_front(now);
     }
@@ -476,14 +502,15 @@ impl Engine {
     }
 
     /// The video slot once a video app has been in front for [`APP`] or video has played for [`PLAY`]; the ui slot once neither
-    /// has been so for [`STOP`]; otherwise the slot in force.
+    /// has been so for [`STOP`] (or [`HOME`] with Home in front); otherwise the slot in force.
     fn want(&self, now: Instant) -> Option<Slot> {
         let (playing, play_since) = self.eligible?;
         let (app, app_since) = self.front_video.unwrap_or((false, play_since));
         let held = |since: Instant, wait: Duration| now.saturating_duration_since(since) >= wait;
+        let (ui_since, ui_wait) = self.ui_due(play_since, app_since);
         if (playing && held(play_since, PLAY)) || (app && held(app_since, APP)) {
             Some(Slot::Video)
-        } else if !playing && !app && held(play_since.max(app_since), STOP) {
+        } else if !playing && !app && held(ui_since, ui_wait) {
             Some(Slot::Ui)
         } else {
             self.active
@@ -702,7 +729,8 @@ impl Engine {
                 }
             }
             if !playing && !app && self.active != Some(Slot::Ui) {
-                due.push(play_since.max(app_since) + STOP);
+                let (since, wait) = self.ui_due(play_since, app_since);
+                due.push(since + wait);
             }
         }
         if let Some((_, at)) = &self.pending {

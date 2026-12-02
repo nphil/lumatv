@@ -106,8 +106,8 @@ fn rows(c: &Ctx) -> Vec<Row> {
         toggle,
         address,
         port_row,
-        Row::info("status").label("Status").value(status).detail(detail).help("UDP forwarding does not confirm delivery."),
-        Row::info("buffer").label("RAM buffer limit").value("1 MiB"),
+        Row::info("status").icon("activity").label("Status").value(status).detail(detail).help("UDP forwarding does not confirm delivery."),
+        Row::info("buffer").icon("cpu").label("RAM buffer limit").value("1 MiB"),
     ]
 }
 

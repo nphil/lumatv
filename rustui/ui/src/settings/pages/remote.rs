@@ -115,7 +115,7 @@ fn gear_hold_index(c: &Ctx) -> usize {
 
 fn remote_toggle(c: &Ctx, id: &str, icon: &str, label: &str, help: &str, key: &str, default: bool) -> Row {
     let key = format!("remote.{key}");
-    Row::toggle(id).tab(1).icon(icon).label(label).help(help).on(c.theme_flag(&key, default)).act(move |a| match a {
+    Row::toggle(id).tab(1).icon(icon).label(label).help(help).on(c.theme_flag(&key, default)).admin().act(move |a| match a {
         Arg::Toggle(v) => vec![Op::Patch(patch_of(&key, json!(v)))],
         _ => Vec::new(),
     })
@@ -156,6 +156,7 @@ fn rows(c: &Ctx) -> Vec<Row> {
             .label("Show pointer")
             .help("Wheel only: the pointer shows when the wheel is turned. Like LG: it shows when the remote is moved on purpose. A direction key hides it, and so does laying the remote down.")
             .index(Some(pointer_show_index(c)))
+            .admin()
             .act(|a| match a {
                 Arg::Index(i) => POINTER_SHOW.get(i).map(|v| vec![Op::Patch(patch_of("remote.pointerShow", json!(v)))]).unwrap_or_default(),
                 _ => Vec::new(),
@@ -177,6 +178,7 @@ fn rows(c: &Ctx) -> Vec<Row> {
             .label("Hold gear")
             .help("What holding the gear key does: LumaTV's Settings, the notifications, or nothing. LG's own Settings and its hidden menu never open from it.")
             .index(Some(gear_hold_index(c)))
+            .admin()
             .act(|a| match a {
                 Arg::Index(i) => GEAR_HOLD.get(i).map(|v| vec![Op::Patch(patch_of("remote.gearHold", json!(v)))]).unwrap_or_default(),
                 _ => Vec::new(),

@@ -21,7 +21,8 @@
 //! that music behind the saver is not cut. A paused player that keeps its decoder loaded counts as sound; an answer that does not come or
 //! is not a list is no information, and the countdown runs as if nothing sounded.
 //!
-//! The block's own timeline is here too, so that it is a model and a test: the spot, the shift, the dim, and the fade out and in at each move.
+//! The block's own timeline is here too, so that it is a model and a test: the glide that bounces it off the safe area's edges ([`look::Glide`])
+//! as one straight run at a time, and the dim.
 
 use super::look::{self, Config, Rng};
 use crate::kit::screen::{Effect, Input};
@@ -45,7 +46,7 @@ pub const RETRY_FAST: u32 = 5;
 pub const RETRY_SLOW_MS: u64 = 60_000;
 /// A pointer that moves more than this many pixels from where it was when the saver came up wakes it.
 pub const POINTER_MOVE: f32 = 12.0;
-/// How often the dim and the shift are looked at (they change in steps far smaller than this).
+/// How often the dim is looked at (it changes in steps far smaller than this).
 pub const LOOK_MS: u64 = 5000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -55,12 +56,14 @@ struct Sub {
     fails: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
-    /// Showing, until the move at `next_move`.
-    Shown,
-    /// Faded out; the new spot is taken at `at` and the block fades in.
-    Out { at: u64 },
+/// The straight run the block is on, between two bounces: the compositor flies it from `from` to `to` at a steady pace and the surface looks
+/// again at `until` (ms, on the clock of `update`), by when the block is `level` bright.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Run {
+    pub from: (f32, f32),
+    pub to: (f32, f32),
+    pub until: u64,
+    pub level: f32,
 }
 
 /// What the surface draws.
@@ -69,11 +72,14 @@ pub struct View {
     pub up: bool,
     /// The block's brightness of its first, from the dim.
     pub level: f32,
-    /// The block's top-left corner, with the shift.
-    pub pos: (i32, i32),
-    /// 1 shown, 0 faded out, and how long the fade takes.
-    pub fade: f32,
-    pub fade_ms: u32,
+    /// The block's top-left corner now, between pixels.
+    pub pos: (f32, f32),
+    /// When the glide begins: until the black has come in the block holds still.
+    pub glide_at: u64,
+    /// The run the block is on, once the glide has begun (none for a block with no room to move in).
+    pub run: Option<Run>,
+    /// The panel carries the dim, so the block is drawn at its first brightness.
+    pub carry: bool,
     pub cap: f32,
     pub glance: bool,
     pub reduced: bool,
@@ -105,10 +111,9 @@ pub struct Saver {
     last_refusal: String,
     // the timeline
     up_since: Option<u64>,
-    spot: (f32, f32),
+    /// Where on its path the block starts, as fractions of a cycle of each axis.
+    phase: (f32, f32),
     rng: Rng,
-    phase: Phase,
-    next_move: u64,
     look_at: u64,
     standby_sent: bool,
     /// When the media server last listed an app holding sound while the saver was up; the standby countdown runs from it.
@@ -163,10 +168,8 @@ impl Saver {
             answers: 0,
             last_refusal: String::new(),
             up_since: None,
-            spot: (0.36, 0.58),
+            phase: (0.36, 0.58),
             rng: Rng::new(seed),
-            phase: Phase::Shown,
-            next_move: 0,
             look_at: 0,
             standby_sent: false,
             sound_at: None,
@@ -492,21 +495,8 @@ impl Saver {
             self.standby_sent = true;
             out.push(Effect::Luna { tag: TAG_STANDBY, uri: format!("{TVPOWER}/power/powerOff"), payload: json!({"reason": "remoteKey"}), subscribe: false });
         }
-        match self.phase {
-            Phase::Shown if now >= self.next_move => {
-                self.phase = Phase::Out { at: now + u64::from(self.cfg.fade_ms) };
-                self.redraw = true;
-            }
-            Phase::Out { at } if now >= at => {
-                self.spot = look::pick(&mut self.rng, self.spot, look::room(self.screen, self.block));
-                self.phase = Phase::Shown;
-                self.next_move = now + self.cfg.move_every_ms + u64::from(self.cfg.fade_ms);
-                self.redraw = true;
-            }
-            _ => {}
-        }
         if now >= self.look_at {
-            self.look_at = now + LOOK_MS.min(self.cfg.shift_every_ms.max(1000));
+            self.look_at = now + LOOK_MS;
             self.level = look::level(&self.cfg, now.saturating_sub(since));
             self.redraw = true;
         }
@@ -526,9 +516,7 @@ impl Saver {
         if up && self.up_since.is_none() {
             self.up_since = Some(now);
             self.level = 1.0;
-            self.spot = look::pick(&mut self.rng, self.spot, look::room(self.screen, self.block));
-            self.phase = Phase::Shown;
-            self.next_move = now + self.cfg.move_every_ms + u64::from(self.cfg.fade_ms);
+            self.phase = (self.rng.unit(), self.rng.unit());
             self.look_at = now + LOOK_MS;
             self.standby_sent = false;
             self.sound_at = None;
@@ -549,11 +537,7 @@ impl Saver {
     pub fn due_at(&self) -> Option<u64> {
         let mut due = self.retry_at;
         if self.up_since.is_some() {
-            let next = match self.phase {
-                Phase::Shown => self.next_move,
-                Phase::Out { at } => at,
-            };
-            due = [due, Some(next), Some(self.look_at)].into_iter().flatten().min();
+            due = [due, Some(self.look_at)].into_iter().flatten().min();
             if self.standby_waits() {
                 if let Some(since) = self.up_since {
                     due = due.into_iter().chain([self.quiet_since(since) + self.cfg.standby_ms, self.sound_poll_at]).min();
@@ -565,18 +549,15 @@ impl Saver {
 
     pub fn view(&self, now: u64) -> View {
         let up_ms = self.up_since.map_or(0, |s| now.saturating_sub(s));
-        let shift = look::drift(&self.cfg, up_ms);
-        let base = look::place(self.screen, self.block, self.spot);
-        View {
-            up: self.up(),
-            level: if self.panel_carry { 1.0 } else { look::level(&self.cfg, up_ms) },
-            pos: (base.0 + shift.0, base.1 + shift.1),
-            fade: if matches!(self.phase, Phase::Out { .. }) { 0.0 } else { 1.0 },
-            fade_ms: self.cfg.fade_ms,
-            cap: self.cfg.cap,
-            glance: self.cfg.glance,
-            reduced: self.cfg.reduced,
-        }
+        let glide_at = self.up_since.map_or(0, |s| s + u64::from(look::FADE_IN_MS));
+        let glide = look::Glide::new(self.screen, self.block, self.phase);
+        let t = now.saturating_sub(glide_at) as f64;
+        let level_at = |up_ms: u64| if self.panel_carry { 1.0 } else { look::level(&self.cfg, up_ms) };
+        let run = self.up_since.filter(|_| now >= glide_at).and_then(|since| {
+            let until = (glide_at + glide.next_turn(t)?.ceil() as u64).max(now + 1);
+            Some(Run { from: glide.at(t), to: glide.at((until - glide_at) as f64), until, level: level_at(until - since) })
+        });
+        View { up: self.up(), level: level_at(up_ms), pos: glide.at(t), glide_at, run, carry: self.panel_carry, cap: self.cfg.cap, glance: self.cfg.glance, reduced: self.cfg.reduced }
     }
 
     /// What the compositor is told: the saver is up (OLED care stands aside; the helper's rules read it), and a read of the vote for the gate.
@@ -606,7 +587,7 @@ mod tests {
     const NOW: u64 = 1_000_000;
 
     fn saver() -> Saver {
-        Saver::new(Config::from_theme(&json!({}), false, 90), "org.nphil.lumatv", 5)
+        Saver::new(Config::from_theme(&json!({}), false), "org.nphil.lumatv", 5)
     }
 
     fn topic(t: &str, v: Value) -> Input {
@@ -696,7 +677,7 @@ mod tests {
         assert!(!s.up(), "the TV being off takes precedence over a stale native state");
         s.update(&helper("screen", json!({"on": true, "state": "Screen Saver"})), NOW + 8);
         assert!(s.up());
-        s.set_config(Config::from_theme(&json!({"screensaver": {"style": "off"}}), false, 90), NOW + 9);
+        s.set_config(Config::from_theme(&json!({"screensaver": {"style": "off"}}), false), NOW + 9);
         assert!(!s.up());
     }
 
@@ -723,7 +704,7 @@ mod tests {
         assert!(calls.iter().all(|c| c.3), "subscriptions");
         let mut fx = home(&mut s, NOW + 1);
         fx.extend(s.update(&topic("foreground", json!({"app": "netflix", "home": false})), NOW + 2));
-        fx.extend(s.set_config(Config::from_theme(&json!({"screensaver": {"style": "off"}}), false, 90), NOW + 3));
+        fx.extend(s.set_config(Config::from_theme(&json!({"screensaver": {"style": "off"}}), false), NOW + 3));
         assert!(luna_calls(&fx).is_empty() && !fx.iter().any(|e| matches!(e, Effect::Cancel { .. })), "{fx:?}");
     }
 
@@ -745,7 +726,7 @@ mod tests {
         assert!(luna_calls(&t.update(&Input::Luna { tag: TAG_SUB[1], payload: json!({"returnValue": true}) }, NOW + 1)).is_empty());
         assert_eq!(t.state()["vote"]["power"], true);
         // the owner turned LumaTV's saver off: still no, and nothing is drawn
-        let mut u = Saver::new(Config::from_theme(&json!({"screensaver": {"style": "off"}}), false, 90), "c", 1);
+        let mut u = Saver::new(Config::from_theme(&json!({"screensaver": {"style": "off"}}), false), "c", 1);
         u.update(&topic("foreground", json!({"app": "netflix", "home": false})), NOW);
         assert_eq!(luna_calls(&question(&mut u, 1, 5, NOW + 1))[0].2["ack"], false);
         assert!(!u.up() && u.state()["owned"] == false);
@@ -870,7 +851,7 @@ mod tests {
         let mut u = saver();
         home(&mut u, NOW);
         question(&mut u, 0, 1, NOW + 1);
-        u.set_config(Config::from_theme(&json!({"screensaver": {"style": "off"}}), false, 90), NOW + 2);
+        u.set_config(Config::from_theme(&json!({"screensaver": {"style": "off"}}), false), NOW + 2);
         assert!(!u.up());
     }
 
@@ -904,24 +885,33 @@ mod tests {
     }
 
     #[test]
-    fn the_block_moves_every_so_often_fading_out_and_in_and_the_dim_runs_down() {
-        let mut s = Saver::new(Config::from_theme(&json!({"screensaver": {"moveEverySec": 60, "fadeMs": 2000}}), false, 90), "c", 3);
+    fn the_block_holds_while_the_black_comes_in_then_glides_one_straight_run_after_another_and_the_dim_runs_down() {
+        let mut s = saver();
         home(&mut s, NOW);
         s.update(&helper("screen", json!({"state": "Screen Saver"})), NOW);
         assert!(s.up());
         let v0 = s.view(NOW);
-        assert_eq!((v0.fade, v0.level), (1.0, 1.0));
-        let first = v0.pos;
-        s.update(&Input::Tick, NOW + 62_000);
-        assert_eq!(s.view(NOW + 62_000).fade, 0.0, "fading out");
-        assert!(s.due_at().unwrap() <= NOW + 64_001);
-        s.update(&Input::Tick, NOW + 64_100);
-        let v = s.view(NOW + 64_100);
-        assert_eq!(v.fade, 1.0, "and in at the new spot");
-        assert_ne!(v.pos, first);
-        assert!(v.level < 1.0);
+        assert_eq!((v0.level, v0.glide_at, v0.run), (1.0, NOW + u64::from(look::FADE_IN_MS), None), "still while the black comes in");
+        assert_eq!(s.view(NOW + 500).pos, v0.pos);
+        // from then on every look is at a run that begins where the block is and ends at a wall, a moment later: never still, never faded out
+        let mut at = v0.glide_at;
+        let mut from = v0.pos;
+        for _ in 0..300 {
+            let v = s.view(at);
+            let run = v.run.expect("a run");
+            assert!(run.until > at && run.until - at <= 4000, "a run is seconds: {at} {run:?}");
+            assert_eq!(run.from, v.pos);
+            assert!((run.to.0 - run.from.0).hypot(run.to.1 - run.from.1) > 0.4, "it moves: {run:?}");
+            if at > v0.glide_at {
+                assert!((v.pos.0 - from.0).abs() < 1.0 && (v.pos.1 - from.1).abs() < 1.0, "a run begins where the last one ended: {from:?} {:?}", v.pos);
+            }
+            from = run.to;
+            at = run.until;
+        }
+        assert!(s.view(NOW + 1000).level < 1.0 || s.view(NOW + 60_000).level < 1.0, "and the dim runs down");
         let late = s.view(NOW + 30 * 60_000);
         assert!((late.level - 0.4).abs() < 0.006);
+        assert!((late.run.unwrap().level - 0.4).abs() < 0.006, "a run ends at the brightness it will have");
     }
 
     #[test]
@@ -957,7 +947,7 @@ mod tests {
 
     #[test]
     fn after_the_standby_hours_the_tv_is_put_in_standby_once() {
-        let mut s = Saver::new(Config::from_theme(&json!({"screensaver": {"standbyHours": 1}}), false, 90), "c", 3);
+        let mut s = Saver::new(Config::from_theme(&json!({"screensaver": {"standbyHours": 1}}), false), "c", 3);
         home(&mut s, NOW);
         for tag in TAG_SUB {
             s.update(&Input::Luna { tag, payload: json!({"returnValue": true}) }, NOW);
@@ -975,7 +965,7 @@ mod tests {
             now += 1;
         }
         assert_eq!(sent, 1);
-        let mut never = Saver::new(Config::from_theme(&json!({"screensaver": {"standbyHours": 0}}), false, 90), "c", 3);
+        let mut never = Saver::new(Config::from_theme(&json!({"screensaver": {"standbyHours": 0}}), false), "c", 3);
         home(&mut never, NOW);
         never.update(&helper("screen", json!({"state": "Screen Saver"})), NOW);
         assert!(luna_calls(&never.update(&Input::Tick, NOW + 9 * 3_600_000)).iter().all(|c| !c.1.ends_with("powerOff")), "0 hours is never");
@@ -984,7 +974,7 @@ mod tests {
     #[test]
     fn the_standby_waits_while_an_app_holds_sound_and_counts_the_hours_again_from_when_it_stops() {
         const HOUR: u64 = 3_600_000;
-        let mut s = Saver::new(Config::from_theme(&json!({"screensaver": {"standbyHours": 1}}), false, 90), "c", 3);
+        let mut s = Saver::new(Config::from_theme(&json!({"screensaver": {"standbyHours": 1}}), false), "c", 3);
         home(&mut s, NOW);
         for tag in TAG_SUB {
             s.update(&Input::Luna { tag, payload: json!({"returnValue": true}) }, NOW);
@@ -1042,16 +1032,18 @@ mod tests {
     }
 
     #[test]
-    fn the_view_is_inside_the_safe_area_whatever_the_shift() {
+    fn the_view_is_inside_the_safe_area_wherever_the_glide_is() {
         let mut s = saver();
         s.set_geometry((1920.0, 1080.0), (900.0, 540.0));
         home(&mut s, NOW);
         s.update(&helper("screen", json!({"state": "Screen Saver"})), NOW);
-        for step in 0..400u64 {
-            let t = NOW + step * 4000;
-            s.update(&Input::Tick, t);
+        for step in 0..2000u64 {
+            let t = NOW + step * 1700;
             let v = s.view(t);
-            assert!(v.pos.0 >= 96 - 30 && v.pos.1 >= 54 - 20 && v.pos.0 + 900 <= 1920 - 96 + 30 && v.pos.1 + 540 <= 1080 - 54 + 20, "{:?}", v.pos);
+            assert!(v.pos.0 >= 96.0 && v.pos.1 >= 54.0 && v.pos.0 + 900.0 <= 1920.0 - 96.0 + 0.01 && v.pos.1 + 540.0 <= 1080.0 - 54.0 + 0.01, "{:?}", v.pos);
+            if let Some(r) = v.run {
+                assert!(r.to.0 >= 96.0 && r.to.1 >= 54.0 && r.to.0 + 900.0 <= 1920.0 - 96.0 + 0.01 && r.to.1 + 540.0 <= 1080.0 - 54.0 + 0.01, "{r:?}");
+            }
         }
     }
 

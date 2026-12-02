@@ -166,4 +166,139 @@ mod tests {
         missing.dedup();
         assert!(missing.is_empty(), "icons not in the set: {missing:?}");
     }
+
+    fn have() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compositor/assets/ui/icons/lucide")
+    }
+
+    /// Steps past a string literal whose opening quote was just read.
+    fn skip_string(chars: &mut std::str::CharIndices) {
+        loop {
+            match chars.next() {
+                Some((_, '\\')) => {
+                    chars.next();
+                }
+                Some((_, '"')) | None => return,
+                _ => {}
+            }
+        }
+    }
+
+    /// The arguments of the call whose `(` is at `open`, split at the commas outside any bracket or string.
+    fn call_args(text: &str, open: usize) -> Vec<&str> {
+        let (mut out, mut depth, mut start) = (Vec::new(), 0i32, open + 1);
+        let mut chars = text[open..].char_indices();
+        while let Some((i, c)) = chars.next() {
+            let i = open + i;
+            match c {
+                '"' => skip_string(&mut chars),
+                '\'' if text[i..].starts_with("'\"'") => {
+                    chars.next();
+                    chars.next();
+                }
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        out.push(text[start..i].trim());
+                        return out;
+                    }
+                }
+                ',' if depth == 1 => {
+                    out.push(text[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The icon a page passes to a helper (`plugin_rows(c, PROXY, "bluetooth", ..)`, `theme_seg("layer", 0, "layers", ..)`) is not
+    /// written after `.icon(`, so the scan above misses it: find each function with a parameter named `icon` and read that argument at
+    /// every call that spells it as a literal. A private function is looked for in its own file, a public one in all.
+    #[test]
+    fn every_icon_a_page_hands_to_a_helper_is_in_the_icon_set() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut texts = Vec::new();
+        let mut dirs = vec![root.join("src/settings")];
+        while let Some(p) = dirs.pop() {
+            if p.is_dir() {
+                dirs.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+            } else if p.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&p).unwrap();
+                let live = text.split("#[cfg(test)]").next().unwrap().to_string();
+                texts.push((p.file_name().unwrap().to_string_lossy().to_string(), live));
+            }
+        }
+        // (file it is defined in or "" for any, the call as spelled, the position of its icon)
+        let mut takers: Vec<(String, String, usize)> = vec![(String::new(), "Field::new(".into(), 3)];
+        for (file, text) in &texts {
+            for (at, _) in text.match_indices("fn ") {
+                let rest = &text[at + 3..];
+                let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                let after = &rest[name.len()..];
+                if name.is_empty() || name == "new" || !(after.starts_with('(') || after.starts_with('<')) {
+                    continue;
+                }
+                let Some(open) = rest.find('(') else { continue };
+                let params: Vec<&str> = call_args(rest, open).into_iter().filter(|p| !p.contains("self")).collect();
+                if let Some(i) = params.iter().position(|p| p.starts_with("icon:")) {
+                    let public = text[..at].trim_end().ends_with("pub");
+                    takers.push((if public { String::new() } else { file.clone() }, format!("{name}("), i));
+                }
+            }
+        }
+        let have = have();
+        let mut missing = Vec::new();
+        for (file, text) in &texts {
+            for (home, call, index) in &takers {
+                if !home.is_empty() && home != file {
+                    continue;
+                }
+                for (at, _) in text.match_indices(call.as_str()) {
+                    let before = &text[..at];
+                    let a_method_or_a_longer_name = before.ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.');
+                    if before.ends_with("fn ") || (a_method_or_a_longer_name && !call.contains("::")) {
+                        continue;
+                    }
+                    let args = call_args(text, at + call.len() - 1);
+                    let Some(name) = args.get(*index).and_then(|a| a.strip_prefix('"')).and_then(|a| a.strip_suffix('"')) else { continue };
+                    if !name.is_empty() && !have.join(format!("{name}.png")).is_file() {
+                        missing.push(format!("{name} in {file} ({call})"));
+                    }
+                }
+            }
+        }
+        missing.sort();
+        missing.dedup();
+        assert!(missing.is_empty(), "icons not in the set: {missing:?}");
+    }
+
+    /// The glyphs the rows really draw: each page's rows, as it builds them with nothing known, name an icon the module ships. Covers the
+    /// page's own icon, a row's, the mark before its value, its choices and its cards.
+    #[test]
+    fn every_icon_a_built_row_carries_is_in_the_icon_set() {
+        let have = have();
+        let w = crate::settings::ctx::fixtures::World::new(crate::host::sio::Sio::new(0));
+        let mut missing = Vec::new();
+        for page in super::all() {
+            let mut names = vec![page.icon.to_string()];
+            for row in (page.rows)(&w.ctx()) {
+                names.push(row.icon.clone());
+                names.push(row.value_icon.clone());
+                // a Themes card's "icon" is `theme:<mode>:<id>`, a thumbnail the surface draws (rows.rs tells it by this prefix), not a glyph
+                names.extend(row.cards.iter().map(|c| c.icon.clone()).filter(|i| !i.starts_with("theme:")));
+                names.extend(row.preview.iter().map(|p| p.icon.clone()));
+            }
+            for name in names.into_iter().filter(|n| !n.is_empty()) {
+                if !have.join(format!("{name}.png")).is_file() {
+                    missing.push(format!("{name} on {}", page.id));
+                }
+            }
+        }
+        missing.sort();
+        missing.dedup();
+        assert!(missing.is_empty(), "icons not in the set: {missing:?}");
+    }
 }

@@ -38,7 +38,7 @@ pub struct App {
     pub hidden: bool,
     pub on_dock: bool,
     pub plate: String,
-    pub unmovable: bool,
+    pub permanent: bool,
     pub removable: bool,
 }
 
@@ -105,7 +105,7 @@ impl Apps {
             hidden: false,
             on_dock: false,
             plate: p.plate,
-            unmovable: true,
+            permanent: true,
             removable: false,
         });
         let mut apps: Vec<App> = points
@@ -118,7 +118,7 @@ impl Apps {
                 icon: p.icon,
                 params: p.params,
                 plate: p.plate,
-                unmovable: p.unmovable,
+                permanent: p.permanent,
                 removable: p.removable,
             })
             .collect();
@@ -459,7 +459,7 @@ impl Apps {
 }
 
 pub fn app_json(a: &App) -> Value {
-    serde_json::json!({"id": a.id, "title": a.title, "iconUrl": a.icon, "params": a.params, "hidden": a.hidden, "onDock": a.on_dock, "unmovable": a.unmovable, "removable": a.removable})
+    serde_json::json!({"id": a.id, "title": a.title, "iconUrl": a.icon, "params": a.params, "hidden": a.hidden, "onDock": a.on_dock, "permanent": a.permanent, "removable": a.removable})
 }
 
 #[cfg(test)]
@@ -472,7 +472,7 @@ mod tests {
             let mut a = Apps { scale, ..Apps::default() };
             a.apps = ["Netflix", "GeForce", "Browser", "Odd app", "Secret"].iter().enumerate().map(|(i, name)| App {
                 id: i.to_string(), title: (*name).into(), icon: String::new(), params: Value::Null,
-                hidden: i == 4, on_dock: true, plate: String::new(), unmovable: false, removable: false,
+                hidden: i == 4, on_dock: true, plate: String::new(), permanent: false, removable: false,
             }).collect();
             a.open();
             let n = a.rail().len();

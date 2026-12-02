@@ -233,7 +233,7 @@ fn assistant_rows(c: &Ctx, s: &Value) -> Vec<Row> {
     for (i, e) in entries.iter().enumerate() {
         let who = e.pointer("/assistant/name").and_then(Value::as_str).map(|n| format!("{n} \u{b7} ")).unwrap_or_default();
         let what = e.get("message").and_then(Value::as_str).filter(|m| !m.is_empty()).or_else(|| e.get("tool").and_then(Value::as_str)).unwrap_or("");
-        let mut r = Row::info(&format!("audit:{i}")).tab(1).label(&format!("{who}{what}")).value(outcome(text(e, "outcome")));
+        let mut r = Row::info(&format!("audit:{i}")).tab(1).icon("scroll-text").label(&format!("{who}{what}")).value(outcome(text(e, "outcome")));
         r.detail = ago(c, e.get("at").and_then(Value::as_u64).unwrap_or(0));
         rows.push(r);
     }

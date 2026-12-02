@@ -99,11 +99,10 @@ pub struct Foreground {
     pub home: bool,
 }
 
-/// The saver's settings out of the merged theme: the owner's `screensaver` block, the reduced-motion setting and the short fade it gets.
+/// The saver's settings out of the merged theme: the owner's `screensaver` block, and the reduced-motion setting.
 fn saver_config(theme: &Value) -> SaverConfig {
     let reduced = theme.pointer("/motion/reduced").and_then(Value::as_bool) == Some(true);
-    let press = theme.pointer("/motion/pressMs").and_then(Value::as_u64).unwrap_or(90) as u32;
-    SaverConfig::from_theme(theme, reduced, press)
+    SaverConfig::from_theme(theme, reduced)
 }
 
 pub struct Layer {
@@ -788,7 +787,7 @@ impl Layer {
     pub fn tick(&mut self, kit: &Kit, kinds: &Kinds, now_ms: u64) -> bool {
         let mut redraw = self.alert_surface.tick(now_ms);
         if kinds.saver {
-            redraw |= self.saver_surface.tick(now_ms);
+            redraw |= self.saver_surface.tick(now_ms) | self.saver_surface.glide_due(now_ms);
         }
         if kinds.banner {
             redraw |= self.banner_surface.tick(now_ms);
@@ -823,7 +822,7 @@ impl Layer {
             due = [due, self.alerts.due_at(), self.alert_surface.due_at()].into_iter().flatten().min();
         }
         if kinds.saver {
-            due = [due, self.saver.due_at(), self.saver_surface.due_at()].into_iter().flatten().min();
+            due = [due, self.saver.due_at(), self.saver_surface.due_at(), self.saver_surface.glide_next_at()].into_iter().flatten().min();
         }
         if kinds.saver || kinds.cards {
             due = [due, self.hub.due_at()].into_iter().flatten().min();

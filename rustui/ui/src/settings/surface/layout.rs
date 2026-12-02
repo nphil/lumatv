@@ -4,7 +4,7 @@
 //! kit's fonts give, so it is tested with the test kit and no GL.
 
 use crate::kit::Kit;
-use crate::settings::row::{Kind, Row};
+use crate::settings::row::{Kind, Nest, Row};
 use lumatv_tokens::TypeRole;
 use ui::components::text::{ellipsise, line_height, wrap_to};
 
@@ -41,6 +41,11 @@ impl Sizes {
             s6: kit.space(6),
             s7: kit.space(7),
         }
+    }
+
+    /// How far a child row is set in: under the middle of its parent's tile, plus the length of its connector's elbow.
+    pub fn indent(&self) -> f32 {
+        (self.tile / 2.0).round() + self.s5
     }
 
     /// The control a toggle is: a track and its thumb.
@@ -99,6 +104,8 @@ pub struct RowGeom {
     /// Where the words begin, and how much room they have before the value and the control.
     pub text_x: f32,
     pub text_w: f32,
+    /// How far a child row's tile is moved right of its parent's.
+    pub indent: f32,
     /// The control at the right: its width, and where the value text ends (right edge).
     pub trail_w: f32,
     pub value: String,
@@ -163,7 +170,7 @@ pub fn measure_row_with(kit: &mut Kit, row: &Row, w: f32, reserve: f32) -> RowGe
     let sz = Sizes::of(kit);
     let line_l = kit.line(TypeRole::Label);
     let line_c = kit.line(TypeRole::Caption);
-    let mut g = RowGeom { h: 0.0, label: Vec::new(), detail: Vec::new(), text_x: 0.0, text_w: 0.0, trail_w: 0.0, value: String::new(), value_w: 0.0, seg: None, cards: None, chip_w: 0.0 };
+    let mut g = RowGeom { h: 0.0, label: Vec::new(), detail: Vec::new(), text_x: 0.0, text_w: 0.0, indent: 0.0, trail_w: 0.0, value: String::new(), value_w: 0.0, seg: None, cards: None, chip_w: 0.0 };
     match row.kind {
         Kind::Head => {
             let l = kit.line(TypeRole::Caption);
@@ -225,7 +232,8 @@ pub fn measure_row_with(kit: &mut Kit, row: &Row, w: f32, reserve: f32) -> RowGe
         _ => {}
     }
     // a row with words: a tile at the left when it has an icon or a face, the control and the value at the right
-    g.text_x = sz.s6 + if row.icon.is_empty() && row.face.is_none() { 0.0 } else { sz.tile + sz.s5 };
+    g.indent = if row.nest == Nest::None { 0.0 } else { sz.indent() };
+    g.text_x = sz.s6 + g.indent + if row.icon.is_empty() && row.face.is_none() { 0.0 } else { sz.tile + sz.s5 };
     let (trail_w, trail_gap) = match row.kind {
         Kind::Toggle => (sz.toggle().0, 0.0),
         Kind::Seg => {

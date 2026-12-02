@@ -99,6 +99,31 @@ impl Item {
     pub fn is_lamp(&self) -> bool {
         self.kind == Kind::Light
     }
+
+    /// The name the card shows: Home Assistant's own "name without area", since the card says the room beside the glyph.
+    pub fn title(&self) -> String {
+        without_area(&self.name, &self.area)
+    }
+}
+
+/// `name` less the room it starts with, as a whole word, and with its first letter capital ("Kitchen light" in the Kitchen is "Light"). A name
+/// that is only the room, or that does not start with it, is kept as it is.
+pub fn without_area(name: &str, area: &str) -> String {
+    let (name, area) = (name.trim(), area.trim());
+    let n = area.len();
+    if n == 0 || name.len() <= n || !name.is_char_boundary(n) || name[..n].to_lowercase() != area.to_lowercase() {
+        return name.to_owned();
+    }
+    let rest = &name[n..];
+    if !rest.starts_with(|c: char| c.is_whitespace() || matches!(c, '-' | ':' | '\u{b7}' | '\u{2013}' | '\u{2014}' | '_')) {
+        return name.to_owned();
+    }
+    let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | ':' | '\u{b7}' | '\u{2013}' | '\u{2014}' | '_'));
+    let mut chars = rest.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => name.to_owned(),
+    }
 }
 
 fn text(v: &Value, k: &str) -> String {
@@ -312,5 +337,21 @@ mod tests {
         assert_eq!((items[0].press, items[0].gone, items[0].size, camera_of(&items[0].id)), (Press::Camera, false, Size::Wide, Some("front")));
         assert_eq!((items[1].name.as_str(), items[1].gone, items[1].words.as_str()), ("back", true, "Offline"));
         assert_eq!(camera_of("light.lamp"), None);
+    }
+
+    #[test]
+    fn a_name_starting_with_its_room_drops_it_and_any_other_name_is_kept() {
+        assert_eq!(without_area("Kitchen lights", "Kitchen"), "Lights");
+        assert_eq!(without_area("living room - floor lamp", "Living Room"), "Floor lamp");
+        assert_eq!(without_area("Kitchen", "Kitchen"), "Kitchen", "a name that is only the room stays");
+        assert_eq!(without_area("Kitchenette light", "Kitchen"), "Kitchenette light", "only a whole word is the room");
+        assert_eq!(without_area("Front Door Light", "Front Yard"), "Front Door Light");
+        assert_eq!(without_area("Lights", ""), "Lights", "no room, no change");
+        assert_eq!(without_area("\u{c9}tage lampe", "\u{c9}tage"), "Lampe");
+        let mut t = lamp();
+        t["name"] = json!("Hall lamp");
+        t["area"] = json!("Hall");
+        let i = of_tile(&t).unwrap();
+        assert_eq!((i.area.as_str(), i.name.as_str(), i.title().as_str()), ("Hall", "Hall lamp", "Lamp"));
     }
 }

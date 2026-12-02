@@ -55,10 +55,6 @@ const STANDBY_HOURS: [u64; 4] = [0, 2, 4, 8];
 fn rows(c: &Ctx) -> Vec<Row> {
     let mut rows = Vec::new();
     // ---- Look
-    rows.push(Row::toggle("tint").tab(0).icon("palette").label("Dynamic tint").help("Panes take a hint of colour from the wallpaper.").on(c.theme_str("accent") == Some("wallpaper")).act(|a| match a {
-        Arg::Toggle(v) => vec![Op::Patch(json!({"accent": if v { "wallpaper" } else { "tile" }}))],
-        _ => Vec::new(),
-    }));
     let material = c.theme_str("material").unwrap_or("auto");
     let mut appearance = theme_seg("material", 0, "moon", "Appearance", &["Dark", "Light", "Auto"], MATERIALS.iter().position(|m| *m == material), |i| json!({"material": MATERIALS[i]}));
     appearance.help = "Auto follows the wallpaper's brightness.".into();
@@ -152,6 +148,7 @@ fn rows(c: &Ctx) -> Vec<Row> {
     let mut dim = theme_seg("dim", 2, "gauge", "Dim over time", &["On", "Off"], Some(usize::from(c.theme_at("screensaver.dim").and_then(Value::as_bool) == Some(false))), |i| json!({"screensaver": {"dim": i == 0}}));
     dim.help = "Dims to 60 % over the first hour, gentle on the panel.".into();
     dim.enabled = on;
+    dim.admin = true;
     rows.push(dim);
     rows.push(theme_toggle(c, ("glance", 2, "house-wifi", "Weather and home fact", "Under the clock: the temperature and one thing about the house, such as a door locked."), "screensaver.glance", true).visible(style == "clock"));
     let art = c.theme_at("screensaver.art").cloned().unwrap_or(Value::Null);
@@ -179,6 +176,7 @@ fn rows(c: &Ctx) -> Vec<Row> {
     let mut standby = theme_seg("standbyhours", 2, "power", "Then go to standby", &["Never", "2 h", "4 h", "8 h"], Some(hi), |i| json!({"screensaver": {"standbyHours": STANDBY_HOURS[i]}}));
     standby.help = "The panel turns off after this long in the screensaver.".into();
     standby.enabled = on;
+    standby.admin = true;
     rows.push(standby);
     rows.push(Row::link("during").tab(2).icon("bell").label("During the screensaver").does(vec![Op::Open { page: "duringsaver".into(), arg: Default::default() }]));
     rows.push(c.toggle(Spec::new("general.screenSaverAd").tab(2).icon("star").label("Show ads on LG's screen saver").help("The ads some apps, such as LG Channels, put on LG's screen saver.").lg_shown()));
@@ -274,9 +272,6 @@ mod tests {
     fn the_look_tab_reads_the_theme_and_a_row_writes_a_patch_of_one_key() {
         let w = world();
         let r = rows(&w.ctx());
-        let tint = by_id(&r, "tint");
-        assert!(!tint.on);
-        assert_eq!(patch_of_row(tint, Arg::Toggle(true)), json!({"accent": "wallpaper"}));
         let look = by_id(&r, "material");
         assert_eq!((look.index, look.detail.as_str()), (Some(2), "Dark now"), "Auto says what it resolved to");
         assert_eq!(patch_of_row(look, Arg::Index(1)), json!({"material": "light"}));
@@ -377,6 +372,18 @@ mod tests {
         assert!(!r.iter().any(|x| x.id == "option.screenSaverTimer"));
         let [Op::Pick(spec)] = &(after.act.as_ref().unwrap())(Arg::Press)[..] else { panic!() };
         assert!(matches!(&(spec.write)("15")[..], [Op::Patch(p)] if p == &json!({"screensaver": {"afterMin": 15}})));
+    }
+
+    #[test]
+    fn the_look_and_the_savers_style_are_every_profiles_and_its_timing_and_dim_are_the_owners() {
+        let w = world();
+        let r = rows(&w.ctx());
+        for id in ["material", "themes", "clock", "wallpaper", "depth", "cardglass", "glassstrength", "transitions", "saver", "glance", "artevery", "twelvehour"] {
+            assert!(!by_id(&r, id).admin, "{id} is the signed-in profile's own");
+        }
+        for id in ["saverafter", "dim", "standbyhours"] {
+            assert!(by_id(&r, id).admin, "{id} is the household's panel care");
+        }
     }
 
     #[test]

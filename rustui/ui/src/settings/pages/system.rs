@@ -72,7 +72,7 @@ fn care_on(c: &Ctx, key: &str) -> bool {
 fn care(c: &Ctx, key: &str, icon: &str, label: &str, help: &str) -> Row {
     let on = care_on(c, key);
     let key = key.to_string();
-    Row::toggle(&format!("care:{key}")).tab(2).icon(icon).label(label).help(help).on(on).act(move |a| match a {
+    Row::toggle(&format!("care:{key}")).tab(2).icon(icon).label(label).help(help).on(on).admin().act(move |a| match a {
         Arg::Toggle(v) => vec![Op::Patch(patch_of(&format!("oledcare.{key}"), json!(v)))],
         _ => Vec::new(),
     })
@@ -100,6 +100,7 @@ fn game_mode(c: &Ctx) -> Row {
         .label("Game mode")
         .help("While a game is on screen, closes apps left in the background and frees memory for it. Going back to Home takes a moment longer.")
         .on(on)
+        .admin()
         .act(|a| match a {
             Arg::Toggle(v) => vec![Op::Patch(patch_of("system.gameMode", json!(v)))],
             _ => Vec::new(),

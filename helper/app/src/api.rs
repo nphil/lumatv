@@ -138,7 +138,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     (
         "POST",
         "/v1/settings/{owner}",
-        "a transaction: {\"changes\": [{\"key\", \"value\"}], \"ifVersion\": n (optional)}",
+        "owner only: a transaction: {\"changes\": [{\"key\", \"value\"}], \"ifVersion\": n (optional)}",
     ),
     ("GET", "/v1/gamemode", "game mode: whether it is on, for which app, and what each entry step freed"),
     (
@@ -147,9 +147,9 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "game mode for the app in front: {\"on\": true, \"appId\"} counts 30 s and is renewed by asking again; {\"on\": false, \"appId\"} ends it until the app leaves the front",
     ),
     ("GET", "/v1/picture", "picture modes: the LumaTV and video slots, the presets and which modes LumaTV has changed"),
-    ("POST", "/v1/picture/preset", "write a preset into its mode and use it for what is on screen: {\"id\"}"),
-    ("POST", "/v1/picture/slot", "a slot's mode: {\"slot\": \"ui\" or \"video\", \"choice\": an SDR mode or a preset id}"),
-    ("POST", "/v1/picture/restore", "put back the values presets replaced in a mode: {\"mode\"}"),
+    ("POST", "/v1/picture/preset", "owner only: write a preset into its mode and use it for what is on screen: {\"id\"}"),
+    ("POST", "/v1/picture/slot", "owner only: a slot's mode: {\"slot\": \"ui\" or \"video\", \"choice\": an SDR mode or a preset id}"),
+    ("POST", "/v1/picture/restore", "owner only: put back the values presets replaced in a mode: {\"mode\"}"),
     ("GET", "/v1/autobright", "auto brightness: the room's light, the level, its target and the owner's level"),
     ("POST", "/v1/autobright/level", "OLED pixel brightness set by hand: {\"value\": 0 to 100}, learned as the level wanted in this light while auto brightness is on"),
     ("POST", "/v1/autobright/reset", "forget only the active profile's learned OLED pixel brightness choices"),
@@ -809,9 +809,18 @@ impl Handler for Api {
             ["v1", "refresh"] if post => self.refresh(request),
             ["v1", "settings"] if get => self.settings_list(),
             ["v1", "settings", owner] if get => self.settings_get(owner),
-            ["v1", "settings", owner] if post => self.settings_post(owner, request),
+            ["v1", "settings", owner] if post => match self.profiles.require_owner() {
+                Ok(()) => self.settings_post(owner, request),
+                Err(refused) => refused,
+            },
             ["v1", "ai", rest @ ..] => crate::ai::routes::handle(&self.ai, request, rest),
             ["v1", "plugins", rest @ ..] => {
+                // switching a plugin on or off and handing it a secret change the household's TV; a tile or a button of a page is anyone's
+                if post && matches!(rest, [_, "switch" | "secret"]) {
+                    if let Err(refused) = self.profiles.require_owner() {
+                        return refused;
+                    }
+                }
                 crate::plugins::routes::handle(&self.plugins, request, rest)
             }
             ["v1", "guide", rest @ ..] => crate::guidedata::handle(&self.guide, request, rest),
@@ -826,7 +835,10 @@ impl Handler for Api {
                 Some(status) => self.ok(json!({"picture": status})),
                 None => error_response(503, "picture_unavailable", "the picture thread has not started"),
             },
-            ["v1", "picture", action] if post => self.picture_post(request, action),
+            ["v1", "picture", action] if post => match self.profiles.require_owner() {
+                Ok(()) => self.picture_post(request, action),
+                Err(refused) => refused,
+            },
             ["v1", "autobright"] if get => match self.hub.get(crate::autobright::TOPIC) {
                 Some(status) => self.ok(json!({"autobright": status})),
                 None => error_response(503, "autobright_unavailable", "the auto brightness thread has not started"),
@@ -1586,9 +1598,8 @@ mod tests {
         worker.join().unwrap();
     }
 
-    #[test]
-    fn receiver_settings_write_requires_owner() {
-        let mut rig = rig();
+    /// The rig with a profile store of its own, the owner active.
+    fn with_profiles(rig: &mut Rig) {
         let paths = crate::config::Paths::new(rig._dir.path());
         let theme = paths.data_dir.join("theme");
         std::fs::create_dir_all(&theme).unwrap();
@@ -1602,6 +1613,39 @@ mod tests {
             stop: crate::control::Stop::new(),
         };
         rig.api.profiles = crate::profiles::Profiles::open(&ctx);
+    }
+
+    #[test]
+    fn settings_plugin_switch_and_picture_writes_are_refused_for_a_profile_that_is_not_the_owner() {
+        let mut rig = rig();
+        with_profiles(&mut rig);
+        let zip = |zip: &str| format!(r#"{{"changes":[{{"key":"zip","value":{{"type":"text","value":"{zip}"}}}}]}}"#);
+        let write = |rig: &Rig, zip: String| rig.api.handle(&request("POST", "/v1/settings/base.weather", &zip));
+        assert_eq!(write(&rig, zip("10001")).status, 200, "the owner may");
+        assert_eq!(
+            rig.api.handle(&request("POST", "/v1/profiles/switch", r#"{"id":"isabel"}"#)).status,
+            200
+        );
+        for (path, text) in [
+            ("/v1/plugins/gaming/switch", r#"{"on":true}"#),
+            ("/v1/plugins/gaming/secret", r#"{"field":"k","secret":"s"}"#),
+            ("/v1/picture/preset", r#"{"id":"x"}"#),
+        ] {
+            let response = rig.api.handle(&request("POST", path, text));
+            assert_eq!((response.status, body(&response)["error"]["code"].clone()), (403, json!("owner_only")), "{path}");
+        }
+        let response = write(&rig, zip("20002"));
+        assert_eq!((response.status, body(&response)["error"]["code"].clone()), (403, json!("owner_only")));
+        let view = body(&rig.api.handle(&request("GET", "/v1/settings/base.weather", "")));
+        assert_eq!(view["effective"]["zip"]["value"], "10001", "nothing was written");
+        let tile = rig.api.handle(&request("POST", "/v1/plugins/gaming/actions/anything", "{}"));
+        assert_ne!(tile.status, 403, "a tile is anyone's");
+    }
+
+    #[test]
+    fn receiver_settings_write_requires_owner() {
+        let mut rig = rig();
+        with_profiles(&mut rig);
         assert_eq!(
             rig.api
                 .handle(&request(

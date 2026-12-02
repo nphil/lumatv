@@ -7,6 +7,7 @@
 //!
 //! Pure: no fonts, no layers. The surface gives it the line heights it measured ([`Metrics`]) and draws what comes out.
 
+use super::parts::{Look, Parts, optical};
 use crate::kit::focus::Dir;
 use ui::geometry::Frame;
 
@@ -489,9 +490,53 @@ impl Plan {
     }
 }
 
+/// The room an item is in, and the first line of a name too long for one line: where each stands in the cell, or none where there is no
+/// room for it (or nothing to say).
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Tags {
+    pub area: Option<Frame>,
+    /// A line over the name's own: a long name wraps onto two, this being the first.
+    pub lead: Option<Frame>,
+}
+
+/// The space between a glyph (or a switch) and the room's name.
+const AREA_GAP: f32 = 12.0;
+/// The least a room's name may be given: less is no word.
+const AREA_MIN_W: f32 = 48.0;
+
+/// The room's line and the name's lead line of a cell `w` wide whose other parts are `p`. The room stands on the top row, right of the glyph and
+/// level with it (before the switch, if there is one); a wide cell, whose glyph is beside its words, has it over the words when it has the room.
+/// A name wraps upward, into the room between the glyph and the name, where the cell has it. The room's box is shorter than its line so that it
+/// does not reach the name's lead line below, and the lead's box is shorter than its line for the same reason; the text is centred in each all
+/// the same.
+pub fn tags(look: Look, w: f32, p: &Parts, m: &Metrics, headline: bool, has_area: bool) -> Tags {
+    match look {
+        Look::Stacked | Look::Big => {
+            let o = optical(p.glyph.w);
+            let line = (m.caption * 0.7).floor();
+            let centre = p.glyph.y + p.glyph.h / 2.0;
+            let x0 = p.glyph.right() - o + AREA_GAP;
+            let x1 = p.switch.map_or(w - m.pad_x, |s| s.x - AREA_GAP);
+            let area = (has_area && x1 - x0 >= AREA_MIN_W).then(|| Frame::new(x0, (centre - line / 2.0).floor(), (x1 - x0).floor(), line)).filter(|a| a.bottom() <= p.main.y);
+            // (at a large text size the line is taller than the glyph's row and would run into the name: it is left off)
+            // a line's box has air over its letters: the lead's box is trimmed by it, and it may start where the glyph's drawing ends
+            let air = (p.main.h * 0.15).round();
+            let seen = p.glyph.bottom() - o;
+            let lead = (!headline).then(|| Frame::new(p.main.x, p.main.y - p.main.h + air, p.main.w, p.main.h - 2.0 * air)).filter(|f| f.y >= seen && area.is_none_or(|a| f.y >= a.bottom()));
+            Tags { area, lead }
+        }
+        Look::Compact => {
+            let area = (has_area && p.main.w >= AREA_MIN_W).then(|| Frame::new(p.main.x, p.main.y - m.caption, p.main.w, m.caption)).filter(|a| a.y >= 4.0);
+            Tags { area, lead: None }
+        }
+        Look::Mini => Tags::default(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::home::onhome::parts;
 
     fn mixed(n: usize) -> Vec<Size> {
         [Size::Small, Size::Wide, Size::Small, Size::Large, Size::Small, Size::Small, Size::Wide, Size::Small, Size::Large, Size::Small, Size::Wide, Size::Small].iter().copied().cycle().take(n).collect()
@@ -722,5 +767,51 @@ mod tests {
         let next = p.rect(p.window(0).into_iter().find(|&i| p.placed[i].col == last).unwrap(), 0).unwrap();
         assert!(next.x >= p.grid.bounds().right(), "{next:?} {:?}", p.grid.bounds());
         assert_eq!(p.hit(next.x + 2.0, next.y + 2.0, 0), None, "a peek is not pressed");
+    }
+
+    /// The room and a wrapped name's lead line stand inside the cell and clear of the glyph's drawing, the switch and the name's own lines at
+    /// every text size; the room is level with the glyph and right of it, and a cell without the room for a part leaves it out.
+    #[test]
+    fn the_room_and_the_wrapped_name_stand_clear_of_every_other_part_of_the_cell() {
+        let hit = |a: Frame, b: Frame| a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom();
+        let mut wrapped = 0;
+        for scale in [1.0f32, 1.5, 2.0] {
+            let m = Metrics::nominal(scale);
+            for (look, w, h) in [(Look::Stacked, 213.0, 163.0), (Look::Stacked, 170.0, 142.0), (Look::Stacked, 213.0, 200.0), (Look::Big, 404.0, 328.0), (Look::Compact, 404.0, 190.0), (Look::Compact, 404.0, 120.0), (Look::Mini, 300.0, 60.0)] {
+                for switch in [None, Some((84.0, 48.0))] {
+                    for headline in [false, true] {
+                        let (w, h) = (w * scale.min(1.5), h * scale.min(1.5));
+                        let (first, second) = parts::lines_of(look, headline, h, &m);
+                        let s = parts::Sizes { main: first.height(&m), second: second.height(&m), switch, headline };
+                        let p = parts::parts(look, w, h, &s, &m);
+                        let t = tags(look, w, &p, &m, headline, true);
+                        let tag = format!("{look:?} {w}x{h} scale {scale} switch {switch:?} headline {headline}: {p:?} {t:?}");
+                        let cell = Frame::new(0.0, 0.0, w, h);
+                        let o = optical(p.glyph.w);
+                        let seen = Frame::new(p.glyph.x + o, p.glyph.y + o, p.glyph.w - 2.0 * o, p.glyph.h - 2.0 * o);
+                        for f in [t.area, t.lead].into_iter().flatten() {
+                            assert!(f.x >= 0.0 && f.y >= 0.0 && f.right() <= cell.right() && f.bottom() <= cell.bottom(), "{tag}: inside the cell");
+                            assert!(!hit(f, seen) && !hit(f, p.main) && !hit(f, p.second) && p.switch.is_none_or(|sw| !hit(f, sw)), "{tag}");
+                        }
+                        if let (Some(a), Some(l)) = (t.area, t.lead) {
+                            assert!(!hit(a, l), "{tag}");
+                        }
+                        if let Some(l) = t.lead {
+                            wrapped += 1;
+                            assert!(l.x == p.main.x && l.w == p.main.w && l.bottom() + (p.main.h * 0.15).round() == p.main.y && !headline, "{tag}: a line over the name's");
+                        }
+                        if let (Some(a), Look::Stacked | Look::Big) = (t.area, look) {
+                            assert!(a.x >= seen.right() && (a.y + a.h / 2.0 - (seen.y + seen.h / 2.0)).abs() <= 1.0, "{tag}: right of the glyph, level with it");
+                            assert!(a.right() <= p.switch.map_or(w - m.pad_x, |sw| sw.x) + 0.01, "{tag}");
+                        }
+                        assert_eq!(tags(look, w, &p, &m, headline, false).area, None, "{tag}: no area, no line for it");
+                        if look == Look::Mini {
+                            assert_eq!(t, Tags::default(), "{tag}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrapped > 0, "some cell has room for a name on two lines");
     }
 }

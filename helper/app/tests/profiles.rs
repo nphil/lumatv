@@ -74,7 +74,7 @@ fn a_switch_over_http_puts_the_other_persons_part_in_the_working_copy_and_the_to
     let t = working_theme(&rig);
     assert_eq!(t["_profile"], "isabel");
     assert_eq!(t["oledcare"]["enabled"], true, "the household's key stays");
-    assert!(t.get("accent").is_none(), "his accent is his");
+    assert_eq!(t["accent"], "#EB6F92", "a profile starts from the owner's look");
     let topic = rig
         .wait_topic("profiles", WAIT, |v| v["active"] == "isabel")
         .expect("the topic follows");
@@ -98,12 +98,21 @@ fn a_switch_over_http_puts_the_other_persons_part_in_the_working_copy_and_the_to
         .status,
         403
     );
-    // and back
+    // she picks her own accent: the switch back carries it to her file and the working copy is his again
+    let mut hers = working_theme(&rig);
+    hers["accent"] = json!("#00AA00");
+    std::fs::write(
+        rig.paths.data_dir.join("theme/theme.json"),
+        serde_json::to_string_pretty(&hers).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         post(rig.addr, "/v1/profiles/switch", r#"{"id": "nitin"}"#).status,
         200
     );
     assert_eq!(working_theme(&rig)["accent"], "#EB6F92");
+    let own = std::fs::read_to_string(rig.paths.data_dir.join("profiles/isabel/theme.json")).unwrap();
+    assert!(own.contains("#00AA00"), "her accent is hers: {own}");
 }
 
 #[test]

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Picture tiles show focus as a zoom alone: dock and library icons and camera tiles lose their glow and lit plate, and a focused dock tile's name is a pill across its own tile, so it never covers a neighbour. Cards without a picture keep the lit glass, which the status bar's buttons and profile pill now share. Up and Down between Home's cards and the status bar go to the control over or under the card by its place on screen, in any arrangement of the bar. The All Apps tile can be moved like any other tile. The dashboard editor's selection ring matches its card from the first frame.
+
+Smart home cards show their room beside the icon, drop it from names that start with it, and wrap long names to two lines.
+
+The screensaver's block glides continuously and bounces inside the safe area instead of stepping and fading to a new spot; its brightness cap and slow dim are unchanged.
+
+Inputs & devices keeps the receiver's devices through refreshes and lists them under their HDMI port with their own icons. Every Settings row has a fitting icon. Prime Video ads shows Blocked, Needs an update (with the Prime Video version) or Off from the filter's real result. The Dynamic tint switch is gone with the glow it drove.
+
+Every profile can set its own theme, colours, glass, wallpaper, text size, screensaver style and clock, and keeps its own dock; a new profile starts from the owner's look. Picture, sound, network, plugins and panel-care timing stay with the owner, and the helper refuses those writes from other profiles.
+
+Home takes its picture mode as it comes to the front instead of about 3 seconds later. The helper's log collapses repeated identical kernel lines into one line with a count.
+
 The Home dock sizes its icons to the card. A resized dock grows its tiles (and their padding and gaps in proportion) up to 1.5 times the layout's `tile`, in the balanced rows that show every app largest; the dock layout's `tile` stays the minimum and `tileMax` caps it (`tileMax` equal to `tile` keeps the fixed size). A card that cannot show every app at the minimum keeps its columns and scrolls by whole rows.
 
 Home arrow navigation skips closed profile controls. Entering the app dock from the side selects a visible icon on the entry edge instead of jumping to the last-used icon.

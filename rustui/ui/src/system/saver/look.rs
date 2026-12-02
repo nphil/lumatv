@@ -1,4 +1,4 @@
-//! The numbers of the saver: how bright anything may be, how it dims over time, where the block sits and how it drifts.
+//! The numbers of the saver: how bright anything may be, how it dims over time, and how the block glides.
 //!
 //! The saver is a burn-in rule before it is a picture (`docs/research/oledcare-result.md`, `docs/mocks/BATCH3.md`): the screen is black but for
 //! what is shown, everything shown moves, and nothing is bright. The rule is a number here and a test over the rendered frame: **no pixel of
@@ -24,17 +24,17 @@ pub const GLOW: f32 = 0.10;
 /// The saver never dims below this fraction of its first brightness, whatever `dimTo` says: a clock that cannot be seen is a black screen.
 pub const FLOOR: f32 = 0.25;
 
-/// The block's reach: whole pixels in small steps (a pixel or two every few seconds), in two slow periods that do not meet (the art mode's numbers).
-pub const AMP_X: f32 = 30.0;
-pub const AMP_Y: f32 = 20.0;
-pub const PERIOD_X_S: f64 = 540.0;
-pub const PERIOD_Y_S: f64 = 380.0;
+/// Black comes in over this long when the saver comes up, and the block holds still until it has.
+pub const FADE_IN_MS: u32 = 700;
+/// How long the block takes to cross its own width: a calm glide, steady in a screen's whole time up (a block that stands still, or
+/// steps, wears the same pixels).
+pub const CROSS_MS: f64 = 2000.0;
+/// The glide's slope, vertical speed over horizontal: an irrational, so the path never closes on itself and in time covers the whole room.
+pub const SLOPE: f64 = 0.618_033_988_749_895;
 
 /// The TV's safe area at 1920 by 1080 (`Screensaver.qml`).
 pub const SAFE_X: f32 = 96.0;
 pub const SAFE_Y: f32 = 54.0;
-/// A new spot is at least this far from the old one.
-pub const MIN_MOVE: f32 = 420.0;
 
 /// What the owner chose (`theme.screensaver`), read the way the QML does, with the shipped theme's numbers for what is missing.
 #[derive(Clone, Debug, PartialEq)]
@@ -47,9 +47,6 @@ pub struct Config {
     pub dim_over_ms: u64,
     /// The brightest any pixel gets: `min(PEAK, clockLevel)`.
     pub cap: f32,
-    pub move_every_ms: u64,
-    pub fade_ms: u32,
-    pub shift_every_ms: u64,
     /// After this long up the TV is put in standby; 0 never.
     pub standby_ms: u64,
     /// The weather, the saver's items and the notices around the clock.
@@ -62,8 +59,8 @@ fn num(v: Option<&Value>, default: f64) -> f64 {
 }
 
 impl Config {
-    /// `theme` is the merged theme; `reduced` the person's setting; `press_ms` the short fade a reduced setting gets instead of the long one.
-    pub fn from_theme(theme: &Value, reduced: bool, press_ms: u32) -> Config {
+    /// `theme` is the merged theme; `reduced` the person's setting (the second hand steps once a second; the glide is burn-in care and stays).
+    pub fn from_theme(theme: &Value, reduced: bool) -> Config {
         let s = theme.get("screensaver").unwrap_or(&Value::Null);
         let flag = |k: &str| s.get(k).and_then(Value::as_bool) != Some(false);
         let level = num(s.get("clockLevel"), 0.4).clamp(0.05, 1.0) as f32;
@@ -73,9 +70,6 @@ impl Config {
             dim_to: (num(s.get("dimTo"), 0.4) as f32).clamp(FLOOR, 1.0),
             dim_over_ms: (num(s.get("dimOverMin"), 20.0).clamp(1.0, 600.0) * 60_000.0) as u64,
             cap: level.min(PEAK),
-            move_every_ms: (num(s.get("moveEverySec"), 60.0).clamp(10.0, 3600.0) * 1000.0) as u64,
-            fade_ms: if reduced { press_ms } else { num(s.get("fadeMs"), 2000.0).clamp(0.0, 10_000.0) as u32 },
-            shift_every_ms: (num(s.get("shiftEverySec"), 4.0).clamp(1.0, 60.0) * 1000.0) as u64,
             standby_ms: (num(s.get("standbyHours"), 4.0).clamp(0.0, 48.0) * 3_600_000.0) as u64,
             glance: flag("glance"),
             reduced,
@@ -92,17 +86,6 @@ pub fn level(cfg: &Config, up_ms: u64) -> f32 {
     let done = (up_ms as f64 / cfg.dim_over_ms as f64).min(1.0) as f32;
     let raw = 1.0 - (1.0 - cfg.dim_to) * done;
     (raw * 200.0).round() / 200.0
-}
-
-/// The block's shift `up_ms` after the saver came up: whole pixels that change every `shiftEverySec`, so nothing is redrawn between steps.
-pub fn drift(cfg: &Config, up_ms: u64) -> (i32, i32) {
-    if cfg.reduced {
-        return (0, 0);
-    }
-    let step = cfg.shift_every_ms.max(1);
-    let t = (up_ms / step * step) as f64 / 1000.0;
-    let w = std::f64::consts::TAU;
-    ((f64::from(AMP_X) * (w * t / PERIOD_X_S).sin()).round() as i32, (f64::from(AMP_Y) * (w * t / PERIOD_Y_S).sin()).round() as i32)
 }
 
 /// A small generator of the block's next spot (xorshift64*): the spot is not a secret, only never the same twice in a row.
@@ -126,29 +109,71 @@ impl Rng {
     }
 }
 
+fn scale(screen: (f32, f32)) -> f32 {
+    (screen.0 / 1920.0).min(screen.1 / 1080.0).max(0.1)
+}
+
 /// The room the block may move in at `screen` for a block of `block`: inside the safe area.
 pub fn room(screen: (f32, f32), block: (f32, f32)) -> (f32, f32) {
-    let k = (screen.0 / 1920.0).min(screen.1 / 1080.0).max(0.1);
+    let k = scale(screen);
     ((screen.0 - 2.0 * SAFE_X * k - block.0).max(0.0), (screen.1 - 2.0 * SAFE_Y * k - block.1).max(0.0))
 }
 
-/// Another spot, as fractions of the room, far enough from `from` to be a different place; twelve tries, then the other side.
-pub fn pick(rng: &mut Rng, from: (f32, f32), room: (f32, f32)) -> (f32, f32) {
-    for _ in 0..12 {
-        let (nx, ny) = (rng.unit(), rng.unit());
-        let (dx, dy) = ((nx - from.0) * room.0, (ny - from.1) * room.1);
-        if (dx * dx + dy * dy).sqrt() > MIN_MOVE {
-            return (nx, ny);
-        }
+/// Where a wave that rises and falls between 0 and `r` at a steady pace is after it has run `s`: the bounce of a block between two walls.
+fn bounce(s: f64, r: f64) -> f64 {
+    if r <= 0.0 {
+        return 0.0;
     }
-    (if from.0 < 0.5 { 0.85 } else { 0.15 }, from.1)
+    let m = s.rem_euclid(2.0 * r);
+    if m <= r { m } else { 2.0 * r - m }
 }
 
-/// The block's top-left corner for the spot `at` (fractions of the room), in whole pixels.
-pub fn place(screen: (f32, f32), block: (f32, f32), at: (f32, f32)) -> (i32, i32) {
-    let k = (screen.0 / 1920.0).min(screen.1 / 1080.0).max(0.1);
-    let r = room(screen, block);
-    ((SAFE_X * k + at.0 * r.0).round() as i32, (SAFE_Y * k + at.1 * r.1).round() as i32)
+/// The block's path: a straight glide at a steady speed that bounces off the edges of the safe area, like a logo on a menu screen. It is a
+/// function of the time since the glide began, so that it needs no state, never stops and can be drawn as one straight run at a time
+/// between two bounces ([`Glide::next_turn`]), which the compositor flies on its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Glide {
+    /// The safe area's top-left corner.
+    corner: (f64, f64),
+    /// How far the block's corner may go from it.
+    room: (f64, f64),
+    /// Pixels a millisecond.
+    speed: (f64, f64),
+    /// Where on its way to and fro each axis starts, in pixels of a cycle of twice the room.
+    start: (f64, f64),
+}
+
+impl Glide {
+    /// The glide of a block of `block` pixels in `screen`, from `phase` (fractions of a cycle of each axis, 0 up to 1).
+    pub fn new(screen: (f32, f32), block: (f32, f32), phase: (f32, f32)) -> Glide {
+        let k = scale(screen);
+        let r = room(screen, block);
+        let vx = f64::from(block.0.max(1.0)) / CROSS_MS;
+        Glide {
+            corner: (f64::from(SAFE_X * k), f64::from(SAFE_Y * k)),
+            room: (f64::from(r.0), f64::from(r.1)),
+            speed: (vx, vx * SLOPE),
+            start: (f64::from(phase.0) * 2.0 * f64::from(r.0), f64::from(phase.1) * 2.0 * f64::from(r.1)),
+        }
+    }
+
+    /// The block's top-left corner `t_ms` after the glide began, in pixels of the screen (a fraction of one: the compositor places a layer
+    /// between pixels).
+    pub fn at(&self, t_ms: f64) -> (f32, f32) {
+        let x = bounce(self.start.0 + self.speed.0 * t_ms, self.room.0);
+        let y = bounce(self.start.1 + self.speed.1 * t_ms, self.room.1);
+        ((self.corner.0 + x) as f32, (self.corner.1 + y) as f32)
+    }
+
+    /// When the block next turns at a wall after `t_ms` (one standing at a wall turns at the next): the path is a straight line until then.
+    /// None for a block with no room to move in.
+    pub fn next_turn(&self, t_ms: f64) -> Option<f64> {
+        let one = |start: f64, v: f64, r: f64| (r > 0.0).then(|| ((((start + v * t_ms) / r) + 1e-9).floor() + 1.0).mul_add(r, -start) / v);
+        match (one(self.start.0, self.speed.0, self.room.0), one(self.start.1, self.speed.1, self.room.1)) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        }
+    }
 }
 
 /// `value` of an ink at `strength` of the cap and `level` of the dim, as the 0 to 255 a channel carries: never more than the cap.
@@ -163,14 +188,14 @@ mod tests {
     use serde_json::json;
 
     fn cfg(v: Value) -> Config {
-        Config::from_theme(&json!({"screensaver": v}), false, 90)
+        Config::from_theme(&json!({"screensaver": v}), false)
     }
 
     #[test]
     fn a_theme_that_says_nothing_gets_the_shipped_numbers_and_the_cap_can_only_go_down() {
-        let c = Config::from_theme(&json!({}), false, 90);
+        let c = Config::from_theme(&json!({}), false);
         assert_eq!((c.dim_to, c.dim_over_ms, c.cap), (0.4, 20 * 60_000, 0.38));
-        assert_eq!((c.move_every_ms, c.fade_ms, c.shift_every_ms, c.standby_ms), (60_000, 2000, 4000, 4 * 3_600_000));
+        assert_eq!(c.standby_ms, 4 * 3_600_000);
         assert!(c.dim && c.glance && !c.off);
         assert_eq!(cfg(json!({"clockLevel": 0.9})).cap, PEAK, "a bright theme is held to the cap");
         assert_eq!(cfg(json!({"clockLevel": 0.2})).cap, 0.2, "a dim one is believed");
@@ -178,8 +203,6 @@ mod tests {
         assert_eq!(cfg(json!({"dimTo": 0.01})).dim_to, FLOOR, "a clock that cannot be seen is a black screen");
         assert!(cfg(json!({"style": "off"})).off);
         assert_eq!(cfg(json!({"clockLevel": "bright", "dimOverMin": null})).cap, 0.38, "a value of the wrong kind is not taken");
-        let r = Config::from_theme(&json!({"screensaver": {"fadeMs": 2000}}), true, 90);
-        assert_eq!(r.fade_ms, 90, "reduced motion fades in the short time");
     }
 
     #[test]
@@ -199,47 +222,61 @@ mod tests {
     }
 
     #[test]
-    fn the_drift_is_whole_pixels_one_at_a_time_within_its_reach_and_changes_only_at_a_step() {
-        let c = cfg(json!({"shiftEverySec": 4}));
-        assert_eq!(drift(&c, 0), (0, 0));
-        let mut prev = drift(&c, 0);
-        let mut changes = 0;
-        for s in 0..2000u64 {
-            let d = drift(&c, s * 1000);
-            assert!(d.0.abs() <= AMP_X as i32 && d.1.abs() <= AMP_Y as i32);
-            assert!((d.0 - prev.0).abs() <= 2 && (d.1 - prev.1).abs() <= 2, "a step is a pixel or two at most: {prev:?} -> {d:?}");
-            if d != prev {
-                changes += 1;
-            }
-            prev = d;
+    fn the_block_glides_at_a_steady_calm_pace_and_crosses_its_own_width_in_about_two_seconds() {
+        let (screen, block) = ((1920.0, 1080.0), (900.0, 540.0));
+        let g = Glide::new(screen, block, (0.36, 0.58));
+        // the way along x over the time to cross, summed in small steps through any bounce, is the block's width
+        let mut way = 0.0;
+        let mut prev = g.at(0.0);
+        for i in 1..=2000 {
+            let p = g.at(f64::from(i) * CROSS_MS / 2000.0);
+            way += f64::from((p.0 - prev.0).abs());
+            prev = p;
         }
-        assert!(changes > 100, "it moves");
-        assert_eq!(drift(&c, 3999), drift(&c, 0), "nothing is redrawn between steps");
-        let seen: std::collections::HashSet<(i32, i32)> = (0..3000u64).map(|s| drift(&c, s * 1000)).collect();
-        assert!(seen.len() > 300, "the two slow periods wander, they do not retrace one line");
-        assert_eq!(drift(&Config::from_theme(&json!({}), true, 90), 123_456), (0, 0), "reduced motion holds still");
+        assert!((way - 900.0).abs() < 3.0, "{way}");
     }
 
     #[test]
-    fn a_new_spot_is_far_from_the_old_one_and_inside_the_safe_area() {
-        let screen = (1920.0, 1080.0);
-        let block = (900.0, 540.0);
-        let r = room(screen, block);
-        assert_eq!(r, (1920.0 - 192.0 - 900.0, 1080.0 - 108.0 - 540.0));
-        let mut rng = Rng::new(7);
-        let mut at = (0.5, 0.5);
-        for _ in 0..200 {
-            let next = pick(&mut rng, at, r);
-            let (dx, dy) = ((next.0 - at.0) * r.0, (next.1 - at.1) * r.1);
-            assert!((dx * dx + dy * dy).sqrt() > MIN_MOVE || next.1 == at.1, "far enough, or the other side: {at:?} -> {next:?}");
-            assert!((0.0..=1.0).contains(&next.0) && (0.0..=1.0).contains(&next.1));
-            let (x, y) = place(screen, block, next);
-            assert!(x >= 96 && y >= 54 && x + 900 <= 1920 - 96 && y + 540 <= 1080 - 54, "{x},{y} is inside the safe area");
-            at = next;
+    fn the_glide_never_stops_stays_in_the_safe_area_and_visits_every_region_in_bounded_time() {
+        for (screen, block) in [((1920.0, 1080.0), (900.0, 540.0)), ((1920.0, 1080.0), (760.0, 380.0)), ((3840.0, 2160.0), (1800.0, 1080.0))] {
+            for phase in [(0.0, 0.0), (0.36, 0.58), (0.97, 0.2)] {
+                let g = Glide::new(screen, block, phase);
+                let k = scale(screen);
+                let (x0, y0) = (SAFE_X * k, SAFE_Y * k);
+                let r = room(screen, block);
+                let mut seen = [[false; 4]; 3];
+                let mut prev = g.at(0.0);
+                for step in 1..=6000 {
+                    // ten minutes in tenth-of-a-second steps
+                    let p = g.at(f64::from(step) * 100.0);
+                    assert!(p.0 >= x0 - 0.01 && p.0 <= x0 + r.0 + 0.01 && p.1 >= y0 - 0.01 && p.1 <= y0 + r.1 + 0.01, "{p:?} is inside the safe area: {screen:?} {block:?} {phase:?}");
+                    assert!((p.0 - prev.0).hypot(p.1 - prev.1) > 0.5, "it never stops: {prev:?} -> {p:?}");
+                    let cell = |v: f32, lo: f32, room: f32, n: usize| (((v - lo) / room * n as f32) as usize).min(n - 1);
+                    seen[cell(p.1, y0, r.1, 3)][cell(p.0, x0, r.0, 4)] = true;
+                    prev = p;
+                }
+                assert!(seen.iter().flatten().all(|v| *v), "every region of the room is visited: {seen:?} {screen:?} {block:?} {phase:?}");
+            }
         }
-        assert_eq!(pick(&mut Rng::new(1), (0.1, 0.5), (10.0, 10.0)), (0.85, 0.5), "a room too small for a move goes to the other side");
-        assert_eq!(place(screen, block, (0.0, 0.0)), (96, 54));
-        assert_eq!(place((3840.0, 2160.0), (1800.0, 1080.0), (0.0, 0.0)), (192, 108), "the safe area scales with the screen");
+    }
+
+    #[test]
+    fn between_two_turns_the_path_is_one_straight_line_that_ends_at_a_wall() {
+        let (screen, block) = ((1920.0, 1080.0), (900.0, 540.0));
+        let g = Glide::new(screen, block, (0.36, 0.58));
+        let r = room(screen, block);
+        let mut t = 0.0;
+        for _ in 0..200 {
+            let turn = g.next_turn(t).expect("a block with room turns");
+            assert!(turn > t, "{t} {turn}");
+            let (a, b) = (g.at(t), g.at(turn));
+            let mid = g.at((t + turn) / 2.0);
+            assert!((mid.0 - (a.0 + b.0) / 2.0).abs() < 0.01 && (mid.1 - (a.1 + b.1) / 2.0).abs() < 0.01, "straight: {a:?} {mid:?} {b:?}");
+            let at_wall = |v: f32, lo: f32, room: f32| (v - lo).abs() < 0.01 || (v - lo - room).abs() < 0.01;
+            assert!(at_wall(b.0, SAFE_X, r.0) || at_wall(b.1, SAFE_Y, r.1), "it turns at a wall: {b:?}");
+            t = turn;
+        }
+        assert_eq!(Glide::new(screen, (1920.0 - 192.0, 1080.0 - 108.0), (0.5, 0.5)).next_turn(0.0), None, "a block that fills the room has none to move in");
     }
 
     #[test]

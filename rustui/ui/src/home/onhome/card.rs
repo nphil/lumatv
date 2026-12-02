@@ -12,7 +12,7 @@
 //! are made only for the strides that are in view or about to be.
 
 use super::items::{self, Item, Kind};
-use super::layout::{Axis, Grid, Metrics};
+use super::layout::{self, Axis, Grid, Metrics, Tags};
 use super::paint::{self, Keep};
 use super::parts::{self, Look, Sizes};
 use super::smart::{STRIP, Smart, Strip};
@@ -32,7 +32,7 @@ use crate::kit::{Engine, Kit};
 use compositor_protocol::{Backdrop, Ease, Edges, Glass, GroupPose, Props, Rect, Rgba, TintGradient};
 use lumatv_tokens::{Radius, TypeRole};
 use serde_json::Value;
-use ui::components::text::ellipsise;
+use ui::components::text::{ellipsise, wrap_to};
 use ui::components::{Align, plate};
 use ui::geometry::Frame;
 use ui::group::Group;
@@ -162,6 +162,7 @@ struct Drawn {
     w: u32,
     h: u32,
     name: String,
+    area: String,
     words: String,
     icon: String,
     gone: bool,
@@ -191,6 +192,8 @@ struct ItemView {
     /// The cell, in the scroller's space, the view at its first stride.
     rect: Frame,
     parts: parts::Parts,
+    /// The room and the lead line of a long name, where the cell has room for them.
+    tags: Tags,
     drawn: Option<Drawn>,
     glyph: Option<ImageLayer>,
     still: Option<ImageLayer>,
@@ -201,6 +204,8 @@ struct ItemView {
     toggle: Option<Toggle>,
     pressed: bool,
     cue: Option<ShapeLayer>,
+    /// A camera's still copied into the lift's group while the item is lifted, so that the picture itself grows with the lift.
+    zoomed: Option<ImageLayer>,
 }
 
 struct Built {
@@ -673,7 +678,9 @@ impl Card {
             let shown = if view.still.is_some() && view.drawn.as_ref().is_some_and(|d| d.still != 0) { plate_for(kit) } else { paint };
             let panel = lint.panel(&format!("{name}.{}", view.key), cell, shown, true);
             let g = view.parts.glyph;
-            lint.word_at(&format!("{name}.{}.glyph", view.key), Frame::new(cell.x + g.x, cell.y + g.y, g.w, g.h), kit.ui.look.ink2(), g.h as u32, true, Some(panel));
+            // what is seen of the glyph is its drawing, which stands in from its box ([`parts::optical`])
+            let o = parts::optical(g.w);
+            lint.word_at(&format!("{name}.{}.glyph", view.key), Frame::new(cell.x + g.x + o, cell.y + g.y + o, g.w - 2.0 * o, g.h - 2.0 * o), kit.ui.look.ink2(), g.h as u32, true, Some(panel));
             view.words.lint(kit, lint, &format!("{name}.{}", view.key), (origin.0 - off.0, origin.1 - off.1), Some(panel));
         }
         if let Some(n) = &self.note {
@@ -731,20 +738,59 @@ fn make_view(cx: &mut Cx, scroller: &Group, scene: &ui::scene::Scene, item: &Ite
     let switch = item.has_switch().then(|| Toggle::size(kit));
     let sizes = Sizes { main: first.height(&m), second: second.height(&m), switch, headline: item.headline() };
     let p = parts::parts(look, rect.w, rect.h, &sizes, &m);
-    let lines = vec![(p.main, text_style(kit, first, ink, true), String::new()), (p.second, text_style(kit, second, ink2, false), String::new())];
+    let tags = layout::tags(look, rect.w, &p, &m, item.headline(), !item.area.is_empty());
+    // the name, the status, the first line of a name of two lines, the room; a part with no place has an empty box and says nothing
+    let none = Frame::new(p.main.x, p.main.y, 0.0, 0.0);
+    let lines = vec![
+        (p.main, text_style(kit, first, ink, true), String::new()),
+        (p.second, text_style(kit, second, ink2, false), String::new()),
+        (tags.lead.unwrap_or(none), text_style(kit, first, ink, true), String::new()),
+        (tags.area.unwrap_or(none), text_style(kit, parts::Line::Caption, ink2, false), String::new()),
+    ];
     let mut words = scene.adopting(scroller, || Words::new(kit, Frame::new(0.0, 0.0, rect.w, rect.h), Z_WORDS, lines))?;
     words.set_props(Props::at(rect.x, rect.y));
     let toggle = p.switch.map(|f| {
         let at = Frame::new(rect.x + f.x, rect.y + f.y, f.w, f.h);
         scene.adopting(scroller, || Toggle::new(kit, at, Z_SWITCH, item.on))
     });
-    Ok(ItemView { id, key: item.id.clone(), flat, lift: None, left_ms: None, rect, parts: p, drawn: None, glyph: None, still: None, lit: Vec::new(), retired: Vec::new(), words, toggle, pressed: false, cue: None })
+    Ok(ItemView { id, key: item.id.clone(), flat, lift: None, left_ms: None, rect, parts: p, tags, drawn: None, glyph: None, still: None, zoomed: None, lit: Vec::new(), retired: Vec::new(), words, toggle, pressed: false, cue: None })
 }
 
 /// How long after an item left the front its lift is kept: the spring that puts it back settles in about 300 ms.
 const SETTLE_MS: u64 = 600;
 /// The most lifts an item card keeps at once (each is two of the scene's groups): the item in front, those settling back, and one more.
 const MAX_LIFTS: usize = 5;
+
+/// The look of the lit glass of an item in front: the raised glass of a card, but none for a picture (a camera's still), whose focus is its zoom
+/// alone, with no lighter plate or edge behind it.
+fn lit_look(view: &ItemView) -> Glassy {
+    if view.still.is_some() {
+        Glassy::Rest
+    } else if view.pressed {
+        Glassy::Pressed
+    } else {
+        Glassy::Lit
+    }
+}
+
+/// A camera's still copied into its lift's group, so that it grows with the lift in the shape it is drawn in. It stands in for the still at rest
+/// until the lift goes.
+fn zoom_still(kit: &mut Kit, engine: &Engine, view: &mut ItemView, pic: &Picture) {
+    let (w, h) = (view.rect.w as u32, view.rect.h as u32);
+    let radius = kit.tokens.radius(Radius::Tile).min(view.rect.h / 2.0);
+    let scene = kit.ui.scene.clone();
+    let made = view.lift.as_ref().and_then(|l| l.adopting(engine, &scene, || kit.ui.scene.image(w, h, Z_ART - 1, Props::at(0.0, 0.0))));
+    let Some(Ok(mut layer)) = made else { return };
+    paint_still(kit, &mut layer, pic, radius, view.parts.main.y.min(view.parts.second.y));
+    if let Some(still) = &view.still {
+        still.set(HIDDEN);
+    }
+    view.zoomed = Some(layer);
+    if let Some(lift) = &view.lift {
+        // a still that came after the lift was made: no lit plate behind it either
+        lift.lit.restyle(item_glass(kit, view.rect.h, Glassy::Rest, false));
+    }
+}
 
 /// The lift of an item that is to come to the front (or is pressed): made now, its glass standing in the place of the glass at rest.
 fn raise(cx: &mut Cx, scroller: &Group, view: &mut ItemView) -> std::io::Result<()> {
@@ -756,9 +802,12 @@ fn raise(cx: &mut Cx, scroller: &Group, view: &mut ItemView) -> std::io::Result<
     let gone = view.drawn.as_ref().is_some_and(|d| d.gone);
     let lift = Lift::nested(kit, cx.engine, scroller, view.id, view.rect, Z_PANE, PaneKind::Card, lift_scale(view.rect.w, view.rect.h), LIFT_RISE)?;
     lift.pane.restyle(item_glass(kit, view.rect.h, Glassy::Rest, gone));
-    lift.lit.restyle(item_glass(kit, view.rect.h, if view.pressed { Glassy::Pressed } else { Glassy::Lit }, gone));
+    lift.lit.restyle(item_glass(kit, view.rect.h, lit_look(view), gone));
     view.flat.set(HIDDEN);
     view.lift = Some(lift);
+    if let Some(pic) = items::camera_of(&view.key).and_then(|c| cx.stills.picture(c)) {
+        zoom_still(kit, &*cx.engine, view, pic);
+    }
     Ok(())
 }
 
@@ -766,6 +815,11 @@ fn raise(cx: &mut Cx, scroller: &Group, view: &mut ItemView) -> std::io::Result<
 fn lower(engine: &mut Engine, view: &mut ItemView) {
     if view.lift.take().is_some() {
         engine.flow.drop_lift(view.id);
+    }
+    if view.zoomed.take().is_some()
+        && let Some(still) = &view.still
+    {
+        still.set(Props::at(view.rect.x, view.rect.y));
     }
     view.left_ms = None;
     view.flat.set(Props::at(view.rect.x, view.rect.y));
@@ -903,7 +957,7 @@ fn update_view(cx: &mut Cx, scroller: &Group, view: &mut ItemView, item: &Item, 
     let still = camera.and_then(|c| cx.stills.picture(c));
     let said = v.notice.filter(|_| v.smart.focus_id() == Some(item.id.as_str()) && v.smart.plan().grid.heading.is_none()).map(str::to_owned);
     let lamp = (item.is_lamp() && item.on && !item.gone).then_some(item.rgb).flatten().map(|c| (c, level));
-    let drawn = Drawn { look, w, h, name: item.name.clone(), words: item.words.clone(), icon: item.icon.clone(), gone: item.gone, on: item.on, tone: item.tone.clone(), still: camera.filter(|_| still.is_some()).map_or(0, |c| cx.stills.revision_of(c)), lamp, said: said.clone() };
+    let drawn = Drawn { look, w, h, name: item.name.clone(), area: item.area.clone(), words: item.words.clone(), icon: item.icon.clone(), gone: item.gone, on: item.on, tone: item.tone.clone(), still: camera.filter(|_| still.is_some()).map_or(0, |c| cx.stills.revision_of(c)), lamp, said: said.clone() };
     if view.drawn.as_ref() == Some(&drawn) {
         return Ok(());
     }
@@ -916,20 +970,31 @@ fn update_view(cx: &mut Cx, scroller: &Group, view: &mut ItemView, item: &Item, 
     let radius = kit.tokens.radius(Radius::Tile).min(view.rect.h / 2.0);
     // the words: the name over the status, or the reading over the name; one line in a cell that has room for one
     let said_or = |words: &str| said.clone().unwrap_or_else(|| words.to_owned());
-    if before.as_ref().is_none_or(|b| (&b.name, &b.words, b.gone, &b.said) != (&drawn.name, &drawn.words, drawn.gone, &drawn.said)) {
+    if before.as_ref().is_none_or(|b| (&b.name, &b.area, &b.words, b.gone, &b.said) != (&drawn.name, &drawn.area, &drawn.words, drawn.gone, &drawn.said)) {
         let (first_line, second_line) = parts::lines_of(look, item.headline(), view.rect.h, &m);
         let (s1, s2) = (text_style(kit, first_line, ink, true), text_style(kit, second_line, ink2, false));
-        let (main, second) = if item.headline() { (said_or(&item.words), item.name.clone()) } else { (item.name.clone(), said_or(&item.words)) };
-        let a = ellipsise(&mut kit.ui.fonts, &main, s1.ty, view.parts.main.w);
+        let title = item.title();
+        let (main, second) = if item.headline() { (said_or(&item.words), title) } else { (title, said_or(&item.words)) };
+        // a long name that has the room goes onto two lines, the first over the name's own, before any of it is cut
+        let (lead, a) = if view.tags.lead.is_some() {
+            let mut lines = wrap_to(&mut kit.ui.fonts, &main, s1.ty, view.parts.main.w, 2);
+            let last = lines.pop().unwrap_or_default();
+            let lead = lines.pop().map(|l| ellipsise(&mut kit.ui.fonts, &l, s1.ty, view.parts.main.w)).unwrap_or_default();
+            (lead, ellipsise(&mut kit.ui.fonts, &last, s1.ty, view.parts.main.w))
+        } else {
+            (String::new(), ellipsise(&mut kit.ui.fonts, &main, s1.ty, view.parts.main.w))
+        };
         let b = if look == Look::Mini { String::new() } else { ellipsise(&mut kit.ui.fonts, &second, s2.ty, view.parts.second.w) };
-        view.words.set_many(kit, &[(0, a.as_str(), ink), (1, b.as_str(), ink2)]);
+        let room_ty = text_style(kit, parts::Line::Caption, ink2, false).ty;
+        let room = view.tags.area.map(|f| ellipsise(&mut kit.ui.fonts, &item.area, room_ty, f.w)).unwrap_or_default();
+        view.words.set_many(kit, &[(0, a.as_str(), ink), (1, b.as_str(), ink2), (2, lead.as_str(), ink), (3, room.as_str(), ink2)]);
     }
     // the glass of a thing that cannot be reached lies flat
     if before.as_ref().is_some_and(|b| b.gone != drawn.gone) {
         view.flat.restyle(item_glass(kit, view.rect.h, Glassy::Rest, drawn.gone));
         if let Some(lift) = &view.lift {
             lift.pane.restyle(item_glass(kit, view.rect.h, Glassy::Rest, drawn.gone));
-            lift.lit.restyle(item_glass(kit, view.rect.h, Glassy::Lit, drawn.gone));
+            lift.lit.restyle(item_glass(kit, view.rect.h, lit_look(view), drawn.gone));
         }
     }
     // the glyph: dim and neutral for a lamp that is off (the lit one is laid over it), the tone's colour for what is on, dimmer when gone
@@ -962,8 +1027,14 @@ fn update_view(cx: &mut Cx, scroller: &Group, view: &mut ItemView, item: &Item, 
         if view.still.is_none() {
             view.still = Some(scene.adopting(scroller, || kit.ui.scene.image(w, h, Z_ART - 1, Props::at(view.rect.x, view.rect.y)))?);
         }
+        let label_top = view.parts.main.y.min(view.parts.second.y);
         if let Some(layer) = view.still.as_mut() {
-            paint_still(kit, layer, pic, radius, view.parts.main.y.min(view.parts.second.y));
+            paint_still(kit, layer, pic, radius, label_top);
+        }
+        if let Some(layer) = view.zoomed.as_mut() {
+            paint_still(kit, layer, pic, radius, label_top);
+        } else if view.lift.is_some() {
+            zoom_still(kit, &*cx.engine, view, pic);
         }
     }
     // the lamp: lit in its own colour, with a glow that follows its level; the change is a fade, and a change of colour goes by the way the
@@ -1059,8 +1130,11 @@ fn press_view(cx: &mut Cx, scroller: &Group, view: &mut ItemView, pressed: bool,
     if let Some(lift) = &view.lift {
         lift.pane.animate(to, ms, Ease::Out);
         lift.lit.animate(to, ms, Ease::Out);
+        if let Some(zoomed) = &view.zoomed {
+            zoomed.animate(to, ms, Ease::Out);
+        }
         // the lit glass is over the glass at rest while the item is in front: it is the one that sinks back, and it goes back
-        lift.lit.restyle(item_glass(kit, view.rect.h, if pressed { Glassy::Pressed } else { Glassy::Lit }, gone));
+        lift.lit.restyle(item_glass(kit, view.rect.h, lit_look(view), gone));
     }
     if !pressed || !holds {
         view.cue = None;

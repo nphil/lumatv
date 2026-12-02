@@ -293,9 +293,40 @@ fn a_video_app_in_front_uses_the_video_slot_until_it_leaves() {
     assert_eq!(r.writes(), ["filmMaker"], "no playback needed");
     assert_eq!(r.e.active(), Some(Slot::Video));
     r.e.set_front(r.at(20_000), Some(HOME.into()));
-    r.tick(22_900);
-    assert_eq!(r.writes().len(), 1, "under STOP");
+    r.tick(20_199);
+    assert_eq!(r.writes().len(), 1, "under HOME");
+    r.tick(20_200);
+    assert_eq!(r.writes(), ["filmMaker", "eco"], "Home switches 0.2 s after it took the front, not after STOP");
+}
+
+#[test]
+fn another_app_after_a_video_app_still_waits_the_full_stop() {
+    let mut r = Rig::new("eco", Some("eco"), Some("filmMaker"));
+    r.tick(0);
+    r.e.set_front(r.at(10_000), Some(NETFLIX.into()));
+    r.tick(11_000);
+    r.echo(11_100);
+    r.e.set_front(r.at(20_000), Some("com.example.settings".into()));
+    r.tick(22_999);
+    assert_eq!(r.writes(), ["filmMaker"], "under STOP");
     r.tick(23_000);
+    assert_eq!(r.writes(), ["filmMaker", "eco"]);
+}
+
+#[test]
+fn home_after_another_app_counts_its_hold_from_the_moment_it_took_the_front() {
+    let mut r = Rig::new("eco", Some("eco"), Some("filmMaker"));
+    r.tick(0);
+    r.e.set_front(r.at(10_000), Some(NETFLIX.into()));
+    r.tick(11_000);
+    r.echo(11_100);
+    r.e.set_front(r.at(20_000), Some("com.example.settings".into()));
+    r.e.set_front(r.at(22_950), Some(HOME.into()));
+    r.tick(23_000);
+    assert_eq!(r.writes(), ["filmMaker"], "STOP is over, but Home has only just come up");
+    r.tick(23_149);
+    assert_eq!(r.writes(), ["filmMaker"]);
+    r.tick(23_150);
     assert_eq!(r.writes(), ["filmMaker", "eco"]);
 }
 
@@ -311,10 +342,11 @@ fn a_quick_pass_through_another_app_writes_nothing() {
     r.tick(11_800);
     r.echo(11_900);
     assert_eq!(r.writes(), ["filmMaker"]);
-    // Home for 1 s and back: neither switch back nor a second write
+    // Home for less than its hold and back: neither switch back nor a second write
     r.e.set_front(r.at(20_000), Some(HOME.into()));
-    r.e.set_front(r.at(21_000), Some(NETFLIX.into()));
-    for ms in [20_500, 21_500, 22_500, 24_000, 30_000] {
+    r.tick(20_150);
+    r.e.set_front(r.at(20_190), Some(NETFLIX.into()));
+    for ms in [20_199, 20_500, 21_500, 22_500, 24_000, 30_000] {
         r.tick(ms);
     }
     assert_eq!(r.writes(), ["filmMaker"]);

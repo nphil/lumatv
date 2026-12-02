@@ -294,7 +294,7 @@ impl Privacy {
                 .as_ref()
                 .and_then(|r| r.values().find_map(|v| v["reason"].as_str()))
         });
-        rows.push(json!({"id":"amazoff","title":"Block Prime Video ads","detail":"Takes the ads out of Prime Video. Prime Video restarts when this is turned on or off.","kind":"switch","on":self.paths.state("prime.enabled").is_file(),"running":state.prime.is_some(),"protection":protection,"available":missing.is_none(),"routes":routes.as_deref(),"reason":reason,"admin":true,"confirm":true}));
+        rows.push(json!({"id":"amazoff","title":"Block Prime Video ads","detail":"Takes the ads out of Prime Video. Prime Video restarts when this is turned on or off.","kind":"switch","on":self.paths.state("prime.enabled").is_file(),"running":state.prime.is_some(),"protection":protection,"available":missing.is_none(),"routes":routes.as_deref(),"reason":reason,"version":prime::installed_version(&self.paths),"admin":true,"confirm":true}));
         drop(routes);
         drop(state);
         rows.push(json!({"id":"remoteservice","title":"Allow LG Remote Service","detail":"LG's remote support: with a code read out to LG, its staff can see and control this TV. Blocked unless the owner allows it here; it opens only while this is on.","kind":"switch","on":self.paths.state(REMOTE_SERVICE).is_file(),"available":true,"admin":true,"confirm":true}));

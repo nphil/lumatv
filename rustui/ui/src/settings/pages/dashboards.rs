@@ -98,7 +98,7 @@ fn absent(c: &Ctx) -> Vec<Row> {
         return vec![Row::empty("No signed-in profile", "", "user", 0)];
     }
     vec![problem(c).unwrap_or_else(|| Row::empty("Reading dashboards…", "", "layout-grid", 0)),
-        Row::action("retry", "Reload").label("Reload dashboards").does(vec![Op::Set(PROBLEM.into(), Value::Null), Op::Refresh])]
+        Row::action("retry", "Reload").icon("refresh-cw").label("Reload dashboards").does(vec![Op::Set(PROBLEM.into(), Value::Null), Op::Refresh])]
 }
 
 fn rows(c: &Ctx) -> Vec<Row> {

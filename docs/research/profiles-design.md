@@ -12,8 +12,8 @@ shared (what every key was before profiles, so a key added by anyone is the hous
 
 | Per profile | Shared (household) |
 |---|---|
-| look: `wallpaper`, `material`, `dark`, `light`, `accent`, `tint`, `depth`, `saturation`, `wallpaperMotion` (not `source`, `glass`) | picture, sound, network, inputs, receiver, ambient light (LG settings and the helper's settings) |
-| text size: `type` | privacy, AI access, updates, panel care (`oledcare`), screensaver, power-on and power-off logo |
+| look: `wallpaper`, `material`, `dark`, `light`, `accent`, `tint`, `depth`, `saturation`, `palette`, `wallpaperPalette`, `cardGlass`, `glassStrength`, `wallpaperMotion` (not `source`, `glass`), `motion.transitions` | picture, sound, network, inputs, receiver, ambient light (LG settings and the helper's settings) |
+| text size: `type`; screensaver look: `screensaver.style`, `screensaver.art`, `screensaver.glance` | privacy, AI access, updates, panel care (`oledcare`), the screensaver's timing and dim levels (`screensaver.afterMin`, `dim`, `standbyHours`, ...), power-on and power-off logo |
 | cards and rows: the layout file (`layout.json`), `clock`, `news`, `weather.days` | the weather place (`weather.zip`), remote-key behaviour, `overlays.enabled` and sizes, `cameras.*` |
 | dock apps and order: `apps` (`dockOrder`, `dockHide`, hidden, names), `tiles.icons`, `tiles.plates` | camera options (the helper's `scrypted-cameras`, device-wide) |
 | quick panel tiles, `remote.quickAccess`, `remote.appKeys`, `search`, `motion.reduced`, `layout.overlays`, `overlays.classes` | LG's own launch point list: what is installed, never written for a profile |
@@ -34,8 +34,13 @@ write: the household's keys plus the active profile's. Each profile keeps its ow
   carries `_profile`, so an edit saved by a screen that had not yet seen a switch lands in the person who made it, and the working copy is
   made the new person's again.
 - **Migration** is the first start with no index: the working copy becomes Nitin (his own keys cut out, the rest staying), Isabel is made from
-  his arrangement (cards, dock, quick panel, key choices, popup places; not his look). A working copy that cannot be read just then is waited for, not taken
-  for an empty one. Deleting `profiles/` is the way back.
+  his current look and arrangement (theme, colours, glass, wallpaper, text size, screensaver style, cards, dock, quick panel, key choices, popup places),
+  as is every profile added later. A working copy that cannot be read just then is waited for, not taken
+  for an empty one. Deleting `profiles/` is the way back. An index without `scope` (made before the glass, palette and screensaver-style keys
+  became a person's) is brought up once: each profile gets the household's value of those keys, a value it already has staying.
+- **Owner-only.** While a profile other than the owner is active, an edit of the working copy that changes a household key is put back by
+  the helper at its next look (1.5 s) and only that person's own keys are kept; the helper's settings, plugin switches and picture routes
+  answer 403 `owner_only` to them.
 - **LG's patched surfaces** (generated at `lumatv apply`: LG's own Quick Settings, keyboard, notifications, web apps) take the look of whoever is
   active at that moment; LumaTV's own panels follow the active profile live.
 - **Dock.** `apps.dockOrder` and `apps.dockHide` are the person's; LG's list is not moved or hidden any more.

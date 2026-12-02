@@ -17,7 +17,7 @@ use std::rc::Rc;
 
 /// The helper's report is live while its stamp is this recent.
 const LIVE_MS: f64 = 6000.0;
-const ASK_MS: u64 = 2000;
+pub(super) const ASK_MS: u64 = 2000;
 /// How soon the page reads again while a change is on its way, so the next queued one follows quickly.
 const FAST_MS: u64 = 400;
 /// A write with no result after this long is reported as not confirmed.

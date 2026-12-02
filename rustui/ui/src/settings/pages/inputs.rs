@@ -9,7 +9,7 @@
 use super::game_optimizer;
 use super::receiver;
 use super::util::{atsc3, atsc3_read, go, inputs, inputs_read};
-use crate::host::inputs::{Switch, receiver_key};
+use crate::host::inputs::{Switch, Tile, receiver_key};
 use crate::settings::ctx::{Ctx, Spec, ask, lg_launch, toast};
 use crate::settings::names::Table;
 use crate::settings::page::{Page, Read};
@@ -17,7 +17,7 @@ use crate::settings::row::{Arg, Op, Row, patch_of};
 use serde_json::{Value, json};
 
 pub fn page() -> Page {
-    Page::new("inputs", "Inputs & devices", "cable").rail().tabs(&["Inputs", "HDMI", "Devices"]).reads(reads).rows(rows).summary(summary).opened(opened)
+    Page::new("inputs", "Inputs & devices", "cable").rail().tabs(&["Inputs", "HDMI", "Devices"]).reads(reads).rows(rows).summary(summary).opened(opened).answered(answered)
 }
 
 pub fn channels() -> Page {
@@ -61,27 +61,68 @@ fn choice(c: &Ctx, key: &str) -> Option<usize> {
 /// A row of three: Auto, Always, Hidden for one input.
 fn visibility(c: &Ctx, key: &str, icon: &str, label: &str, help: &str) -> Row {
     let key = key.to_string();
-    Row::seg(&key, &["Auto", "Always", "Hidden"]).tab(0).icon(icon).label(label).help(help).index(choice(c, &key)).act(move |a| match a {
+    Row::seg(&key, &["Auto", "Always", "Hidden"]).tab(0).icon(icon).label(label).help(help).index(choice(c, &key)).admin().act(move |a| match a {
         Arg::Index(i) => CHOICES.get(i).map(|v| vec![Op::Patch(patch_of(&format!("inputs.{key}"), json!(v)))]).unwrap_or_default(),
         _ => Vec::new(),
     })
 }
 
-/// The Denon receiver's video inputs, under the port its receiver is on: shown in the picker unless the owner turns one off here
-/// (`inputs.receiver-<code>`), so an input nothing is plugged into can be put away. Nothing while the plugin is off or does not answer.
-fn receiver_inputs(c: &Ctx) -> Vec<Row> {
-    let Some(switch) = receiver::doc(c).and_then(Switch::from_doc) else { return Vec::new() };
-    switch
-        .video_sources()
-        .into_iter()
-        .map(|(code, label)| {
-            let key = receiver_key(&code);
-            let shown = c.theme_str(&format!("inputs.{key}")) != Some("hidden");
-            let name = if label.trim().is_empty() { code } else { label.trim().to_string() };
-            Row::toggle(&key).tab(0).icon("cable").label(&format!("\u{21b3} {name}")).help("An input of the receiver, in the picker under its port.").on(shown).act(move |a| match a {
-                Arg::Toggle(v) => vec![Op::Patch(patch_of(&format!("inputs.{key}"), json!(if v { "auto" } else { "hidden" })))],
-                _ => Vec::new(),
-            })
+/// The receiver's last input list that the plugin gave: it stays on the page while a read comes back late, partial or failed.
+const LAST: &str = "inputs.receiverLast";
+
+/// The receiver's inputs: the helper's live word, else the last that it gave while the plugin is not known to be off. A live answer that
+/// says the receiver is disabled leaves none.
+fn switch(c: &Ctx) -> Option<Switch> {
+    if receiver::off(c) {
+        return None;
+    }
+    let last = || Switch::from_doc(c.local.get(LAST));
+    match receiver::doc(c) {
+        Some(d) if d.get("enabled").and_then(Value::as_bool) == Some(false) => None,
+        Some(d) => Switch::from_doc(d).or_else(last),
+        None => last(),
+    }
+}
+
+/// The page asks the receiver again while it is open (the report goes stale after a few seconds), and keeps what the receiver last said of
+/// its inputs for a moment when it does not answer.
+fn answered(c: &Ctx, name: &str, _: &Value) -> Vec<Op> {
+    if name != "receiver" && name != "topic:receiver" {
+        return Vec::new();
+    }
+    let mut ops = Vec::new();
+    if let Some((live, now)) = receiver::doc(c).and_then(|d| Switch::from_doc(d).map(|s| (d, s)))
+        && Switch::from_doc(c.local.get(LAST)).as_ref() != Some(&now)
+    {
+        ops.push(Op::Set(LAST.into(), live.clone()));
+    }
+    if name == "receiver" && receiver::on(c) {
+        ops.push(Op::RefreshIn(receiver::ASK_MS));
+    }
+    ops
+}
+
+/// What is plugged in behind the receiver, under its port: the receiver's own video inputs (a switch to hide each from the picker,
+/// `inputs.receiver-<code>`) and the devices only LG's HDMI-CEC list names, each by its own icon and name, the one playing marked.
+fn receiver_children(c: &Ctx, tile: &Tile) -> Vec<Row> {
+    let last = tile.children.len().saturating_sub(1);
+    tile.children
+        .iter()
+        .enumerate()
+        .map(|(n, child)| {
+            let row = match &child.source {
+                Some(code) => {
+                    let key = receiver_key(code);
+                    let shown = c.theme_str(&format!("inputs.{key}")) != Some("hidden");
+                    Row::toggle(&key).help("An input of the receiver, in the picker under its port.").on(shown).admin().act(move |a| match a {
+                        Arg::Toggle(v) => vec![Op::Patch(patch_of(&format!("inputs.{key}"), json!(if v { "auto" } else { "hidden" })))],
+                        _ => Vec::new(),
+                    })
+                }
+                None => Row::info(&format!("{}:device:{n}", tile.key)),
+            };
+            let line = if child.active { format!("{} \u{b7} Playing now", child.line()) } else { child.line() };
+            row.tab(0).icon(&child.icon).label(&line).accent(child.active).child(n == last)
         })
         .collect()
 }
@@ -111,6 +152,7 @@ fn forget(c: &Ctx) -> Vec<Op> {
 
 fn rows(c: &Ctx) -> Vec<Row> {
     let list = inputs(c);
+    let tiles = list.tiles(&json!({}), false, switch(c).as_ref());
     let mut rows = vec![visibility(c, "livetv", "antenna", "Live TV", CHOICE_HELP)];
     for (n, port) in PORTS.iter().enumerate() {
         let entry = list.list().iter().find(|e| e.app_id == format!("com.webos.app.{port}"));
@@ -125,8 +167,10 @@ fn rows(c: &Ctx) -> Vec<Row> {
             _ => "Nothing connected",
         };
         rows.push(visibility(c, port, entry.map_or("unplug", |e| e.icon.as_str()), &format!("HDMI {} \u{b7} {device}", n + 1), ""));
-        if entry.is_some_and(|e| e.holds_receiver()) {
-            rows.extend(receiver_inputs(c));
+        if entry.is_some_and(|e| e.holds_receiver())
+            && let Some(tile) = tiles.iter().find(|t| entry.is_some_and(|e| e.app_id == t.app_id))
+        {
+            rows.extend(receiver_children(c, tile));
         }
     }
     rows.push(
@@ -136,6 +180,7 @@ fn rows(c: &Ctx) -> Vec<Row> {
             .label("Input banner")
             .help("LumaTV draws its own banner over an input or Live TV, besides LG's. For when LG's is hidden.")
             .on(c.theme_flag("banners.own", false))
+            .admin()
             .act(|a| match a {
                 Arg::Toggle(v) => vec![Op::Patch(patch_of("banners.own", json!(v)))],
                 _ => Vec::new(),
@@ -148,6 +193,7 @@ fn rows(c: &Ctx) -> Vec<Row> {
             .label("Show input previews")
             .help("The picker shows what is on each input: live for the one in front, the last picture for the others. Pictures stay on this TV, and turning this off deletes them.")
             .on(c.theme_flag("inputs.previews", true))
+            .admin()
             .act(|a| match a {
                 Arg::Toggle(v) => vec![Op::Patch(patch_of("inputs.previews", json!(v)))],
                 _ => Vec::new(),
@@ -577,5 +623,81 @@ mod tests {
         assert_eq!(by_id(&r, "autotuning").label, "Auto Tuning");
         let tune = (by_id(&r, "channeltuning").act.as_ref().unwrap())(Arg::Press);
         assert!(matches!(&tune[..], [Op::Launch { params, .. }] if params["target"] == "channel"));
+    }
+
+    fn receiver_doc(reachable: bool) -> Value {
+        let options = json!([{"value": "MPLAY", "label": "Apple TV"}, {"value": "BD", "label": "Magnavox"}, {"value": "GAME", "label": "PS4"}, {"value": "TV", "label": "TV Audio"}]);
+        json!({"reachable": reachable, "fresh": reachable, "updatedAt": 1000, "settingsSession": "s1", "settings": {"input": {"support": "supported", "value": "MPLAY", "writable": true, "options": options}}})
+    }
+
+    /// The Denon plugin on, with the receiver answering.
+    fn with_receiver() -> World {
+        let mut w = world();
+        w.now = 1000;
+        w.topics.helper_up = true;
+        w.topics.set_helper("plugins", json!({"firstParty": [{"id": "denon-receiver", "state": "connected"}]}));
+        w.topics.set_helper("receiver", receiver_doc(true));
+        w
+    }
+
+    fn apply(w: &mut World, ops: Vec<Op>) {
+        for op in ops {
+            if let Op::Set(k, v) = op {
+                w.local.set(&k, v);
+            }
+        }
+    }
+
+    /// The ids and nesting of the rows between the HDMI 2 row and the next plain row.
+    fn under_hdmi2(w: &World) -> Vec<(String, crate::settings::row::Nest, String, bool)> {
+        let r = rows(&w.ctx());
+        let at = r.iter().position(|x| x.id == "hdmi2").expect("the HDMI 2 row");
+        r[at + 1..].iter().take_while(|x| x.nest != crate::settings::row::Nest::None).map(|x| (x.id.clone(), x.nest, x.icon.clone(), x.accent)).collect()
+    }
+
+    #[test]
+    fn the_receivers_devices_stand_under_its_port_with_their_own_icon_and_the_playing_one_marked() {
+        use crate::settings::row::Nest;
+        let w = with_receiver();
+        let kids = under_hdmi2(&w);
+        assert_eq!(
+            kids,
+            [
+                ("receiver-MPLAY".to_string(), Nest::Child, "tv-minimal-play".to_string(), true),
+                ("receiver-BD".to_string(), Nest::Child, "disc-3".to_string(), false),
+                ("receiver-GAME".to_string(), Nest::LastChild, "gamepad-2".to_string(), false),
+            ],
+            "sound-only inputs are not devices"
+        );
+        let r = rows(&w.ctx());
+        assert_eq!(by_id(&r, "receiver-MPLAY").label, "Apple TV \u{b7} Playing now");
+        assert_eq!(by_id(&r, "receiver-BD").label, "Magnavox");
+        assert!(r.iter().filter(|x| x.nest == Nest::None).all(|x| !x.id.starts_with("receiver-")));
+    }
+
+    #[test]
+    fn the_receivers_devices_stay_through_refreshes_and_reads_that_fail() {
+        let mut w = with_receiver();
+        let before = under_hdmi2(&w);
+        assert_eq!(before.len(), 3);
+        // the page asks again, and keeps what the receiver said
+        let ops = answered(&w.ctx(), "receiver", &Value::Null);
+        assert!(ops.iter().any(|o| matches!(o, Op::RefreshIn(ms) if *ms == receiver::ASK_MS)));
+        apply(&mut w, ops);
+        // an unchanged answer changes nothing and does not store it again
+        let ops = answered(&w.ctx(), "receiver", &Value::Null);
+        assert!(!ops.iter().any(|o| matches!(o, Op::Set(..))), "{ops:?}");
+        assert_eq!(under_hdmi2(&w), before);
+        // the report goes stale, then comes back without the inputs, then the receiver does not answer
+        w.now = 30_000;
+        assert_eq!(under_hdmi2(&w), before, "stale");
+        w.now = 1000;
+        w.topics.set_helper("receiver", json!({"reachable": true, "fresh": true, "updatedAt": 1000, "settingsSession": "s1", "settings": {}}));
+        assert_eq!(under_hdmi2(&w), before, "partial");
+        w.topics.set_helper("receiver", receiver_doc(false));
+        assert_eq!(under_hdmi2(&w), before, "not answering");
+        // the owner switching the plugin off takes them away
+        w.topics.set_helper("plugins", json!({"firstParty": [{"id": "denon-receiver", "state": "off"}]}));
+        assert!(under_hdmi2(&w).is_empty());
     }
 }

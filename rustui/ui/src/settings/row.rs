@@ -40,6 +40,16 @@ pub enum Kind {
     Note,
 }
 
+/// Where a row stands in a tree: a plain row, or a child under the row above it. A child is indented and joined to its parent by a thin
+/// connector; the last child's connector ends at its own tile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Nest {
+    #[default]
+    None,
+    Child,
+    LastChild,
+}
+
 /// The colour of a slider's fill: the accent, or a verdict's (a meter's bar), from the theme's tokens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tone {
@@ -297,6 +307,8 @@ pub struct Row {
     pub chevron: bool,
     /// The tile in the accent.
     pub accent: bool,
+    /// A child row of a tree (see [`Nest`]).
+    pub nest: Nest,
     /// Owner-only: locked for a profile that may not change the household's settings.
     pub admin: bool,
     pub on: bool,
@@ -352,6 +364,7 @@ impl Row {
             wash: false,
             chevron: true,
             accent: false,
+            nest: Nest::None,
             admin: false,
             on: false,
             options: Vec::new(),
@@ -546,6 +559,18 @@ impl Row {
 
     pub fn danger(mut self) -> Self {
         self.danger = true;
+        self
+    }
+
+    /// This row is a child of the row above it; `last` when no other child follows.
+    pub fn child(mut self, last: bool) -> Self {
+        self.nest = if last { Nest::LastChild } else { Nest::Child };
+        self
+    }
+
+    /// The tile in the accent (a mark on the row that is in use).
+    pub fn accent(mut self, accent: bool) -> Self {
+        self.accent = accent;
         self
     }
 

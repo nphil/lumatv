@@ -125,6 +125,7 @@ fn rows(c: &Ctx) -> Vec<Row> {
             .label("Dolby Vision room mode")
             .help("Dolby Vision plays in Cinema for a dark room or a bright one, from the room's light and the time of day. A mode picked by hand stays until the next video.")
             .on(dv_room)
+            .admin()
             .act(|a| match a {
                 Arg::Toggle(v) => vec![Op::Patch(patch_of(DV_ROOM, json!(v)))],
                 _ => Vec::new(),
@@ -285,6 +286,7 @@ fn slot_rows(c: &Ctx, topic: &Value, current: &str) -> Vec<Row> {
             .label("Separate picture for LumaTV and videos")
             .help("LumaTV and the apps' menus keep one picture mode and videos another; the TV switches as a video starts and stops. HDR, Dolby Vision, games and the HDMI inputs keep LG's own.")
             .on(on)
+            .admin()
             .act(|a| match a {
                 Arg::Toggle(v) => vec![Op::Patch(patch_of("system.separatePicture", json!(v)))],
                 _ => Vec::new(),

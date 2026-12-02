@@ -91,7 +91,7 @@ fn rows(c: &Ctx) -> Vec<Row> {
         return vec![Row::empty("Not available", "The TV's helper is not answering, or does not have these plugins.", "radio", 0)];
     }
     let mut rows = plugin_rows(c, PROXY, "bluetooth", "Bluetooth proxy", "Use this TV as a Bluetooth proxy?");
-    rows.extend(plugin_rows(c, SENSORS, "activity", "TV sensors", "Send this TV's state to Home Assistant?"));
+    rows.extend(plugin_rows(c, SENSORS, "thermometer", "TV sensors", "Send this TV's state to Home Assistant?"));
     rows
 }
 

@@ -1,9 +1,10 @@
 //! Local profiles: a person's Home kept apart from the household's settings.
 //!
-//! A profile is a person's look, cards and dock, quick panel, key choices and popup places (what `compositor/assets/ui/profile-scope.json`
-//! lists); everything else on the TV (picture, sound, network, privacy, AI access, panel care, the screensaver, LG's own settings) belongs
-//! to the household and to no profile. Nitin is the owner and the administrator of the shared settings; Isabel is the second profile. LG's
-//! account is not a profile and is not read for one.
+//! A profile is a person's look (theme, colours, glass, wallpaper, text size, screensaver style, clock), cards and dock, quick panel, key
+//! choices and popup places (what `compositor/assets/ui/profile-scope.json` lists); everything else on the TV (picture, sound, network,
+//! privacy, AI access, panel care with the screensaver's timing and dim levels, LG's own settings) belongs to the household and to no
+//! profile. Nitin is the owner and the administrator of the shared settings; Isabel is the second profile. LG's account is not a profile and
+//! is not read for one.
 //!
 //! # Storage
 //!
@@ -22,8 +23,13 @@
 //!   or read), so an edit saved by a screen that had not yet seen a switch lands in the person who made it, and the working copy is made
 //!   the new person's again.
 //! * **Migration** is the first open with no index: the working copy becomes Nitin (his own keys cut out of it, the rest staying where it is),
-//!   and Isabel is made from Nitin's arrangement (cards, dock, quick panel, key choices, popup places; not his look). The working copy is not
-//!   changed but for the mark `_profile` that says whose it is, so the way back (delete `profiles/`) is the TV as it was.
+//!   and Isabel is made from Nitin's current look and arrangement ([`COPY`]: theme, colours, glass, wallpaper, text size, screensaver style,
+//!   cards, dock, quick panel, key choices, popup places), as is every profile added later. The working copy is not changed but for the mark
+//!   `_profile` that says whose it is, so the way back (delete `profiles/`) is the TV as it was.
+//! * **A newer table** (`scope` in the index older than [`SCOPE_VERSION`]): the household's value of every key that became a person's is
+//!   copied once to each profile, a value the profile already has staying, so nobody's look changes on the day of the upgrade.
+//! * **Owner-only** is kept here and not only in the screens: while another person is active, an edit of the working copy that changes a
+//!   household key is put back by the next [`Store::sync`] and only that person's own keys are kept.
 //!
 //! # Who may do what
 //!
@@ -130,8 +136,29 @@ const PHOTO_MAX: usize = 48 * 1024;
 /// A file path may hold up to this much before it is read: a working copy is a few kilobytes.
 const FILE_MAX: u64 = 1024 * 1024;
 const CREATED_CLOCK: &str = ".created";
-/// What a new profile takes from the owner: the arrangement, not the look.
+/// What a new profile takes from the owner: his current look and arrangement, nothing of the household's.
 pub const COPY: &[&str] = &[
+    "wallpaper",
+    "material",
+    "materialThreshold",
+    "dark",
+    "light",
+    "accent",
+    "tint",
+    "saturation",
+    "depth",
+    "palette",
+    "wallpaperPalette",
+    "cardGlass",
+    "glassStrength",
+    "type",
+    "clock",
+    "wallpaperMotion",
+    "motion.reduced",
+    "motion.transitions",
+    "screensaver.style",
+    "screensaver.art",
+    "screensaver.glance",
     "apps",
     "quickPanel.tiles",
     "quickPanel.offered",
@@ -140,6 +167,19 @@ pub const COPY: &[&str] = &[
     "layout",
     "tiles.icons",
     "tiles.plates",
+];
+/// The version of `profile-scope.json` the profiles' files were made for (`scope` in the index).
+const SCOPE_VERSION: u32 = 1;
+/// The keys that were the household's before version 1 and are a person's since: copied to every profile once, as they were.
+const SCOPE_V1: &[&str] = &[
+    "palette",
+    "wallpaperPalette",
+    "cardGlass",
+    "glassStrength",
+    "motion.transitions",
+    "screensaver.style",
+    "screensaver.art",
+    "screensaver.glance",
 ];
 /// The profile's colours, as data of the profile: Rose Pine's accents.
 pub const COLORS: &[&str] = &[
@@ -487,6 +527,9 @@ struct Index {
     switching: Option<String>,
     #[serde(default)]
     work: Work,
+    /// The version of the scope table the profiles' files were made for; an index from before the table had one reads as 0.
+    #[serde(default)]
+    scope: u32,
 }
 
 fn read_text(path: &Path) -> Option<String> {
@@ -630,6 +673,8 @@ pub struct Store {
     bad_reads: u32,
     switched_at: u64,
     dashboard_epoch: String,
+    /// The household's keys as the owner last left them: the owner's edits move it, another person's cannot.
+    shared_ok: Option<Value>,
 }
 
 impl Store {
@@ -650,6 +695,7 @@ impl Store {
                 start_with: last(),
                 switching: None,
                 work: Work::default(),
+                scope: 0,
             },
             records: BTreeMap::new(),
             fails: HashMap::new(),
@@ -657,6 +703,7 @@ impl Store {
             bad_reads: 0,
             switched_at: 0,
             dashboard_epoch: new_salt(),
+            shared_ok: None,
         };
         s.retry();
         s
@@ -681,6 +728,17 @@ impl Store {
                 }
                 Err(e) => crate::log_warn!("profiles: not made yet: {e:?}"),
             }
+        }
+        if self.ready && self.index.scope < SCOPE_VERSION {
+            if let Err(e) = self.take_scope() {
+                // a store that is not whole for the table it is read by does not switch: it is tried again at the next look
+                crate::log_warn!("profiles: the scope table was not applied yet: {e:?}");
+                self.ready = false;
+                return;
+            }
+        }
+        if self.ready {
+            self.shared_ok = self.working(&self.theme_file()).ok().map(|w| self.scope.split(&w).0);
         }
         if self.ready && self.index.switching.is_some() {
             self.recover();
@@ -882,7 +940,7 @@ impl Store {
                 record,
                 theme: pick(&own, COPY),
                 layout: layout.clone(),
-                tint: None,
+                tint: fs::read(self.tint_file()).ok(),
             });
         }
         for seed in &makes {
@@ -911,8 +969,25 @@ impl Store {
             start_with: last(),
             switching: None,
             work: Work::default(),
+            scope: SCOPE_VERSION,
         };
         self.materialize(&owner_id)?;
+        self.write_index()
+    }
+
+    /// Gives every profile, once, the household's value of each key that became a person's, a value it already has staying.
+    fn take_scope(&mut self) -> Result<(), Error> {
+        let working = self.working(&self.theme_file())?;
+        let seed = pick(&working, SCOPE_V1);
+        for id in self.index.order.clone() {
+            let file = self.dir_of(&id).join("theme.json");
+            let own = read_json(&file).filter(Value::is_object).unwrap_or_else(|| json!({}));
+            let merged = merge(&seed, &own);
+            if merged != own {
+                write_atomic(&file, &pretty(&merged), 0o644)?;
+            }
+        }
+        self.index.scope = SCOPE_VERSION;
         self.write_index()
     }
 
@@ -946,6 +1021,7 @@ impl Store {
             layout: hash_file(&self.layout_file()),
             tint: hash_file(&self.tint_file()),
         };
+        self.shared_ok = Some(shared);
         Ok(())
     }
 
@@ -984,15 +1060,33 @@ impl Store {
                     if !self.records.contains_key(whose) {
                         // Do not adopt the layout of a deleted profile (or an invalid marker).
                         stale = true;
-                    } else if write_atomic(
-                        &self.dir_of(whose).join("theme.json"),
-                        &pretty(&self.scope.split(&v).1),
-                        0o644,
-                    ).is_ok() {
-                        self.index.work.theme = theme_hash;
-                        self.bad_reads = 0;
-                        wrote = true;
-                        stale = whose != self.index.active;
+                    } else {
+                        let (shared, own) = self.scope.split(&v);
+                        // the household's keys are the owner's to change: another person's edit that carries a change of them is put back
+                        let put_back = self
+                            .shared_ok
+                            .as_ref()
+                            .filter(|ok| whose != self.index.owner && **ok != shared)
+                            .map(|ok| merge(ok, &own));
+                        let mut hash = theme_hash;
+                        let mut fine = true;
+                        if let Some(mut back) = put_back {
+                            back.as_object_mut().expect("an object").insert(MARK.to_owned(), json!(whose));
+                            fine = write_atomic(&self.theme_file(), &pretty(&back), 0o644).is_ok();
+                            if fine {
+                                hash = hash_file(&self.theme_file());
+                                crate::log_info!("profiles: {whose} changed a setting that is the owner's; it was put back");
+                            }
+                        }
+                        if fine && write_atomic(&self.dir_of(whose).join("theme.json"), &pretty(&own), 0o644).is_ok() {
+                            if whose == self.index.owner || self.shared_ok.is_none() {
+                                self.shared_ok = Some(shared);
+                            }
+                            self.index.work.theme = hash;
+                            self.bad_reads = 0;
+                            wrote = true;
+                            stale = whose != self.index.active;
+                        }
                     }
                 }
                 None => {
@@ -1260,6 +1354,10 @@ impl Store {
         )?;
         write_atomic(&dir.join("theme.json"), &pretty(&pick(&own, COPY)), 0o644)?;
         write_atomic(&dir.join("layout.json"), &pretty(&layout), 0o644)?;
+        // the wallpaper's sample goes with the wallpaper that was copied
+        if let Ok(tint) = fs::read(owner_dir.join("tint.json")) {
+            write_atomic(&dir.join("tint.json"), &tint, 0o644)?;
+        }
         self.records.insert(id.clone(), rec);
         self.index.order.push(id.clone());
         self.write_index()?;
@@ -2013,6 +2111,7 @@ mod tests {
             "weather.days",
             "wallpaperMotion.source",
             "wallpaperMotion.glass",
+            "wallpaperPalette",
         ];
         let doc: Value = serde_json::from_str(SCOPE_JSON).unwrap();
         for rule in doc["profile"]
@@ -2070,9 +2169,15 @@ mod tests {
             merge(&base, &json!({"o": {"y": 3, "z": 4}, "l": [9], "a": null})),
             json!({"a": null, "o": {"x": 1, "y": 3, "z": 4}, "l": [9]})
         );
+        let l = legacy();
         assert_eq!(
-            pick(&legacy(), COPY),
-            json!({"apps": legacy()["apps"], "quickPanel": {"tiles": ["sleep", "picture"]}, "remote": {"quickAccess": {"1": "netflix"}}, "layout": legacy()["layout"]})
+            pick(&l, COPY),
+            json!({
+                "wallpaper": l["wallpaper"], "material": l["material"], "accent": l["accent"], "clock": l["clock"], "type": l["type"],
+                "wallpaperMotion": l["wallpaperMotion"], "screensaver": {"style": "art"},
+                "apps": l["apps"], "quickPanel": {"tiles": ["sleep", "picture"]}, "remote": {"quickAccess": {"1": "netflix"}},
+                "layout": l["layout"]
+            })
         );
         assert_eq!(pick(&json!({}), COPY), json!({}));
     }
@@ -2125,16 +2230,16 @@ mod tests {
         let (shared, own) = Scope::load().split(&legacy());
         assert_eq!(r.own("nitin"), own);
         assert!(shared.get("oledcare").is_some() && r.own("nitin").get("oledcare").is_none());
-        // Isabel has his arrangement, none of his look
+        // Isabel starts from his look and his arrangement, none of the household's
         assert_eq!(r.own("isabel"), pick(&own, COPY));
-        assert!(
-            r.own("isabel").get("wallpaper").is_none() && r.own("isabel").get("accent").is_none()
-        );
+        assert_eq!(r.own("isabel")["wallpaper"], "wall_aurora.png");
+        assert_eq!(r.own("isabel")["screensaver"], json!({"style": "art"}));
+        assert!(r.own("isabel").get("oledcare").is_none());
         assert_eq!(
             read_json(&r.p().join("profiles/isabel/layout.json")).unwrap(),
             serde_json::from_str::<Value>(LAYOUT).unwrap()
         );
-        assert!(!r.p().join("profiles/isabel/tint.json").exists());
+        assert_eq!(fs::read_to_string(r.p().join("profiles/isabel/tint.json")).unwrap(), TINT);
         assert_eq!(
             read_json(&r.p().join("profiles/nitin/tint.json")).unwrap()["tint"],
             "#112233"
@@ -2204,20 +2309,15 @@ mod tests {
         let t = r.theme();
         assert_eq!(t["_profile"], "isabel");
         assert_eq!(t["oledcare"]["enabled"], true); // the household's stay
-        assert_eq!(t["wallpaperMotion"], json!({"source": "video"}));
+        assert_eq!(t["wallpaperMotion"], legacy()["wallpaperMotion"]); // his motion look is hers too, the household's source stays
         assert_eq!(t["weather"], json!({"zip": "30311"}));
         assert_eq!(t["overlays"], json!({"enabled": true}));
-        assert!(
-            t.get("wallpaper").is_none()
-                && t.get("accent").is_none()
-                && t.get("clock").is_none()
-                && t.get("type").is_none()
-        );
-        assert_eq!(t["apps"], legacy()["apps"]); // hers, from his arrangement
-        assert!(
-            !r.p().join("theme/tint.json").exists(),
-            "her wallpaper has not been sampled yet"
-        );
+        assert_eq!(t["wallpaper"], "wall_aurora.png"); // hers, from his look
+        assert_eq!(t["accent"], "#EB6F92");
+        assert_eq!(t["clock"], legacy()["clock"]);
+        assert_eq!(t["screensaver"], json!({"style": "art"}));
+        assert_eq!(t["apps"], legacy()["apps"]); // and from his arrangement
+        assert_eq!(fs::read_to_string(r.p().join("theme/tint.json")).unwrap(), TINT);
         assert_eq!(s.index.active, "isabel");
         assert!(s.index.switching.is_none());
         let idx = r.index();
@@ -2231,7 +2331,7 @@ mod tests {
             idx["work"]["layout"],
             hash_file(&r.p().join("theme/layout.json"))
         );
-        assert_eq!(idx["work"]["tint"], "");
+        assert_eq!(idx["work"]["tint"], hash_file(&r.p().join("theme/tint.json")));
         // and back: Nitin's Home is exactly what it was
         s.switch("nitin", None).unwrap();
         assert_eq!(r.theme(), nitin_home);
@@ -2259,18 +2359,21 @@ mod tests {
         let r = rig();
         let mut s = r.open();
         assert!(!s.sync(), "nothing has changed");
-        // the Home layer saves the file it read plus the change: an accent (his) and a screensaver choice (the household's)
+        // the Home layer saves the file it read plus the change: an accent (his) and a screensaver timing (the household's)
         let mut t = r.theme();
         t["accent"] = json!("#00FF00");
-        t["screensaver"]["style"] = json!("clock");
+        t["screensaver"]["afterMin"] = json!(9);
         r.set_theme(&t);
         fs::write(r.p().join("theme/layout.json"), r#"{"widgets": []}"#).unwrap();
         fs::write(r.p().join("theme/tint.json"), r#"{"luma": 0.9}"#).unwrap();
         assert!(s.sync());
         assert_eq!(r.own("nitin")["accent"], "#00FF00");
-        assert!(
-            r.own("nitin").get("screensaver").is_none() && r.own("nitin").get("_profile").is_none()
+        assert_eq!(
+            r.own("nitin")["screensaver"],
+            json!({"style": "art"}),
+            "the timing is not his own key"
         );
+        assert!(r.own("nitin").get("_profile").is_none());
         assert_eq!(
             read_json(&r.p().join("profiles/nitin/layout.json")).unwrap(),
             json!({"widgets": []})
@@ -2285,15 +2388,15 @@ mod tests {
             "Isabel's is untouched"
         );
         assert_eq!(
-            r.theme()["screensaver"]["style"],
-            "clock",
+            r.theme()["screensaver"]["afterMin"],
+            9,
             "the household's key stays in the working copy"
         );
         assert!(!s.sync(), "the second look finds nothing new");
         // the edit survives a switch and a return
         s.switch("isabel", None).unwrap();
-        assert_eq!(r.theme()["screensaver"]["style"], "clock");
-        assert!(r.theme().get("accent").is_none());
+        assert_eq!(r.theme()["screensaver"]["afterMin"], 9);
+        assert_eq!(r.theme()["accent"], "#EB6F92", "Isabel's is hers, not Nitin's new one");
         s.switch("nitin", None).unwrap();
         assert_eq!(r.theme()["accent"], "#00FF00");
     }
@@ -2307,19 +2410,19 @@ mod tests {
         // the layer saves what it held plus a change, before it has read Isabel's files
         let mut late = nitins_text.clone();
         late["accent"] = json!("#112233");
-        late["screensaver"]["style"] = json!("clock");
+        late["screensaver"]["afterMin"] = json!(9);
         r.set_theme(&late);
         assert!(s.sync());
         assert_eq!(r.own("nitin")["accent"], "#112233", "the edit is Nitin's");
-        assert!(r.own("isabel").get("accent").is_none(), "and not Isabel's");
+        assert_eq!(r.own("isabel")["accent"], "#EB6F92", "and not Isabel's");
         let t = r.theme();
         assert_eq!(
             t["_profile"], "isabel",
             "the working copy is Isabel's again"
         );
-        assert!(t.get("accent").is_none());
+        assert_eq!(t["accent"], "#EB6F92");
         assert_eq!(
-            t["screensaver"]["style"], "clock",
+            t["screensaver"]["afterMin"], 9,
             "the household's part of the late edit stands"
         );
         assert_eq!(s.index.active, "isabel");
@@ -2451,7 +2554,7 @@ mod tests {
         assert_eq!(s.index.active, "isabel");
         assert!(s.index.switching.is_none());
         assert_eq!(r.theme()["_profile"], "isabel");
-        assert!(r.theme().get("accent").is_none());
+        assert_eq!(r.theme()["accent"], legacy()["accent"], "hers, copied from his look");
         assert!(r.index().get("switching").is_none());
         // and Nitin's own file was not given Isabel's keys or the other way round
         assert_eq!(r.own("nitin"), Scope::load().split(&legacy()).1);
@@ -3194,5 +3297,206 @@ mod tests {
         p.store.lock().sync();
         p.publish();
         assert_eq!(r.own("nitin")["accent"], "#00AA00");
+    }
+
+    /// What the Home layer does: reads the working copy, changes it and saves it whole.
+    fn edit(r: &Rig, f: impl FnOnce(&mut Value)) {
+        let mut t = r.theme();
+        f(&mut t);
+        r.set_theme(&t);
+    }
+
+    #[test]
+    fn isabel_changing_her_look_leaves_the_owners_alone() {
+        let r = rig();
+        let mut s = r.open();
+        let nitin = r.own("nitin");
+        s.switch("isabel", None).unwrap();
+        edit(&r, |t| {
+            t["accent"] = json!("#112233");
+            t["wallpaper"] = json!("wall_two.png");
+            t["cardGlass"] = json!("liquid");
+            t["glassStrength"] = json!({"liquid": 0.4});
+            t["palette"] = json!({"dark": {"accent": "#445566"}});
+            t["type"]["scale"] = json!(1.2);
+            t["clock"] = json!({"style": "analog"});
+            t["screensaver"]["style"] = json!("clock");
+        });
+        assert!(s.sync());
+        let hers = r.own("isabel");
+        assert_eq!((&hers["accent"], &hers["wallpaper"], &hers["cardGlass"]), (&json!("#112233"), &json!("wall_two.png"), &json!("liquid")));
+        assert_eq!(hers["glassStrength"], json!({"liquid": 0.4}));
+        assert_eq!(hers["palette"], json!({"dark": {"accent": "#445566"}}));
+        assert_eq!(hers["type"]["scale"], 1.2);
+        assert_eq!((&hers["clock"], &hers["screensaver"]), (&json!({"style": "analog"}), &json!({"style": "clock"})));
+        assert_eq!(r.own("nitin"), nitin, "his own file is as it was");
+        s.switch("nitin", None).unwrap();
+        let t = r.theme();
+        assert_eq!((&t["accent"], &t["wallpaper"]), (&legacy()["accent"], &legacy()["wallpaper"]));
+        assert_eq!(t["screensaver"], json!({"style": "art"}));
+        assert!(t.get("cardGlass").is_none() && t.get("palette").is_none() && t["type"].get("scale").is_none());
+    }
+
+    #[test]
+    fn switching_profiles_puts_the_other_persons_look_in_the_working_copy_and_leaves_the_households() {
+        let r = rig();
+        let mut s = r.open();
+        edit(&r, |t| {
+            t["cardGlass"] = json!("frosted");
+            t["motion"] = json!({"transitions": true});
+            t["oledcare"]["dimAfterMin"] = json!(9);
+        });
+        assert!(s.sync());
+        s.switch("isabel", None).unwrap();
+        edit(&r, |t| {
+            t["cardGlass"] = json!("liquid");
+            t["motion"]["transitions"] = json!(false);
+        });
+        assert!(s.sync());
+        let t = r.theme();
+        assert_eq!((&t["cardGlass"], &t["motion"]["transitions"]), (&json!("liquid"), &json!(false)));
+        assert_eq!(t["oledcare"]["dimAfterMin"], 9, "the household's stays");
+        s.switch("nitin", None).unwrap();
+        let t = r.theme();
+        assert_eq!((&t["cardGlass"], &t["motion"]["transitions"]), (&json!("frosted"), &json!(true)));
+        assert_eq!(t["_profile"], "nitin");
+        s.switch("isabel", None).unwrap();
+        assert_eq!(r.theme()["cardGlass"], "liquid");
+    }
+
+    #[test]
+    fn a_household_key_changed_while_another_person_is_active_is_put_back_and_her_own_keys_are_kept() {
+        let r = rig();
+        let mut s = r.open();
+        s.switch("isabel", None).unwrap();
+        let household = r.theme();
+        edit(&r, |t| {
+            t["oledcare"]["enabled"] = json!(false);
+            t["screensaver"]["afterMin"] = json!(1);
+            t["weather"]["zip"] = json!("00000");
+            t["accent"] = json!("#010203");
+        });
+        assert!(s.sync());
+        let t = r.theme();
+        assert_eq!(t["oledcare"], household["oledcare"]);
+        assert!(t["screensaver"].get("afterMin").is_none());
+        assert_eq!(t["weather"]["zip"], "30311");
+        assert_eq!((&t["accent"], &t["_profile"]), (&json!("#010203"), &json!("isabel")), "her own change stands");
+        assert_eq!(r.own("isabel")["accent"], "#010203");
+        assert!(!s.sync(), "the put-back is not an edit of its own");
+        // a whole household block taken out of the file is put back as well
+        edit(&r, |t| {
+            t.as_object_mut().unwrap().remove("oledcare");
+        });
+        assert!(s.sync());
+        assert_eq!(r.theme()["oledcare"], household["oledcare"]);
+        assert!(r.own("isabel").get("oledcare").is_none() && r.own("nitin").get("oledcare").is_none());
+        // the owner may, and it stands for everyone
+        s.switch("nitin", None).unwrap();
+        edit(&r, |t| t["oledcare"]["enabled"] = json!(false));
+        assert!(s.sync());
+        s.switch("isabel", None).unwrap();
+        assert_eq!(r.theme()["oledcare"]["enabled"], false);
+    }
+
+    #[test]
+    fn a_late_household_edit_saved_for_isabel_while_nitin_is_active_is_put_back_too() {
+        let r = rig();
+        let mut s = r.open();
+        s.switch("isabel", None).unwrap();
+        let hers = r.theme();
+        s.switch("nitin", None).unwrap();
+        // her screen, which had not seen the switch, saves what it held plus a household change and a change of hers
+        let mut late = hers.clone();
+        late["oledcare"]["enabled"] = json!(false);
+        late["accent"] = json!("#0F0F0F");
+        r.set_theme(&late);
+        assert!(s.sync());
+        assert_eq!(r.own("isabel")["accent"], "#0F0F0F");
+        let t = r.theme();
+        assert_eq!((&t["_profile"], &t["oledcare"]["enabled"]), (&json!("nitin"), &json!(true)));
+        assert_eq!(t["accent"], legacy()["accent"]);
+    }
+
+    #[test]
+    fn nitin_moving_all_apps_to_the_end_leaves_isabels_dock_alone() {
+        let r = rig();
+        let mut s = r.open();
+        let hers = r.own("isabel")["apps"].clone();
+        let order = json!(["netflix", "com.webos.app.browser", "com.webos.app.discovery"]);
+        edit(&r, |t| t["apps"]["dockOrder"] = order.clone());
+        assert!(s.sync());
+        assert_eq!(r.own("nitin")["apps"]["dockOrder"], order);
+        assert_eq!(r.own("isabel")["apps"], hers);
+        assert!(hers.get("dockOrder").is_none());
+        s.switch("isabel", None).unwrap();
+        assert_eq!(r.theme()["apps"], hers);
+    }
+
+    #[test]
+    fn each_persons_dock_follows_the_switch_and_survives_a_restart() {
+        let r = rig();
+        let mut s = r.open();
+        let his = json!(["netflix", "com.webos.app.discovery"]);
+        let hers = json!(["com.webos.app.discovery", "plex"]);
+        edit(&r, |t| {
+            t["apps"]["dockOrder"] = his.clone();
+            t["apps"]["dockHide"] = json!(["plex"]);
+        });
+        assert!(s.sync());
+        s.switch("isabel", None).unwrap();
+        edit(&r, |t| t["apps"]["dockOrder"] = hers.clone());
+        assert!(s.sync());
+        drop(s);
+        let mut s = r.open();
+        assert_eq!(s.index.active, "isabel");
+        assert_eq!(r.theme()["apps"]["dockOrder"], hers);
+        assert!(r.theme()["apps"].get("dockHide").is_none());
+        s.switch("nitin", None).unwrap();
+        assert_eq!((&r.theme()["apps"]["dockOrder"], &r.theme()["apps"]["dockHide"]), (&his, &json!(["plex"])));
+    }
+
+    #[test]
+    fn a_new_profile_starts_from_the_owners_current_look() {
+        let r = rig();
+        let mut s = r.open();
+        edit(&r, |t| {
+            t["accent"] = json!("#0A0B0C");
+            t["cardGlass"] = json!("frosted");
+            t["screensaver"]["style"] = json!("clock");
+            t["oledcare"]["dimAfterMin"] = json!(9);
+        });
+        let id = s.create("Mia", None, None).unwrap();
+        let mia = r.own(&id);
+        assert_eq!((&mia["accent"], &mia["cardGlass"]), (&json!("#0A0B0C"), &json!("frosted")));
+        assert_eq!(mia["screensaver"], json!({"style": "clock"}));
+        assert!(mia.get("oledcare").is_none(), "nothing of the household's");
+        assert!(r.p().join("profiles/mia/tint.json").exists(), "the wallpaper's sample goes with the wallpaper");
+    }
+
+    #[test]
+    fn a_newer_scope_table_gives_every_profile_the_households_value_once() {
+        let r = rig();
+        drop(r.open());
+        // a TV as the build before the table left it: the household's glass is in the working copy and in nobody's file, the index has no version
+        edit(&r, |t| t["cardGlass"] = json!("liquid"));
+        let mut hers = r.own("isabel");
+        hers.as_object_mut().unwrap().remove("screensaver");
+        hers["cardGlass"] = json!("frosted");
+        fs::write(r.p().join("profiles/isabel/theme.json"), serde_json::to_vec(&hers).unwrap()).unwrap();
+        let mut index = r.index();
+        index.as_object_mut().unwrap().remove("scope");
+        fs::write(r.p().join("profiles/index.json"), serde_json::to_vec(&index).unwrap()).unwrap();
+        assert!(r.open().ready());
+        assert_eq!(r.own("nitin")["cardGlass"], "liquid");
+        assert_eq!(r.own("isabel")["cardGlass"], "frosted", "what a profile has stays");
+        assert_eq!(r.own("isabel")["screensaver"], json!({"style": "art"}));
+        assert_eq!(r.index()["scope"], SCOPE_VERSION);
+        // once: the next start leaves a later choice alone
+        let mut hers = r.own("isabel");
+        hers["cardGlass"] = json!("clear");
+        fs::write(r.p().join("profiles/isabel/theme.json"), serde_json::to_vec(&hers).unwrap()).unwrap();
+        assert!(r.open().ready());
+        assert_eq!(r.own("isabel")["cardGlass"], "clear");
     }
 }

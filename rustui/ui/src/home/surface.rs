@@ -1,7 +1,7 @@
 //! Home drawn (`LumaHome.qml`, `StatusBar.qml`, `Widget.qml`, `Dock.qml`, `Tile.qml`): stack 0 of the engine, under the compositor's
 //! windows. The wallpaper and its scrim at the bottom; the cards as glass panes of the Lucent card material over the wallpaper's cached
-//! blur with their contents (`widgets.rs`); the dock as a card with its tiles (a plate in the icon's colour, the icon, the name in a pill
-//! under the focused tile), the accent glow behind the focused tile and the fade over the rows that overflow, the rows scrolled on the
+//! blur with their contents (`widgets.rs`); the dock as a card with its tiles (a plate in the icon's colour and the icon; the focused tile only
+//! zooms, its name a glass pill across its foot), the fade over the rows that overflow, the rows scrolled on the
 //! focus spring; the status bar as a pill with its buttons and the profile chip (the avatar as a disc in the pill's left cap, and the name). Every
 //! focusable has its lift from the shared [`Engine`]'s flow (the card scale 1.03 with its 4 px rise, the tile 1.12, the status button
 //! 1.04), and the lit glass that comes up with it; a hover cue is one ring moved to what the pointer is over. The layers over Home
@@ -12,6 +12,7 @@ use super::dock::APPS_TILE;
 use super::model::{self, Home, Layer, STATUS_ID, WIDGET_ID};
 use super::strip;
 use super::wallpaper::{self, WallpaperSurface};
+use super::onhome::card::{Glassy, item_glass};
 use super::widgets::{Content, PAD_SIDE, PAD_TOP, Pictures};
 use crate::kit::flow::Lifted;
 use crate::kit::icon::crisp_origin;
@@ -53,6 +54,12 @@ pub fn status_glass(glass: Glass, shadow: bool) -> Glass {
     Glass { depth: None, shadows: if shadow { glass.shadows } else { [None, None] }, ..glass }
 }
 
+/// The glass of a focused status button: the focused card's own (brighter plate, thin light edge, raised shadow, from the theme's focus tokens), in the
+/// button's own shape, a circle or a pill, which the card's tile radius would not give it.
+pub fn status_lit(kit: &Kit, h: f32) -> Glass {
+    Glass { corner_radius: glass_of(kit, PaneKind::Pill, h, false, false).corner_radius, ..item_glass(kit, h, Glassy::Lit, false) }
+}
+
 /// The date in the top bar (`bar_date`): its words, and the glass of its own where the bar is only as wide as its buttons.
 struct BarDate {
     key: String,
@@ -62,6 +69,9 @@ struct BarDate {
     text: Text,
     hidden: Option<bool>,
 }
+
+/// How far a focused dock tile rises as it zooms (px); the name pill is placed against the tile's lifted bounds.
+const DOCK_RISE: f32 = 6.0;
 
 /// The scale a dock tile lifts to: `scale`, nudged so the lifted tile is an even number of pixels wider than at rest. Its edges, which
 /// grow about the tile's centre, then fall on whole pixels (120 px at 1.12 is 134.4 px, edges at -7.2; 134 px has them at -7).
@@ -319,7 +329,6 @@ struct DockSurface {
     frame: Frame,
     viewport: Group,
     grid: Group,
-    halo: ImageLayer,
     fade: Option<ShapeLayer>,
     tiles: Vec<Tile>,
     pill: GlassLayer,
@@ -331,8 +340,6 @@ struct DockSurface {
     key: Option<(u64, usize, i32)>,
     /// The pictures of the tiles let go while Home was hidden or squeezed, for the tiles made again when it shows.
     arts: Vec<IconArt>,
-    halo_accent: Option<Rgba>,
-    halo_at: Option<(f32, f32)>,
 }
 
 pub struct HomeSurface {
@@ -767,8 +774,7 @@ impl HomeSurface {
         let viewport = kit.ui.scene.group(parent, GroupPose { clip: Some(compositor_protocol::Rect { x: 0.0, y: 0.0, w: frame.w, h: frame.h }), ..GroupPose::IDENTITY }).map_err(other)?;
         let grid = kit.ui.scene.group(Some(viewport.id()), GroupPose::IDENTITY).map_err(other)?;
         let scene = kit.ui.scene.clone();
-        let (halo, fade, pill, pill_text) = scene.adopting(&viewport, || -> std::io::Result<_> {
-            let halo = kit.ui.scene.image(440, 230, Z_DOCK + 2, HIDDEN)?;
+        let (fade, pill, pill_text) = scene.adopting(&viewport, || -> std::io::Result<_> {
             let fade = if home.dock.scrollable() {
                 let base = kit.ui.look.colour(PaletteRole::Glass);
                 let s = Shape { corner_radius: 0.0, fill: compositor_protocol::Fill::Linear { from: Rgba(0, 0, 0, 0), to: base, angle_deg: 90.0 }, border_width: 0.0, border: Rgba(0, 0, 0, 0) };
@@ -780,11 +786,11 @@ impl HomeSurface {
             let ink = kit.ui.look.ink();
             let mut pill_text = Text::new(kit, Frame::new(0.0, 0.0, 10.0, 43.0), Z_DOCK + 10, role_style(kit, TypeRole::Label, Some(Weight::SemiBold), ink, Align::Centre), "")?;
             pill_text.set_props(HIDDEN);
-            Ok((halo, fade, pill, pill_text))
+            Ok((fade, pill, pill_text))
         })?;
         let _ = radius;
         engine.flow.scroller(&kit.ui.scene, model::DOCK, &grid, GroupPose::IDENTITY, false, 4000.0).map_err(other)?;
-        Ok(DockSurface { lift, frame, viewport, grid, halo, fade, tiles: Vec::new(), pill, pill_text, pill_for: None, cols: home.dock.cols(), scroll: 0.0, key: None, arts: Vec::new(), halo_accent: None, halo_at: None })
+        Ok(DockSurface { lift, frame, viewport, grid, fade, tiles: Vec::new(), pill, pill_text, pill_for: None, cols: home.dock.cols(), scroll: 0.0, key: None, arts: Vec::new() })
     }
 
     /// The tiles, made again when the dock's list changes, and after a shed ([`HomeSurface::set_shed`]) from the pictures kept for them: a
@@ -904,7 +910,7 @@ impl HomeSurface {
                     break;
                 }
             };
-            engine.flow.lift(id, Lifted { group, rest, scale: lift, rise: 6.0, lit: None });
+            engine.flow.lift(id, Lifted { group, rest, scale: lift, rise: DOCK_RISE, lit: None });
             d.tiles.push(Tile { id, plate: plate_layer, icon, lifted_icon: None, art, apps_mark, app: p.id.clone(), slot: (sx, sy) });
         }
         // tiles left over when the list could not be made whole: a tile that kept its key lets it go with it
@@ -957,7 +963,7 @@ impl HomeSurface {
             let lift = Lift::new(kit, engine, id, Frame::new(x, y, w, h), Z_STATUS + 1, PaneKind::Pill, lift_scale(h, kit.tokens.focus.button_scale), 0.0, false)?;
             lift.keep(kit, engine)?;
             lift.pane.restyle(status_glass(glass_of(kit, PaneKind::Pill, h, false, false), false));
-            lift.lit.restyle(status_glass(glass_of(kit, PaneKind::Pill, h, true, false), true));
+            lift.lit.restyle(status_lit(kit, h));
             let scene = kit.ui.scene.clone();
             let (icon, avatar, name, badge, ticker) = lift.adopting(engine, &scene, || -> std::io::Result<_> {
                 let mut icon = None;
@@ -1260,7 +1266,7 @@ impl HomeSurface {
         self.last_clock_s = now / 1000;
     }
 
-    // ---- the dock's rows, halo and pill
+    // ---- the dock's rows and name pill
     fn update_dock(&mut self, kit: &mut Kit, engine: &mut Engine, home: &Home, now_ns: u64) {
         let Some(d) = &mut self.dock else { return };
         let scroll = home.dock.scroll_px();
@@ -1299,30 +1305,13 @@ impl HomeSurface {
                 engine.flow.set_lit(t.id, Some(group));
             }
         }
-        // the glow behind the focused tile and the name under it
+        // the name on the focused tile (a picture tile's focus is its zoom and nothing else: no glow, no plate)
         let dock_focused = focused.is_some() && home.layer == Layer::None;
-        let accent_hex = home.dock.accent_for(home.dock.focused(), &home.theme, &home.tint.pointer("/tint").map(|t| {
-            let c = |k: &str| t.get(k).and_then(Value::as_u64).unwrap_or(0) as u8;
-            wallpaper::hex(wallpaper::accent_from((c("r"), c("g"), c("b")), kit.mode == Mode::Light))
-        }).unwrap_or_else(|| {
-            let a = kit.ui.look.theme.roles[PaletteRole::Accent];
-            wallpaper::hex((a.r, a.g, a.b))
-        }));
-        let accent = lumatv_tokens::colour(&accent_hex).map(|c| c.premultiply(0.0)).unwrap_or(kit.ui.look.accent());
         match (dock_focused, focused) {
             (true, Some(i)) => {
                 let (sx, sy) = home.dock.slot(i);
                 let cx = sx as f32 + home.dock.tile as f32 / 2.0;
                 let cy = sy as f32 + home.dock.tile as f32 / 2.0 - scroll;
-                if d.halo_accent != Some(accent) {
-                    d.halo_accent = Some(accent);
-                    Self::paint_halo(&mut d.halo, accent);
-                }
-                let at = ((cx - 220.0).round(), (cy - 115.0).round());
-                if d.halo_at != Some(at) {
-                    d.halo_at = Some(at);
-                    d.halo.set(Props { opacity: 0.75, ..Props::at(at.0, at.1) });
-                }
                 let title = home.dock.points.get(i).map(|p| p.title.clone()).unwrap_or_default();
                 let id = Id(model::DOCK_ID + i as u32);
                 // The name comes only once the focus has rested (`Tile.qml`: the name pill comes after `rested`, so a glide across the dock makes none): a
@@ -1336,18 +1325,20 @@ impl HomeSurface {
                     d.pill_for = Some(id);
                     let ink = kit.ui.look.ink();
                     let style = role_style(kit, TypeRole::Label, Some(Weight::SemiBold), ink, Align::Centre);
-                    // the name stays on the dock's card: a long one is cut to its width and a pill under a tile at the end of a row is moved in
-                    const EDGE: f32 = 8.0;
-                    let w = (width_of(kit, style, &title) + 26.0).round().max(40.0).min(d.frame.w - 2.0 * EDGE);
-                    let lift = home.dock.tile as f32 * (kit.tokens.focus.tile_scale - 1.0) / 2.0;
-                    // the pill grows with the type (a 43 pill cut a 200 % name) and goes where the card has room for it
-                    let ph = (kit.line(TypeRole::Label) + kit.space(1)).max(43.0).ceil();
-                    let y = home.dock.label_top(i, ph, lift, 2.0);
-                    let x = (cx - w / 2.0).round().clamp(EDGE, (d.frame.w - EDGE - w).max(EDGE));
+                    // The pill lies across the foot of the zoomed tile, inside its bounds, so a name can only ever cover its own icon (whatever the
+                    // dock's size, rows or orientation). Under reduced motion the tile does not zoom or rise.
+                    let tile = home.dock.tile as f32;
+                    let (side, rise) = if kit.ui.look.reduced_motion { (tile, 0.0) } else { (tile * lift_scale(tile, kit.tokens.focus.tile_scale), DOCK_RISE) };
+                    let inset = (side * 0.06).round().max(4.0);
+                    let w = (side - 2.0 * inset).round();
+                    // the pill grows with the type but is never more than half the tile
+                    let ph = (kit.line(TypeRole::Label) + kit.space(1)).max(36.0).ceil().min((side / 2.0).floor());
+                    let (x, y) = ((cx - w / 2.0).round(), (cy - rise + side / 2.0 - inset - ph).round());
+                    let shown = ui::components::text::ellipsise(&mut kit.ui.fonts, &title, style.ty, w - 16.0);
                     let scene = kit.ui.scene.clone();
                     let (pill, text) = scene.adopting(&d.viewport, || {
                         let pill = kit.ui.scene.glass(w as u32, ph as u32, Z_DOCK + 9, glass_of(kit, PaneKind::Control, ph, false, false), Props::at(x, y));
-                        let text = Text::new(kit, Frame::new(x, y, w, ph), Z_DOCK + 10, style, &title).map(|mut t| {
+                        let text = Text::new(kit, Frame::new(x, y, w, ph), Z_DOCK + 10, style, &shown).map(|mut t| {
                             t.set_props(Props::at(x, y));
                             t
                         });
@@ -1360,34 +1351,12 @@ impl HomeSurface {
                 }
             }
             _ => {
-                if d.halo_at.take().is_some() {
-                    d.halo.set(HIDDEN);
-                }
                 if d.pill_for.take().is_some() {
                     d.pill.set(HIDDEN);
                     d.pill_text.set_props(HIDDEN);
                 }
             }
         }
-    }
-
-    /// The accent glow: a radial fall-off from the centre, alpha .5 at the centre to 0 at 70 %.
-    fn paint_halo(layer: &mut ImageLayer, accent: Rgba) {
-        let (w, h) = (layer.width(), layer.height());
-        let px = layer.pixels_mut();
-        for y in 0..h {
-            for x in 0..w {
-                let (dx, dy) = ((x as f32 + 0.5) / w as f32 - 0.5, (y as f32 + 0.5) / h as f32 - 0.5);
-                let r = (dx * dx + dy * dy).sqrt() * 2.0;
-                let a = (0.5 * (1.0 - r / 0.7)).clamp(0.0, 0.5);
-                let i = ((y * w + x) * 4) as usize;
-                px[i] = (accent.0 as f32 * a) as u8;
-                px[i + 1] = (accent.1 as f32 * a) as u8;
-                px[i + 2] = (accent.2 as f32 * a) as u8;
-                px[i + 3] = (255.0 * a) as u8;
-            }
-        }
-        layer.damage(None);
     }
 
     // ---- the focus
@@ -2705,24 +2674,20 @@ mod tests {
         }
     }
 
-    /// The focused tile's name against its box (in the dock's coordinates): `Some(true)` above it, `Some(false)` below it.
-    fn pill_side(s: &HomeSurface, home: &Home) -> Option<bool> {
+    /// Whether the focused tile's name lies inside the tile's own bounds at full zoom (in the dock's coordinates); `None` while no name is up.
+    fn pill_in_tile(s: &HomeSurface, home: &Home, kit: &Kit) -> Option<bool> {
         let d = s.dock.as_ref()?;
         d.pill_for?;
-        let (_, top) = home.dock.slot(home.dock.index);
-        let (top, tile) = (top as f32 - d.scroll, home.dock.tile as f32);
+        let (sx, sy) = home.dock.slot(home.dock.index);
+        let tile = home.dock.tile as f32;
+        let side = tile * lift_scale(tile, kit.tokens.focus.tile_scale);
+        let (cx, cy) = (sx as f32 + tile / 2.0, sy as f32 + tile / 2.0 - d.scroll - DOCK_RISE);
         let f = d.pill_text.frame();
-        if f.y + f.h <= top {
-            Some(true)
-        } else if f.y >= top + tile {
-            Some(false)
-        } else {
-            None
-        }
+        Some(f.x >= cx - side / 2.0 && f.x + f.w <= cx + side / 2.0 && f.y >= cy - side / 2.0 && f.y + f.h <= cy + side / 2.0)
     }
 
     #[test]
-    fn a_long_name_under_the_first_or_last_tile_of_a_row_stays_whole_on_the_docks_card_above_its_tile_at_both_text_sizes_and_looks() {
+    fn a_long_name_on_the_first_or_last_tile_of_a_row_stays_whole_inside_its_zoomed_tile_at_both_text_sizes_and_looks() {
         let long = "Homebrew Channel Updater and Friends";
         let list: Vec<Value> = std::iter::once(json!({"id": "com.webos.app.discovery", "title": long, "unmovable": true, "icon": ""}))
             .chain((1..13).map(|n| json!({"id": format!("app{n}"), "title": if n == 11 { long.to_owned() } else { format!("App {n}") }, "icon": "", "iconColor": "#101010"})))
@@ -2755,7 +2720,7 @@ mod tests {
                     assert!(d.pill_for.is_some(), "{mode:?} {scale}: the name is up");
                     let f = d.pill_text.frame();
                     assert!(f.x >= 0.0 && f.x + f.w <= d.frame.w, "{mode:?} {scale} last={last}: {f:?} on a card {} wide", d.frame.w);
-                    assert!(pill_side(&s, &home).is_some(), "{mode:?} {scale} last={last}: above or below the top row's tile, not over it");
+                    assert_eq!(pill_in_tile(&s, &home, &kit), Some(true), "{mode:?} {scale} last={last}: on its own tile, over no other");
                     assert!(f.y >= 0.0 && f.y + f.h <= d.frame.h, "{mode:?} {scale} last={last}: {f:?} on a card {} high", d.frame.h);
                     // the words are linted too: the layout lint finds a clipped or crowded name
                     let lint = s.lint(&mut kit, &home);
@@ -2807,7 +2772,7 @@ mod tests {
     }
 
     #[test]
-    fn a_focused_tiles_name_stands_above_it_on_the_docks_top_row_and_below_it_on_the_others_at_both_text_sizes() {
+    fn a_focused_tiles_name_is_a_pill_across_its_own_zoomed_tile_on_every_row_at_both_text_sizes() {
         let many: Vec<Value> = std::iter::once(json!({"id": "com.webos.app.discovery", "title": "Apps", "unmovable": true, "icon": ""}))
             .chain((1..20).map(|n| json!({"id": format!("app{n}"), "title": format!("App {n}"), "icon": "", "iconColor": "#101010"})))
             .collect();
@@ -2816,8 +2781,7 @@ mod tests {
             for (count, second_row) in [(6, false), (20, true)] {
                 let (h, mut kit) = testkit::kit_in(Mode::Dark, scale);
                 let mut engine = Engine::new(&kit).expect("an engine");
-                // The rule is the legacy dock's: its card leaves room above the top row for a name. A dock grown to its card has no such room
-                // (the grown tiles fill it) and puts the name on the row's other side (`Dock::label_top`).
+                // the legacy tile size keeps the 20 apps in two rows
                 let mut layout = super::super::grid::shipped();
                 layout["widgets"].as_array_mut().into_iter().flatten().filter(|w| w["type"] == "dock").for_each(|w| w["tileMax"] = json!(120));
                 let mut home = Home::new(lumatv_tokens::Tokens::shipped().json().clone(), layout, json!({}));
@@ -2830,7 +2794,7 @@ mod tests {
                 s.dirs(&testkit::module_dir(), std::path::Path::new("/nonexistent"));
                 // a glide: no name yet; once the focus has rested for restMs (150), the name
                 s.apply(&mut kit, &mut engine, &mut home, 2400).expect("Home drawn");
-                assert_eq!(pill_side(&s, &home), None, "{scale}: no name while the focus is still moving");
+                assert_eq!(pill_in_tile(&s, &home, &kit), None, "{scale}: no name while the focus is still moving");
                 assert!(s.dock.as_ref().unwrap().pill_for.is_none());
                 let due = home.due_at().expect("a tick is due when the focus rests");
                 assert!(due <= 2300 + 150 + 5, "{due}");
@@ -2838,9 +2802,7 @@ mod tests {
                 assert!(out.contains(&crate::kit::screen::Effect::Redraw), "the rest is drawn");
                 s.apply(&mut kit, &mut engine, &mut home, due).expect("Home drawn");
                 assert_eq!(home.dock.row_of(home.dock.index), 0, "{scale}: the dock's top row has the focus");
-                if scale == 1.0 {
-                    assert_eq!(pill_side(&s, &home), Some(true), "{scale}, {count} apps: the top row's name is above its tile");
-                }
+                assert_eq!(pill_in_tile(&s, &home, &kit), Some(true), "{scale}, {count} apps: the top row's name is on its own tile");
                 // the name stays on the dock's card
                 let d = s.dock.as_ref().unwrap();
                 let f = d.pill_text.frame();
@@ -2856,9 +2818,7 @@ mod tests {
                     let d = s.dock.as_ref().unwrap();
                     let f = d.pill_text.frame();
                     assert!(f.y >= 0.0 && f.y + f.h <= d.frame.h, "{scale}: the second row's name {f:?} on a card {} high", d.frame.h);
-                    if scale == 1.0 {
-                        assert_eq!(pill_side(&s, &home), Some(false), "{scale}: the second row's name is below its tile");
-                    }
+                    assert_eq!(pill_in_tile(&s, &home, &kit), Some(true), "{scale}: the second row's name is on its own tile");
                 }
                 std::mem::forget(h);
             }

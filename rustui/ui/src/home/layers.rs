@@ -96,7 +96,6 @@ impl Cursor {
 // ---- the library
 struct Cell {
     id: Id,
-    plate: ShapeLayer,
     icon: Option<ImageLayer>,
     name: Text,
     app: String,
@@ -179,7 +178,7 @@ impl AppsSurface {
         search.show(kit, true);
         let grid_y = home.apps.grid_y();
         let window = Frame::new(apps::GRID_X, grid_y, page_f.w - 80.0, page_f.h - (grid_y - page_f.y) - 70.0);
-        let reach = Reach::of(kit.tokens.focus.card_scale, 0.0, (apps::CELL_W, apps::CELL_H));
+        let reach = Reach::of(kit.tokens.focus.tile_scale, 0.0, (apps::CELL_W, apps::CELL_H));
         let viewport = kit.ui.scene.group(None, GroupPose { clip: Some(reach.clip(window)), ..GroupPose::IDENTITY }).map_err(other)?;
         let grid = kit.ui.scene.group(Some(viewport.id()), GroupPose::IDENTITY).map_err(other)?;
         engine.flow.scroller(&kit.ui.scene, apps::CELLS, &grid, GroupPose::IDENTITY, false, 6000.0).map_err(other)?;
@@ -198,8 +197,6 @@ impl AppsSurface {
             engine.flow.drop_lift(c.id);
         }
         let ink = kit.ui.look.ink();
-        let wash = faded(ink, kit.tokens.states.focus_wash[0]);
-        let edge = kit.ui.look.colour(PaletteRole::EdgeRaised);
         let room = kit.room();
         let most = room.layers.saturating_sub(24).min(room.groups.saturating_sub(4) * 3) / 3;
         let list: Vec<_> = home.apps.list().into_iter().cloned().collect();
@@ -210,9 +207,7 @@ impl AppsSurface {
             let group = kit.ui.scene.group(Some(self.grid.id()), rest).map_err(other)?;
             let scene = kit.ui.scene.clone();
             let z = self.z;
-            let (plate_l, icon, name) = scene.adopting(&group, || -> std::io::Result<_> {
-                let shape = Shape { corner_radius: kit.tokens.radius(Radius::Card), fill: Fill::Solid(wash), border_width: 1.0, border: edge };
-                let plate_l = kit.ui.scene.shape(f.w as u32, f.h as u32, z + 2, shape, HIDDEN);
+            let (icon, name) = scene.adopting(&group, || -> std::io::Result<_> {
                 let mut icon = match icons.get(&a.icon, kit.tokens.radius(Radius::Tile)) {
                     Some(pic) => {
                         let mut layer = kit.ui.scene.image(pic.width, pic.height, z + 3, Props::at(0.0, 0.0))?;
@@ -231,10 +226,11 @@ impl AppsSurface {
                 let line = kit.line(TypeRole::Label);
                 let mut name = Text::new(kit, Frame::new(12.0, 14.0 + 152.0 + 12.0, f.w - 24.0, line), z + 3, style, &title)?;
                 name.set_props(Props::at(12.0, 14.0 + 152.0 + 12.0));
-                Ok((plate_l, icon, name))
+                Ok((icon, name))
             })?;
-            engine.flow.lift(id, Lifted { group, rest, scale: kit.tokens.focus.card_scale, rise: 0.0, lit: None });
-            self.cells.push(Cell { id, plate: plate_l, icon, name, app: a.id.clone() });
+            // A picture tile: focus is the zoom of the cell and nothing around it (no plate, no glow).
+            engine.flow.lift(id, Lifted { group, rest, scale: kit.tokens.focus.tile_scale, rise: 0.0, lit: None });
+            self.cells.push(Cell { id, icon, name, app: a.id.clone() });
         }
         self.empty.set_props(if list.is_empty() { Props::at(apps::PAGE_FRAME.x, apps::PAGE_FRAME.y + apps::PAGE_FRAME.h / 2.0 - 20.0) } else { HIDDEN });
         Ok(())
@@ -281,10 +277,7 @@ impl AppsSurface {
             self.scroll = scroll;
             let _ = engine.flow.scroll_to(apps::CELLS, scroll);
         }
-        let focused = home.focus.current();
         for c in &self.cells {
-            let on = Some(c.id) == focused && home.apps.in_grid && home.layer == Layer::Apps;
-            c.plate.set(if on { Props::at(0.0, 0.0) } else { HIDDEN });
             let _ = (&c.name, &c.icon, &c.app);
         }
         self.search.set_hover(kit, home.focus.hovered() == Some(Id(apps::SEARCH_ID)));
@@ -721,7 +714,8 @@ impl EditorSurface {
         let accent = kit.ui.look.accent();
         let danger = kit.ui.look.danger();
         let colour = if ed.refused() { danger } else { accent };
-        let selected = (ed.zone == Zone::Grid).then(|| ed.sel_rect()).flatten();
+        // the frame Home draws the card at, not the editor's own arithmetic of it: the ring and the card are one frame from the first draw
+        let selected = (ed.zone == Zone::Grid).then(|| ed.card().map(|c| home.rect(&c))).flatten();
         let ring_key = selected.map(|r| (r, ed.mode, ed.refused()));
         if ring_key != self.ring_key {
             self.ring_key = ring_key;
@@ -1341,7 +1335,7 @@ mod warning_toast_tests {
         enc.set_depth(png::BitDepth::Eight);
         enc.write_header().expect("header").write_image_data(&[200u8, 200, 200, 255].repeat(96 * 96)).expect("pixels");
         let path = file.to_str().expect("utf-8").to_owned();
-        let app = apps::App { id: "a".into(), title: "A".into(), icon: path.clone(), params: Value::Null, hidden: false, on_dock: false, plate: String::new(), unmovable: false, removable: false };
+        let app = apps::App { id: "a".into(), title: "A".into(), icon: path.clone(), params: Value::Null, hidden: false, on_dock: false, plate: String::new(), permanent: false, removable: false };
         let mut icons = LibraryIcons::default();
         icons.prepare(std::slice::from_ref(&app), 24.0);
         let first = icons.get(&path, 24.0).expect("an icon");

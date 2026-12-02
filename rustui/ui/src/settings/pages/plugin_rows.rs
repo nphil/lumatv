@@ -118,7 +118,7 @@ fn kind_rows(c: &Ctx, plugin: Plugin, tab: usize, f: &Value, icon: &str) -> Vec<
         }
         "text" if kind.get("secret").and_then(Value::as_bool) != Some(true) => {
             let now = c.owner(plugin.id).and_then(|o| o.text(key)).filter(|t| !t.is_empty());
-            vec![Row::info(key).tab(tab).label(label).value(now.as_deref().unwrap_or("Not set"))]
+            vec![Row::info(key).tab(tab).icon(icon).label(label).value(now.as_deref().unwrap_or("Not set"))]
         }
         "note" => vec![Row::note(label, tab)],
         "action" => vec![action_row(plugin, tab, f, icon)],
@@ -182,7 +182,7 @@ fn picker(c: &Ctx, plugin: Plugin, tab: usize, f: &Value, field: Field) -> Vec<R
     for r in &list {
         let id = text(r, "id").to_string();
         let at = now.iter().position(|n| *n == id);
-        let mut row = Row::link(&format!("{key}:{id}")).tab(tab).label(text(r, "label")).chevron(false).selected(at.is_some()).admin();
+        let mut row = Row::link(&format!("{key}:{id}")).tab(tab).icon(field.icon).label(text(r, "label")).chevron(false).selected(at.is_some()).admin();
         if many {
             row = row.value(&at.map(|i| (i + 1).to_string()).unwrap_or_default());
         }

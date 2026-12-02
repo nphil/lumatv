@@ -1,9 +1,11 @@
 {
   "profile": [
     "wallpaper", "material", "materialThreshold", "dark", "light", "accent", "tint", "saturation", "depth",
+    "palette", "wallpaperPalette", "cardGlass", "glassStrength",
     "type", "clock", "weather.days", "news", "wallpaperMotion",
     "tiles.icons", "tiles.plates", "apps", "quickPanel.tiles", "quickPanel.offered",
-    "remote.quickAccess", "remote.buttons", "motion.reduced", "search",
+    "remote.quickAccess", "remote.buttons", "motion.reduced", "motion.transitions", "search",
+    "screensaver.style", "screensaver.art", "screensaver.glance",
     "layout", "overlays.classes"
   ],
   "shared": ["wallpaperMotion.source", "wallpaperMotion.glass"]
