@@ -604,7 +604,7 @@ fn picks_no_longer_take_a_size_or_a_place_and_a_person_arranges_their_own_card()
     std::fs::create_dir_all(r.ctx.paths.data_dir.join("profiles").join("nitin")).unwrap();
     r.ctx.hub.set("profiles", json!({"active": "nitin"}));
     let doc = r.onhome.arrange_at(1_000_000);
-    assert_eq!((doc["sizes"].clone(), doc["hidden"].clone()), (json!({}), json!([])));
+    assert_eq!((doc["profile"].clone(), doc["sizes"].clone(), doc["hidden"].clone()), (json!("nitin"), json!({}), json!([])));
     r.ctx.hub.set("profiles", json!({"active": "isabel"}));
     let doc = r.onhome.arrange_at(2_000_000);
     assert_eq!((doc["sizes"].clone(), doc["hidden"].clone()), (json!({"light.strip": "wide"}), json!(["switch.fan"])));

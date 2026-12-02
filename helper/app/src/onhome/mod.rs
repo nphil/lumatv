@@ -27,8 +27,8 @@
 //!
 //! Topic `onhome`: `{state, words, detail, at, tiles, shared, controllable, paused, picked, revision}`; a tile is `{id, name, area, group,
 //! words, tone, icon, available, can, verbs, sensitive, ctl, why?, changed}`, `changed` being Unix seconds of the last state change that is
-//! not a number (null when none is known). Topic `onhome_arrange`: `{rev, view, pins: {view: [id]}, hidden: [id], sizes: {id: size},
-//! order: [id]}` of the active profile, replaced when the profile switches; `order` holds every camera and shown thing, best first, and is
+//! not a number (null when none is known). Topic `onhome_arrange`: `{profile, rev, view, pins: {view: [id]}, hidden: [id], sizes: {id: size},
+//! order: [id]}` of the active profile (`profile` is its id, empty before the profiles are up, so a switch shows in the document), replaced when the profile switches; `order` holds every camera and shown thing, best first, and is
 //! republished when it differs at most once a minute. A card is a Home Assistant entity id or a camera's id (topic `cameras`, which gives
 //! each camera its `room`). `tests/fixtures/onhome-r2.json` holds all three documents for every kind; a test fails when it and the code differ.
 //!
@@ -659,7 +659,11 @@ impl OnHome {
             sm.order = fresh;
             sm.order_ms = now_ms;
         }
-        sm.arrangement.doc(&sm.order)
+        let mut doc = sm.arrangement.doc(&sm.order);
+        if let Some(map) = doc.as_object_mut() {
+            map.insert("profile".into(), json!(sm.profile));
+        }
+        doc
     }
 
     /// Sets topic `onhome_arrange`; a document that did not change raises no event.
