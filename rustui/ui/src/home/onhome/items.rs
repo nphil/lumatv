@@ -370,6 +370,11 @@ pub fn of_hidden(n: usize) -> Item {
     }
 }
 
+/// The stand-in item of a room button's pop-up (`id` is the pop-up's, `name` the button's).
+pub fn of_room(id: &str, name: &str) -> Item {
+    Item { id: id.into(), name: name.into(), icon: "house".into(), ..of_hidden(0) }
+}
+
 /// The items of the card, in the base order: every camera of the topic, then the tiles as the helper lists them.
 pub fn of_topics(onhome: &Value, cameras: &Value) -> Vec<Item> {
     let tiles: Vec<Item> = onhome.get("tiles").and_then(Value::as_array).into_iter().flatten().filter_map(of_tile).collect();

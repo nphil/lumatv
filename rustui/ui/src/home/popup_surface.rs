@@ -90,7 +90,7 @@ fn lines_of(m: &super::onhome::layout::Metrics, spec: &Spec, lay: &Layout) -> Ve
                 out.push(said(rel(Frame::new(f.x, f.y + ((f.h - m.label) / 2.0).round(), f.w, m.label)), TypeRole::Label, Some(Weight::SemiBold), Align::Centre, if *danger { Ink::Danger } else { Ink::Main }, label));
             }
             Row::Bar { buttons, choice, .. } => {
-                for (b, f) in buttons.iter().zip(&at.parts) {
+                for (b, f) in buttons.iter().zip(&at.parts).filter(|(b, _)| !b.label.is_empty()) {
                     out.push(said(rel(Frame::new(f.x, f.bottom() - m.caption - (f.h * 0.14).round(), f.w, m.caption)), TypeRole::Caption, None, Align::Centre, Ink::Main, &b.label));
                 }
                 if let (Some(c), Some(f)) = (choice, ex.first())

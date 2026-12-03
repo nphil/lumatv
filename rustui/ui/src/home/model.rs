@@ -144,13 +144,14 @@ struct PopupData {
     tile: Value,
     foot: Option<super::onhome::popup::Foot>,
     hidden: Vec<super::onhome::smart::Hidden>,
+    room: Option<super::onhome::popup::RoomCtx>,
     twelve: bool,
     metrics: super::onhome::layout::Metrics,
 }
 
 impl PopupData {
     fn ctx(&self) -> super::onhome::popup::Ctx<'_> {
-        super::onhome::popup::Ctx { item: &self.item, tile: &self.tile, foot: self.foot.as_ref(), hidden: &self.hidden, twelve: self.twelve, m: self.metrics }
+        super::onhome::popup::Ctx { item: &self.item, tile: &self.tile, foot: self.foot.as_ref(), hidden: &self.hidden, room: self.room.as_ref(), twelve: self.twelve, m: self.metrics }
     }
 }
 
@@ -259,6 +260,8 @@ pub struct Home {
     onhome_arrange: Value,
     /// What the last refused control said, and until when the card shows it.
     onhome_said: Option<(String, u64)>,
+    /// The room whose name the entry sheet is asking for, and the card widget it is of.
+    room_naming: Option<(String, String)>,
     /// The pop-up of a smart-home card, while it is open, and the card it belongs to.
     pub popup: Option<super::onhome::popup::Popup>,
     popup_wid: String,
@@ -436,6 +439,7 @@ impl Home {
             onhome: Value::Null,
             onhome_arrange: Value::Null,
             onhome_said: None,
+            room_naming: None,
             popup: None,
             popup_wid: String::new(),
             pointer_at: (0.0, 0.0),
@@ -2537,6 +2541,9 @@ impl Home {
     /// What the pop-up of the item `id` is made from, as Smart and the topic have it now.
     fn popup_data_of(&self, wid: &str, id: &str) -> Option<PopupData> {
         let smart = self.smart_of(wid)?;
+        if let Some(room) = super::onhome::popup::room_popup(smart, id) {
+            return Some(PopupData { item: super::onhome::items::of_room(id, ""), tile: Value::Null, foot: None, hidden: Vec::new(), room: Some(room), twelve: false, metrics: self.onhome_metrics });
+        }
         let item = smart.item(id)?.clone();
         let tile = self.onhome_tiles().into_iter().find(|t| t.get("id").and_then(Value::as_str) == Some(id)).unwrap_or(Value::Null);
         let needs_tile = !matches!(item.kind, super::onhome::items::Kind::Camera | super::onhome::items::Kind::Hidden);
@@ -2546,6 +2553,7 @@ impl Home {
         Some(PopupData {
             foot: super::onhome::popup::foot_of(smart, id),
             hidden: if item.kind == super::onhome::items::Kind::Hidden { smart.hidden_list() } else { Vec::new() },
+            room: None,
             twelve: self.theme.pointer("/clock/twelveHour").and_then(Value::as_bool) != Some(false),
             metrics: self.onhome_metrics,
             item,
@@ -2634,6 +2642,7 @@ impl Home {
         use super::onhome::popup::Next;
         let (wid, now) = (self.popup_wid.clone(), self.now);
         let index = self.popup_data().and_then(|d| d.foot).map_or(0, |f| f.index);
+        let room = self.popup.as_ref().and_then(|p| p.id.strip_prefix(super::onhome::smart::ROOM_POPUP)).unwrap_or_default().to_owned();
         let card = |me: &mut Self, f: &dyn Fn(&mut Smart) -> SmartOut, out: &mut Vec<Effect>| {
             let done = me.smart_mut(&wid).map_or(SmartOut::Nothing, f);
             me.smart_out(&wid, done, out);
@@ -2664,6 +2673,31 @@ impl Home {
                 self.close_layer();
                 if let Some(s) = self.smart_mut(&wid) {
                     s.begin_move(index);
+                }
+            }
+            Next::RoomMove => {
+                self.close_layer();
+                if let Some(s) = self.smart_mut(&wid) {
+                    s.begin_room_move(&room);
+                }
+            }
+            Next::RoomHide => {
+                self.close_layer();
+                card(self, &|s| s.hide_room(&room, now), out);
+            }
+            Next::RoomRename => {
+                let shown = self.smart_of(&wid).map(|s| s.room_label(&room).to_owned()).unwrap_or_default();
+                self.close_layer();
+                self.room_naming = Some((wid.clone(), room.clone()));
+                self.search.configure(&self.theme, self.text_scale);
+                self.search.open_entry("Name for this room", &shown, now);
+                self.open_layer(Layer::Search, SCOPE_SEARCH);
+                self.search.register(&mut self.focus);
+            }
+            Next::ShowRoom(r) => {
+                card(self, &|s| s.show_room(&r, now), out);
+                if self.smart_of(&wid).is_some_and(|s| !s.has_plus()) {
+                    self.close_layer();
                 }
             }
             Next::Show(id) => {
@@ -3447,6 +3481,7 @@ impl Home {
             SearchOut::Close => {
                 self.search.unregister(&mut self.focus);
                 self.close_layer();
+                self.room_naming = None;
                 if let Some(s) = &mut self.dash_sheet {
                     s.naming = None;
                 }
@@ -3472,6 +3507,14 @@ impl Home {
             SearchOut::Entered(text) => {
                 self.search.unregister(&mut self.focus);
                 self.close_layer();
+                if let Some((wid, room)) = self.room_naming.take() {
+                    let now = self.now;
+                    let done = self.smart_mut(&wid).map(|s| s.rename_room(&room, &text, now));
+                    if let Some(done) = done {
+                        self.smart_out(&wid, done, out);
+                    }
+                    return;
+                }
                 if self.dash_sheet.as_ref().is_some_and(|s| s.naming.is_some()) {
                     self.dash_named(&text, out);
                     return;
@@ -5046,6 +5089,39 @@ mod tests {
         let out = h.update(&Input::Tick, at + 800);
         h.update(&Input::Key { name: "ok".into(), down: false, repeat: false }, at + 850);
         out
+    }
+
+    fn arranged(out: &[Effect]) -> Vec<Value> {
+        out.iter().filter_map(|e| match e {
+            Effect::Request { method, path, body, .. } if method == "POST" && path == "/v1/onhome/arrange" => body.clone(),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn a_room_button_opens_its_pop_up_and_rename_asks_for_the_name_and_posts_it_and_hide_posts_the_room() {
+        let mut tiles = owner(&["light.master_bedroom_corner_light", "fan.living_room_vent_fan"]);
+        tiles[0]["area"] = json!("Bedroom");
+        tiles[1]["area"] = json!("Living room");
+        let mut h = smart_home(tiles);
+        into_smart_card(&mut h);
+        press(&mut h, "up", 2100);
+        press(&mut h, "right", 2200);
+        press(&mut h, "menu", 2300);
+        assert_eq!(h.layer, Layer::OnHome, "Menu on a room button opens its pop-up");
+        press(&mut h, "right", 2400);
+        press(&mut h, "ok", 2500);
+        assert_eq!(h.layer, Layer::Search, "Rename asks for the name");
+        let mut out = Vec::new();
+        h.search_out(SearchOut::Entered("Sleep".into()), &mut out);
+        assert_eq!(arranged(&out), [json!({"room_name": "Bedroom", "to": "Sleep"})]);
+        assert_eq!(h.smart_of("smart").unwrap().room_labels(), ["All", "Sleep", "Living room"]);
+        press(&mut h, "menu", 2700);
+        press(&mut h, "right", 2800);
+        press(&mut h, "right", 2900);
+        let out = press(&mut h, "ok", 3000);
+        assert_eq!(arranged(&out).len(), 1, "Hide posts the room");
+        assert!(h.layer == Layer::None && h.smart_of("smart").unwrap().has_plus());
     }
 
     #[test]

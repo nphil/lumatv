@@ -77,6 +77,32 @@ pub enum Out {
     Arrange(Value),
 }
 
+/// The id of the pop-up of a room's button: this and the room's name ("All" too).
+pub const ROOM_POPUP: &str = "room:";
+/// The id of the pop-up the "+" opens: the rooms that are not in the row.
+pub const ROOMS_HIDDEN: &str = "rooms:hidden";
+
+/// What a room's pop-up offers, and what it says in its header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomFoot {
+    /// The room as Home Assistant names it ("All" for the view of every card).
+    pub room: String,
+    /// The name the row shows.
+    pub name: String,
+    /// How many cards it has (not counting what the profile hid).
+    pub cards: usize,
+    pub can_move: bool,
+    pub can_rename: bool,
+    pub can_hide: bool,
+}
+
+/// A room that is not in the row: what the list under the "+" shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HiddenRoom {
+    pub room: String,
+    pub name: String,
+}
+
 /// A read-out of a card the pointer is on, in the coordinates of the screen.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Control {
@@ -119,9 +145,13 @@ pub struct Smart {
     items: Vec<Item>,
     arr: Arrangement,
     rooms: Vec<String>,
+    /// The rooms the profile took out of the row ("All" too), the ones the "+" lists.
+    hidden_rooms: Vec<String>,
     view: String,
     /// The focus is on the room row.
     room_focus: bool,
+    /// ... and on its "+", the end of it.
+    plus_focus: bool,
     /// The room pills' places in the card's space, as the card drew them (it publishes them after each sync), and the pill the pointer is on.
     pills: std::cell::RefCell<Vec<Frame>>,
     hover_room: Option<usize>,
@@ -172,8 +202,10 @@ impl Smart {
             items: Vec::new(),
             arr: Arrangement::new(),
             rooms: Vec::new(),
+            hidden_rooms: Vec::new(),
             view: ALL.to_owned(),
             room_focus: false,
+            plus_focus: false,
             pills: std::cell::RefCell::new(Vec::new()),
             hover_room: None,
             hover_ctl: None,
@@ -229,6 +261,48 @@ impl Smart {
     /// The rooms of the row: "All" and then the rooms; none where there is no row.
     pub fn rooms(&self) -> &[String] {
         &self.rooms
+    }
+
+    /// The names the buttons of the row show: the person's, else Home Assistant's.
+    pub fn room_labels(&self) -> Vec<String> {
+        self.rooms.iter().map(|r| self.room_label(r).to_owned()).collect()
+    }
+
+    /// The name a room is shown by.
+    pub fn room_label<'a>(&'a self, room: &'a str) -> &'a str {
+        self.arr.room_label(room)
+    }
+
+    /// Whether the row ends in the "+" (something is out of it).
+    pub fn has_plus(&self) -> bool {
+        !self.rooms.is_empty() && !self.hidden_rooms.is_empty()
+    }
+
+    /// Whether the focus is on the "+".
+    pub fn plus_focused(&self) -> bool {
+        self.room_focused() && self.plus_focus && self.has_plus()
+    }
+
+    /// The rooms under the "+", "All" first when it is one.
+    pub fn hidden_rooms(&self) -> Vec<HiddenRoom> {
+        self.hidden_rooms.iter().map(|r| HiddenRoom { room: r.clone(), name: if r == ALL { ALL.to_owned() } else { self.room_label(r).to_owned() } }).collect()
+    }
+
+    /// What the pop-up of the button `room` offers.
+    pub fn room_foot(&self, room: &str) -> Option<RoomFoot> {
+        if !self.rooms.iter().any(|r| r == room) {
+            return None;
+        }
+        let cards = self.cards();
+        let all = room == ALL;
+        Some(RoomFoot {
+            room: room.to_owned(),
+            name: if all { ALL.to_owned() } else { self.room_label(room).to_owned() },
+            cards: cards.iter().filter(|c| !self.arr.is_hidden(c.id) && (all || c.room == room)).count(),
+            can_move: !all && self.rooms.iter().filter(|r| *r != ALL).count() > 1,
+            can_rename: !all,
+            can_hide: self.arr.can_hide_room(room, &cards),
+        })
     }
 
     /// The view that is shown: "All" or a room of the row.
@@ -387,6 +461,10 @@ impl Smart {
         self.all = all;
         let cards = cards_of(&self.all);
         self.rooms = self.arr.rooms(&cards);
+        self.hidden_rooms = self.arr.hidden_rooms(&cards);
+        if self.hidden_rooms.is_empty() {
+            self.plus_focus = false;
+        }
         self.view = self.arr.view(&self.rooms);
         let ids = self.arr.visible(&cards, &self.view);
         let hidden = self.arr.hidden_of(&cards).len();
@@ -414,8 +492,8 @@ impl Smart {
     }
 
     /// The words of the card at `index` as its cell has them: the room as a caption in All, the name, the state.
-    fn words_of<'a>(&self, item: &'a Item, name: &'a str) -> Words<'a> {
-        Words { caption: (self.view == ALL && !item.area.is_empty()).then_some(item.area.as_str()), name, state: &item.words }
+    fn words_of<'a>(&'a self, item: &'a Item, name: &'a str) -> Words<'a> {
+        Words { caption: (self.view == ALL && !item.area.is_empty()).then(|| self.room_label(&item.area)), name, state: &item.words }
     }
 
     /// The surface measured the words (`measure`): rows are made as high as the cards in them need and the read-outs have their places. Whether
@@ -520,6 +598,11 @@ impl Smart {
     pub fn click_room(&mut self, i: usize, now: u64) -> Out {
         self.entered = true;
         self.room_focus = true;
+        self.plus_focus = false;
+        if i == self.rooms.len() && self.has_plus() {
+            self.plus_focus = true;
+            return Out::Popup(ROOMS_HIDDEN.to_owned());
+        }
         if self.room_index() == Some(i) || i >= self.rooms.len() { Out::Nothing } else { self.set_room(i, now) }
     }
 
@@ -560,6 +643,7 @@ impl Smart {
         // nothing is still pressed and no menu is still open from a visit that was cut short (a sheet over it, the layout changed)
         self.pressed = None;
         self.arr.cancel_move();
+        self.arr.cancel_room_move();
         self.entered = true;
         self.room_focus = false;
         if self.focused().is_none() {
@@ -575,6 +659,7 @@ impl Smart {
         self.pressed = None;
         self.drag = None;
         self.arr.cancel_move();
+        self.arr.cancel_room_move();
         self.entered = false;
         self.room_focus = false;
         self.release();
@@ -608,6 +693,7 @@ impl Smart {
             }
             None if dir == Dir::Up && !self.rooms.is_empty() => {
                 self.room_focus = true;
+                self.plus_focus = false;
                 true
             }
             None => false,
@@ -647,11 +733,22 @@ impl Smart {
 
     /// OK held as long as a hold is: the pop-up of the item in front, whatever it is.
     pub fn hold(&mut self) -> Out {
+        if self.room_focused() && self.pressed.is_none() {
+            return self.room_menu();
+        }
         let Some((id, _)) = self.pressed.take() else { return Out::Nothing };
         match self.item(&id) {
             // a thing the TV may not control has nothing for a pop-up to show: the held OK says why, as the short one does
             Some(item) if item.press == Press::Refused => Out::Said(item.why.clone()),
             Some(item) => Out::Popup(item.id.clone()),
+            None => Out::Nothing,
+        }
+    }
+
+    /// The pop-up of the room button in front: none on the "+", which has no menu of its own, and none for a room that is gone.
+    fn room_menu(&self) -> Out {
+        match self.room_index().filter(|_| !self.plus_focused()).and_then(|i| self.rooms.get(i)) {
+            Some(room) => Out::Popup(format!("{ROOM_POPUP}{room}")),
             None => Out::Nothing,
         }
     }
@@ -894,6 +991,79 @@ impl Smart {
         Out::Nothing
     }
 
+    /// The room button `room` is lifted (from its pop-up). The focus is on the row.
+    pub fn begin_room_move(&mut self, room: &str) -> bool {
+        self.pressed = None;
+        let cards = cards_of(&self.all);
+        if !self.arr.begin_room_move(room, &cards) {
+            return false;
+        }
+        self.entered = true;
+        self.room_focus = true;
+        self.plus_focus = false;
+        self.rebuild();
+        true
+    }
+
+    /// The room button leaves the row (its cards stay in All).
+    pub fn hide_room(&mut self, room: &str, now: u64) -> Out {
+        let cards = cards_of(&self.all);
+        let Some(body) = self.arr.hide_room(room, &cards, now) else { return Out::Nothing };
+        self.rebuild();
+        Out::Arrange(body)
+    }
+
+    /// A room under the "+" is in the row again, where it was.
+    pub fn show_room(&mut self, room: &str, now: u64) -> Out {
+        let body = self.arr.show_room(room, now);
+        self.rebuild();
+        Out::Arrange(body)
+    }
+
+    /// The room is shown by `to` on this TV for this profile; empty goes back to Home Assistant's name.
+    pub fn rename_room(&mut self, room: &str, to: &str, now: u64) -> Out {
+        let Some(body) = self.arr.rename_room(room, to, now) else { return Out::Nothing };
+        self.rebuild();
+        Out::Arrange(body)
+    }
+
+    /// A key while a room is lifted: Left and Right take it one place along the row, OK puts it down, Back puts the order back as it was.
+    fn room_move_key(&mut self, name: &str, now: u64) -> Out {
+        let from = self.arr.moving_room().and_then(|m| self.rooms.iter().position(|r| r == m)).and_then(|i| self.moving_room_place(i));
+        let to = match name {
+            "left" => from.and_then(|f| f.checked_sub(1)),
+            "right" => from.map(|f| f + 1),
+            "ok" => {
+                let body = self.arr.drop_room_move(now);
+                self.rebuild();
+                return body.map_or(Out::Nothing, Out::Arrange);
+            }
+            "back" | "menu" => {
+                self.arr.cancel_room_move();
+                self.rebuild();
+                return Out::Nothing;
+            }
+            _ => None,
+        };
+        if let Some(to) = to {
+            self.move_room_onto(to);
+        }
+        Out::Nothing
+    }
+
+    /// The place of the lifted room among the rooms of the row, not counting "All".
+    fn moving_room_place(&self, row_index: usize) -> Option<usize> {
+        row_index.checked_sub(self.rooms.iter().take_while(|r| *r == ALL).count())
+    }
+
+    fn move_room_onto(&mut self, place: usize) -> bool {
+        let moved = self.arr.move_room_to(place);
+        if moved {
+            self.rebuild();
+        }
+        moved
+    }
+
     /// The card is put down, or put back: the cards stand where the arrangement says.
     fn moved_on(&mut self) {
         let keep = self.focus.clone();
@@ -1047,11 +1217,15 @@ impl Smart {
 
     /// A card is lifted to be moved.
     pub fn is_moving(&self) -> bool {
-        self.arr.moving().is_some()
+        self.arr.moving().is_some() || self.arr.moving_room().is_some()
     }
 
     /// With the pointer a lifted card is dragged: where it is, the pinned card under it makes way (the others part around it).
     pub fn drag_over(&mut self, x: f32, y: f32) -> bool {
+        if self.arr.moving_room().is_some() {
+            let place = self.room_at(x, y).filter(|i| *i < self.rooms.len()).and_then(|i| self.moving_room_place(i));
+            return place.is_some_and(|p| self.move_room_onto(p));
+        }
         let Some(from) = self.focused().filter(|_| self.arr.moving().is_some()) else { return false };
         match self.hit(x, y).filter(|to| *to != from && *to < self.pinned()) {
             Some(to) => self.move_onto(to),
@@ -1061,6 +1235,9 @@ impl Smart {
 
     /// The lifted card is let go (the pointer): put down where it is. The body for the arrangement, if it moved.
     pub fn drop_lifted(&mut self, now: u64) -> Out {
+        if self.arr.moving_room().is_some() {
+            return self.room_move_key("ok", now);
+        }
         if self.arr.moving().is_none() {
             return Out::Nothing;
         }
@@ -1069,6 +1246,9 @@ impl Smart {
 
     /// A key while the card is entered. `None` when it is not one the card has, which leaves the card.
     pub fn key(&mut self, name: &str, now: u64) -> Option<Out> {
+        if self.arr.moving_room().is_some() {
+            return Some(self.room_move_key(name, now));
+        }
         if self.arr.moving().is_some() {
             return Some(self.move_key(name, now));
         }
@@ -1080,9 +1260,21 @@ impl Smart {
         }
         if self.room_focus {
             return match name {
+                "left" if self.plus_focus => {
+                    self.plus_focus = false;
+                    Some(Out::Nothing)
+                }
+                "right" if self.has_plus() && !self.plus_focus && self.room_index() == Some(self.rooms.len() - 1) => {
+                    self.plus_focus = true;
+                    Some(Out::Nothing)
+                }
+                "right" if self.plus_focus => Some(Out::Nothing),
+                "ok" if self.plus_focused() => Some(Out::Popup(ROOMS_HIDDEN.to_owned())),
+                "menu" => Some(self.room_menu()),
                 "left" => Some(self.step_room(-1, now)),
                 "right" => Some(self.step_room(1, now)),
                 "down" | "ok" => {
+                    self.plus_focus = false;
                     self.room_focus = false;
                     if self.focused().is_none() {
                         self.focus = self.items.first().map(|i| i.id.clone());
@@ -1105,6 +1297,7 @@ impl Smart {
             // Back from a card puts the focus on the room row; on the row it leaves
             "back" if !self.rooms.is_empty() => {
                 self.room_focus = true;
+                self.plus_focus = false;
                 Some(Out::Nothing)
             }
             "back" => None,
@@ -1590,5 +1783,110 @@ mod tests {
         assert!(s.control_at(x, y).is_some());
         assert!(s.begin_move(0));
         assert!(s.control_at(x, y).is_none());
+    }
+
+    fn rooms_card(extra: Value) -> Smart {
+        let tiles = json!([in_room(lamp("light.k1", false), "Kitchen"), in_room(lamp("light.b1", false), "Bedroom"), in_room(lamp("light.h1", false), "Hall")]);
+        tall(tiles, Value::Null, arrangement(extra))
+    }
+
+    fn on_row(s: &mut Smart) {
+        s.enter();
+        s.key("up", 0);
+        assert!(s.room_focused());
+    }
+
+    #[test]
+    fn a_held_ok_or_the_menu_key_on_a_room_opens_its_pop_up_and_all_offers_only_hide() {
+        let mut s = rooms_card(json!({}));
+        on_row(&mut s);
+        assert_eq!(s.hold(), Out::Popup("room:All".into()));
+        let foot = s.room_foot("All").unwrap();
+        assert_eq!((foot.can_move, foot.can_rename, foot.can_hide, foot.cards), (false, false, true, 3));
+        s.key("right", 1);
+        assert_eq!(s.key("menu", 2), Some(Out::Popup("room:Bedroom".into())));
+        let foot = s.room_foot("Bedroom").unwrap();
+        assert_eq!((foot.can_move, foot.can_rename, foot.can_hide, foot.cards), (true, true, true, 1));
+        assert_eq!(s.room_foot("Attic"), None);
+    }
+
+    #[test]
+    fn hide_takes_the_button_out_keeps_its_cards_in_all_and_the_plus_lists_it() {
+        let mut s = rooms_card(json!({"view": "Bedroom"}));
+        assert!(!s.has_plus());
+        assert_eq!(s.hide_room("Bedroom", 1), Out::Arrange(json!({"room_hide": "Bedroom", "order": ["Bedroom", "Hall", "Kitchen"]})));
+        assert_eq!(s.rooms(), ["All", "Hall", "Kitchen"]);
+        assert!(s.view() == "All" && s.has_plus());
+        assert_eq!(ids(&s).len(), 3, "its card still shows in All");
+        assert_eq!(s.hidden_rooms(), [HiddenRoom { room: "Bedroom".into(), name: "Bedroom".into() }]);
+        on_row(&mut s);
+        s.key("right", 2);
+        s.key("right", 3);
+        assert!(!s.plus_focused(), "the plus is after the last room");
+        assert_eq!(s.key("right", 4), Some(Out::Nothing));
+        assert!(s.plus_focused());
+        assert_eq!(s.key("ok", 5), Some(Out::Popup(ROOMS_HIDDEN.into())));
+        assert_eq!(s.key("menu", 6), Some(Out::Nothing), "the plus has no menu of its own");
+        assert_eq!(s.key("left", 7), Some(Out::Nothing));
+        assert!(!s.plus_focused() && s.view() == "Kitchen");
+        assert_eq!(s.show_room("Bedroom", 8), Out::Arrange(json!({"room_show": "Bedroom"})));
+        assert!(!s.has_plus());
+        assert_eq!(s.rooms(), ["All", "Bedroom", "Hall", "Kitchen"]);
+    }
+
+    #[test]
+    fn a_click_on_the_plus_opens_the_hidden_rooms() {
+        let mut s = rooms_card(json!({"rooms": {"order": [], "hidden": ["Hall"], "names": {}}}));
+        let n = s.rooms().len();
+        assert_eq!(s.click_room(n, 0), Out::Popup(ROOMS_HIDDEN.into()));
+        assert!(s.plus_focused());
+        assert_eq!(s.click_room(1, 1), Out::Arrange(json!({"view": "Bedroom"})));
+        assert!(!s.plus_focused());
+    }
+
+    #[test]
+    fn the_last_button_cannot_be_hidden_and_with_all_hidden_the_widget_opens_on_the_first_room() {
+        let mut s = rooms_card(json!({"rooms": {"order": [], "hidden": ["All", "Hall", "Kitchen"], "names": {}}}));
+        assert_eq!(s.rooms(), ["Bedroom"]);
+        assert_eq!(s.view(), "Bedroom");
+        assert!(!s.room_foot("Bedroom").unwrap().can_hide);
+        assert_eq!(s.hide_room("Bedroom", 0), Out::Nothing);
+        assert_eq!(s.hidden_rooms().iter().map(|h| h.room.as_str()).collect::<Vec<_>>(), ["All", "Hall", "Kitchen"]);
+        let mut open = rooms_card(json!({"rooms": {"order": [], "hidden": ["All"], "names": {}}}));
+        assert_eq!(open.view(), "Bedroom");
+        assert_eq!(open.show_room("All", 0), Out::Arrange(json!({"room_show": "All"})));
+        assert_eq!(open.rooms()[0], "All");
+    }
+
+    #[test]
+    fn a_renamed_room_is_shown_by_its_name_on_the_button_and_as_the_caption_in_all() {
+        let mut s = rooms_card(json!({}));
+        assert_eq!(s.rename_room("Kitchen", "Cooking", 0), Out::Arrange(json!({"room_name": "Kitchen", "to": "Cooking"})));
+        assert_eq!(s.rooms(), ["All", "Bedroom", "Hall", "Kitchen"]);
+        assert_eq!(s.room_labels(), ["All", "Bedroom", "Hall", "Cooking"]);
+        let kitchen = s.items().iter().find(|i| i.id == "light.k1").unwrap().clone();
+        assert_eq!(s.words_of(&kitchen, "Lamp").caption, Some("Cooking"));
+        assert_eq!(s.rename_room(ALL, "Everything", 1), Out::Nothing);
+        assert_eq!(s.rename_room("Kitchen", "", 2), Out::Arrange(json!({"room_name": "Kitchen", "to": ""})));
+        assert_eq!(s.room_labels()[3], "Kitchen");
+    }
+
+    #[test]
+    fn a_lifted_room_is_carried_along_the_row_and_dropped_or_put_back() {
+        let mut s = rooms_card(json!({"view": "Bedroom"}));
+        assert!(!s.begin_room_move(ALL));
+        assert!(s.begin_room_move("Bedroom"));
+        assert!(s.is_moving() && s.room_focused());
+        assert_eq!(s.key("left", 1), Some(Out::Nothing), "it is first among the rooms: it holds");
+        assert_eq!(s.key("right", 2), Some(Out::Nothing));
+        assert_eq!(s.rooms(), ["All", "Hall", "Bedroom", "Kitchen"]);
+        assert_eq!(s.view(), "Bedroom", "the room stays the one in front");
+        assert_eq!(s.key("ok", 3), Some(Out::Arrange(json!({"room_place": "Bedroom", "at": 1, "order": ["Bedroom", "Hall", "Kitchen"]}))));
+        assert!(!s.is_moving());
+        assert!(s.begin_room_move("Bedroom"));
+        s.key("right", 4);
+        assert_eq!(s.key("back", 5), Some(Out::Nothing));
+        assert_eq!(s.rooms(), ["All", "Hall", "Bedroom", "Kitchen"], "Back puts the order back");
+        assert!(s.begin_room_move("Hall") && s.drop_lifted(6) == Out::Nothing, "dropped where it was: nothing to say");
     }
 }

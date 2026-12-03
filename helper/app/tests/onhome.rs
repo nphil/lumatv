@@ -596,6 +596,8 @@ fn picks_no_longer_take_a_size_or_a_place_and_a_person_arranges_their_own_card()
     assert_eq!(doc["sizes"], json!({"light.strip": "wide"}));
     r.onhome.arrange(&json!({"pin": "light.desk", "view": "All"})).unwrap();
     r.onhome.arrange(&json!({"hide": "switch.fan"})).unwrap();
+    r.onhome.arrange(&json!({"room_name": "Kitchen", "to": "Cooking"})).unwrap();
+    r.onhome.arrange(&json!({"room_hide": "All"})).unwrap();
     assert!(r.onhome.arrange(&json!({"pin": "light.nothing", "view": "All"})).is_err());
     assert!(r.onhome.arrange(&json!({"size": "light.strip", "to": "huge"})).is_err());
     assert_eq!(lumatv_helper::onhome::Picks::load(&r.ctx.paths.data_dir).list, None, "the owner's list is untouched");
@@ -605,9 +607,11 @@ fn picks_no_longer_take_a_size_or_a_place_and_a_person_arranges_their_own_card()
     r.ctx.hub.set("profiles", json!({"active": "nitin"}));
     let doc = r.onhome.arrange_at(1_000_000);
     assert_eq!((doc["profile"].clone(), doc["sizes"].clone(), doc["hidden"].clone()), (json!("nitin"), json!({}), json!([])));
+    assert_eq!(doc["rooms"], json!({"order": [], "hidden": [], "names": {}}), "rooms are each person's too");
     r.ctx.hub.set("profiles", json!({"active": "isabel"}));
     let doc = r.onhome.arrange_at(2_000_000);
     assert_eq!((doc["sizes"].clone(), doc["hidden"].clone()), (json!({"light.strip": "wide"}), json!(["switch.fan"])));
+    assert_eq!(doc["rooms"], json!({"order": [], "hidden": ["All"], "names": {"Kitchen": "Cooking"}}));
 }
 
 #[test]
@@ -1126,6 +1130,8 @@ fn the_documents_of_the_smart_home_card_are_the_fixture() {
     r.onhome.arrange(&json!({"hide": "media_player.tv"})).unwrap();
     r.onhome.arrange(&json!({"size": "climate.hall", "to": "wide"})).unwrap();
     r.onhome.arrange(&json!({"view": "Kitchen"})).unwrap();
+    r.onhome.arrange(&json!({"room_name": "Kitchen", "to": "Cooking"})).unwrap();
+    r.onhome.arrange(&json!({"room_hide": "Entry", "order": ["Entry", "Hall", "Kitchen"]})).unwrap();
     for _ in 0..3 {
         r.onhome.used_at("switch.coffee", NOW_MS);
     }

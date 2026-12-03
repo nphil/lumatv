@@ -359,7 +359,20 @@
       ]
     },
     "profile": "isabel",
-    "rev": 6,
+    "rev": 8,
+    "rooms": {
+      "hidden": [
+        "Entry"
+      ],
+      "names": {
+        "Kitchen": "Cooking"
+      },
+      "order": [
+        "Entry",
+        "Hall",
+        "Kitchen"
+      ]
+    },
     "sizes": {
       "climate.hall": "wide"
     },

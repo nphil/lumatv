@@ -277,7 +277,7 @@ struct NoteView {
 
 struct RoomRow {
     seg: Segmented,
-    labels: Vec<String>,
+    labels: Vec<Label>,
 }
 
 pub struct Card {
@@ -413,16 +413,21 @@ impl Card {
             return Ok(());
         }
         let kit = &mut *cx.kit;
-        let fresh = self.row.as_ref().is_none_or(|r| r.labels != rooms);
+        // the "+" that lists the hidden rooms ends the row, as quiet as a pill can be: an icon, never chosen
+        let mut labels = Label::words(&v.smart.room_labels());
+        let plus = v.smart.has_plus().then_some(labels.len());
+        if plus.is_some() {
+            labels.push(Label::Icon("plus".into()));
+        }
+        let fresh = self.row.as_ref().is_none_or(|r| r.labels != labels);
         if fresh {
             let kept = cx.engine.flow.kept(cx.lift.id).ok_or_else(|| std::io::Error::other("the card's kept group"))?;
-            let labels = Label::words(rooms);
-            let seg = Segmented::new(kit, Some(kept), (PAD_SIDE, PAD_TOP), Z_ROW, segmented::Spec { labels, ask: Ask::Hug(self.w), role: TypeRole::Label, dimmed: false })?;
-            self.row = Some(RoomRow { seg, labels: rooms.to_vec() });
+            let seg = Segmented::new(kit, Some(kept), (PAD_SIDE, PAD_TOP), Z_ROW, segmented::Spec { labels: labels.clone(), ask: Ask::Hug(self.w), role: TypeRole::Label, dimmed: false })?;
+            self.row = Some(RoomRow { seg, labels });
         }
         let Some(row) = self.row.as_mut() else { return Ok(()) };
         let chosen = v.smart.room_index();
-        let cursor = if v.entered && v.smart.room_focused() { chosen } else { None };
+        let cursor = if v.entered && v.smart.room_focused() { if v.smart.plus_focused() { plus } else { chosen } } else { None };
         row.seg.set(kit, segmented::State { chosen, cursor, hover: v.smart.hovered_room() }, fresh)?;
         Ok(())
     }

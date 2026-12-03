@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 
 /// The view that has every card.
 pub const ALL: &str = "All";
+/// The longest name a person gives a room, in characters (the helper cuts at the same).
+pub const MAX_ROOM_NAME: usize = 40;
 /// How long what the person changed is shown in place of the topic, once asked, if the topic does not say it.
 pub const KEEP_MS: u64 = 5000;
 
@@ -29,8 +31,18 @@ pub struct Doc {
     pub pins: BTreeMap<String, Vec<String>>,
     pub hidden: Vec<String>,
     pub sizes: BTreeMap<String, Size>,
+    pub rooms: RoomSet,
     /// Every card for this profile by the sorted rule, best first.
     pub order: Vec<String>,
+}
+
+/// How the person has the row of rooms: the order they put them in (a room it lacks stands after these, alphabetically), the rooms left out
+/// of the row ("All" may be one), and the names they gave.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RoomSet {
+    pub order: Vec<String>,
+    pub hidden: Vec<String>,
+    pub names: BTreeMap<String, String>,
 }
 
 impl Default for Doc {
@@ -49,13 +61,18 @@ impl Doc {
             pins: v.get("pins").and_then(Value::as_object).map(|o| o.iter().map(|(k, l)| (k.clone(), strings(Some(l)))).collect()).unwrap_or_default(),
             hidden: strings(v.get("hidden")),
             sizes: v.get("sizes").and_then(Value::as_object).map(|o| o.iter().filter_map(|(k, s)| Some((k.clone(), Size::from_id(s.as_str()?)?))).collect()).unwrap_or_default(),
+            rooms: RoomSet {
+                order: strings(v.pointer("/rooms/order")),
+                hidden: strings(v.pointer("/rooms/hidden")),
+                names: v.pointer("/rooms/names").and_then(Value::as_object).map(|o| o.iter().filter_map(|(k, n)| Some((k.clone(), n.as_str()?.to_owned()))).collect()).unwrap_or_default(),
+            },
             order: strings(v.get("order")),
         }
     }
 
     /// Whether what the person chooses (not the helper's own order) is the same.
     fn same_choices(&self, other: &Doc) -> bool {
-        self.view == other.view && self.hidden == other.hidden && self.sizes == other.sizes && self.pins == other.pins
+        self.view == other.view && self.hidden == other.hidden && self.sizes == other.sizes && self.pins == other.pins && self.rooms == other.rooms
     }
 }
 
@@ -75,6 +92,14 @@ struct Moving {
     pins: Vec<String>,
 }
 
+/// A room that is lifted: the order of every room with a card as it was, and as it is now (the hidden ones keep their places in it).
+#[derive(Clone, Debug)]
+struct MovingRoom {
+    room: String,
+    before: Vec<String>,
+    now: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Arrangement {
     topic: Doc,
@@ -83,6 +108,7 @@ pub struct Arrangement {
     /// The sorted order as the cards use it: the topic's, taken up when the widget is not in use.
     order: Vec<String>,
     moving: Option<Moving>,
+    moving_room: Option<MovingRoom>,
 }
 
 impl Arrangement {
@@ -101,6 +127,7 @@ impl Arrangement {
         if doc.profile != self.topic.profile {
             self.local = None;
             self.moving = None;
+            self.moving_room = None;
         }
         if self.local.as_ref().is_some_and(|(l, _)| doc.same_choices(l)) {
             self.local = None;
@@ -142,31 +169,62 @@ impl Arrangement {
     /// The change was refused: the topic's arrangement is shown again.
     pub fn forget_local(&mut self) -> bool {
         self.moving = None;
+        self.moving_room = None;
         self.local.take().is_some()
     }
 
-    fn is_hidden(&self, id: &str) -> bool {
+    pub fn is_hidden(&self, id: &str) -> bool {
         self.current().hidden.iter().any(|h| h == id)
     }
 
     // ---- what is shown
 
-    /// The rooms of the row: "All", then the rooms alphabetically (case ignored). A room is the room of a card that is shown; a thing with no
-    /// room is in All only. Nothing, when no card has a room: there is no row.
-    pub fn rooms(&self, cards: &[Card]) -> Vec<String> {
-        let mut rooms: Vec<&str> = cards.iter().filter(|c| !c.room.is_empty() && !self.is_hidden(c.id)).map(|c| c.room).collect();
-        rooms.sort_by_key(|r| r.to_lowercase());
-        rooms.dedup();
-        if rooms.is_empty() {
-            return Vec::new();
+    /// Every room that has a card shown, in the order the person gave them: the rooms their order names, then the others alphabetically
+    /// (case ignored), so a room that is new stands at the end. Hidden rooms are in it, at their places. A thing with no room is in none.
+    pub fn areas(&self, cards: &[Card]) -> Vec<String> {
+        let mut found: Vec<&str> = cards.iter().filter(|c| !c.room.is_empty() && !self.is_hidden(c.id)).map(|c| c.room).collect();
+        found.sort_by_key(|r| r.to_lowercase());
+        found.dedup();
+        if let Some(m) = &self.moving_room {
+            return m.now.iter().filter(|r| found.contains(&r.as_str())).cloned().collect();
         }
-        std::iter::once(ALL).chain(rooms).map(str::to_owned).collect()
+        let order = &self.current().rooms.order;
+        let mut out: Vec<String> = order.iter().filter(|r| found.contains(&r.as_str())).cloned().collect();
+        out.dedup();
+        out.extend(found.into_iter().filter(|r| !order.iter().any(|o| o == r)).map(str::to_owned));
+        out
     }
 
-    /// The view that is shown: the room last chosen while it is one of `rooms`, else All.
+    fn room_hidden(&self, room: &str) -> bool {
+        self.current().rooms.hidden.iter().any(|h| h == room)
+    }
+
+    /// The buttons of the room row: "All" (unless hidden), then the rooms the person has not hidden, in their order. Nothing, when no card has
+    /// a room: there is no row.
+    pub fn rooms(&self, cards: &[Card]) -> Vec<String> {
+        let areas = self.areas(cards);
+        if areas.is_empty() {
+            return Vec::new();
+        }
+        let all = (!self.room_hidden(ALL)).then(|| ALL.to_owned());
+        all.into_iter().chain(areas.into_iter().filter(|r| !self.room_hidden(r))).collect()
+    }
+
+    /// What the "+" lists: "All" if hidden, then the hidden rooms that have a card, in their order.
+    pub fn hidden_rooms(&self, cards: &[Card]) -> Vec<String> {
+        let all = self.room_hidden(ALL).then(|| ALL.to_owned());
+        all.into_iter().chain(self.areas(cards).into_iter().filter(|r| self.room_hidden(r))).collect()
+    }
+
+    /// The name a room is shown by: the person's, else Home Assistant's.
+    pub fn room_label<'a>(&'a self, room: &'a str) -> &'a str {
+        self.current().rooms.names.get(room).map_or(room, String::as_str)
+    }
+
+    /// The view that is shown: the room last chosen while it is one of `rooms`, else the first of the row (All, unless hidden), else All.
     pub fn view(&self, rooms: &[String]) -> String {
         let chosen = &self.current().view;
-        if rooms.contains(chosen) { chosen.clone() } else { ALL.to_owned() }
+        if rooms.contains(chosen) { chosen.clone() } else { rooms.first().cloned().unwrap_or_else(|| ALL.to_owned()) }
     }
 
     /// The pins of `view`, in order: where a card is lifted, as it is now.
@@ -271,6 +329,101 @@ impl Arrangement {
         self.edit(now, |d| d.view = view.to_owned());
         self.apply_order();
         json!({"view": view})
+    }
+
+    // ---- the row of rooms: each change is shown at once and is the body for the route
+
+    /// Whether `room` can be hidden: it is in the row, and it is not the last button of it.
+    pub fn can_hide_room(&self, room: &str, cards: &[Card]) -> bool {
+        let rooms = self.rooms(cards);
+        rooms.len() > 1 && rooms.iter().any(|r| r == room)
+    }
+
+    /// The room leaves the row; its cards stay in All. The order the person sees is sent with it, so that it returns where it was. None where
+    /// it cannot be hidden.
+    pub fn hide_room(&mut self, room: &str, cards: &[Card], now: u64) -> Option<Value> {
+        if !self.can_hide_room(room, cards) {
+            return None;
+        }
+        if room == ALL {
+            self.edit(now, |d| d.rooms.hidden.push(ALL.to_owned()));
+            return Some(json!({"room_hide": ALL}));
+        }
+        let seen = self.areas(cards);
+        self.edit(now, |d| {
+            d.rooms.order.clone_from(&seen);
+            d.rooms.hidden.push(room.to_owned());
+        });
+        Some(json!({"room_hide": room, "order": seen}))
+    }
+
+    /// The room is in the row again, where it was.
+    pub fn show_room(&mut self, room: &str, now: u64) -> Value {
+        self.edit(now, |d| d.rooms.hidden.retain(|h| h != room));
+        json!({"room_show": room})
+    }
+
+    /// The room is shown by `to`; empty goes back to Home Assistant's name. None for "All", which keeps its name.
+    pub fn rename_room(&mut self, room: &str, to: &str, now: u64) -> Option<Value> {
+        if room == ALL {
+            return None;
+        }
+        let name: String = to.trim().chars().take(MAX_ROOM_NAME).collect::<String>().trim_end().to_owned();
+        self.edit(now, |d| {
+            if name.is_empty() {
+                d.rooms.names.remove(room);
+            } else {
+                d.rooms.names.insert(room.to_owned(), name.clone());
+            }
+        });
+        Some(json!({"room_name": room, "to": name}))
+    }
+
+    /// The room is lifted. Not "All", nor a room that is not in the row.
+    pub fn begin_room_move(&mut self, room: &str, cards: &[Card]) -> bool {
+        self.moving_room = None;
+        let areas = self.areas(cards);
+        if room == ALL || !areas.iter().any(|r| r == room) || self.room_hidden(room) {
+            return false;
+        }
+        self.moving_room = Some(MovingRoom { room: room.to_owned(), before: areas.clone(), now: areas });
+        true
+    }
+
+    /// The room that is lifted.
+    pub fn moving_room(&self) -> Option<&str> {
+        self.moving_room.as_ref().map(|m| m.room.as_str())
+    }
+
+    /// The lifted room takes the place of the shown room at `at` of the row's rooms (not counting "All"); the others make way. Whether it moved.
+    pub fn move_room_to(&mut self, at: usize) -> bool {
+        let hidden = self.current().rooms.hidden.clone();
+        let Some(m) = self.moving_room.as_mut() else { return false };
+        let shown: Vec<&String> = m.now.iter().filter(|r| !hidden.contains(r)).collect();
+        let Some(target) = shown.get(at.min(shown.len().saturating_sub(1))).map(|r| (*r).clone()) else { return false };
+        if target == m.room {
+            return false;
+        }
+        let Some(to) = m.now.iter().position(|r| *r == target) else { return false };
+        m.now.retain(|r| *r != m.room);
+        m.now.insert(to, m.room.clone());
+        true
+    }
+
+    /// The room is put down where it is: the body that says so, none when it is where it was.
+    pub fn drop_room_move(&mut self, now: u64) -> Option<Value> {
+        let m = self.moving_room.take()?;
+        if m.now == m.before {
+            return None;
+        }
+        let at = m.now.iter().position(|r| *r == m.room)?;
+        self.edit(now, |d| d.rooms.order.clone_from(&m.now));
+        Some(json!({"room_place": m.room, "at": at, "order": m.before}))
+    }
+
+    /// Back: the rooms stand as they did before it was lifted.
+    pub fn cancel_room_move(&mut self) {
+        self.moving_room = None;
     }
 
     // ---- Move
@@ -473,5 +626,103 @@ mod tests {
         // put down where it was: nothing to post
         assert!(a.begin_move(ALL, "light.b") && a.move_to(0) && a.move_to(1));
         assert_eq!(a.drop_move(6), None);
+    }
+
+    fn rooms_of(a: &Arrangement) -> Vec<String> {
+        a.rooms(&cards())
+    }
+
+    #[test]
+    fn the_rooms_stand_alphabetically_until_the_person_orders_them_and_a_new_room_joins_the_end() {
+        let a = arr(json!({"rooms": {"order": ["Kitchen", "Entry", "Gone"], "hidden": [], "names": {}}}));
+        assert_eq!(rooms_of(&a), ["All", "Kitchen", "Entry", "Bedroom", "hall"], "their order first (a room that is gone is skipped), then the rooms they have not placed, alphabetically");
+        assert_eq!(arr(json!({})).areas(&cards()), ["Bedroom", "Entry", "hall", "Kitchen"]);
+    }
+
+    #[test]
+    fn a_rename_is_the_name_shown_and_an_empty_one_is_home_assistants_and_all_keeps_its_name() {
+        let mut a = arr(json!({}));
+        assert_eq!(a.room_label("Kitchen"), "Kitchen");
+        assert_eq!(a.rename_room("Kitchen", "  Cooking  ", 0), Some(json!({"room_name": "Kitchen", "to": "Cooking"})));
+        assert_eq!(a.room_label("Kitchen"), "Cooking");
+        assert_eq!(rooms_of(&a), ["All", "Bedroom", "Entry", "hall", "Kitchen"], "the room is still the area; only its label changes");
+        let long = "x".repeat(60);
+        a.rename_room("Entry", &long, 0);
+        assert_eq!(a.room_label("Entry").chars().count(), MAX_ROOM_NAME);
+        assert_eq!(a.rename_room("Kitchen", "", 1), Some(json!({"room_name": "Kitchen", "to": ""})));
+        assert_eq!(a.room_label("Kitchen"), "Kitchen");
+        assert_eq!(a.rename_room(ALL, "Everything", 2), None);
+    }
+
+    #[test]
+    fn a_hidden_room_leaves_the_row_keeps_its_cards_in_all_and_returns_where_it_was() {
+        let mut a = arr(json!({"view": "Kitchen"}));
+        let body = a.hide_room("Entry", &cards(), 0).unwrap();
+        assert_eq!(body, json!({"room_hide": "Entry", "order": ["Bedroom", "Entry", "hall", "Kitchen"]}));
+        assert_eq!(rooms_of(&a), ["All", "Bedroom", "hall", "Kitchen"]);
+        assert_eq!(a.hidden_rooms(&cards()), ["Entry"]);
+        assert!(a.visible(&cards(), ALL).contains(&"273".to_owned()), "its cards still show in All");
+        a.show_room("Entry", 1);
+        assert_eq!(rooms_of(&a), ["All", "Bedroom", "Entry", "hall", "Kitchen"]);
+        assert!(a.hidden_rooms(&cards()).is_empty());
+    }
+
+    #[test]
+    fn all_can_be_hidden_the_widget_opens_on_the_first_room_and_all_returns_to_the_front() {
+        let mut a = arr(json!({"view": "All"}));
+        assert_eq!(a.hide_room(ALL, &cards(), 0), Some(json!({"room_hide": "All"})));
+        assert_eq!(rooms_of(&a), ["Bedroom", "Entry", "hall", "Kitchen"]);
+        assert_eq!(a.view(&rooms_of(&a)), "Bedroom", "All is hidden: the first room in the row");
+        assert_eq!(a.hidden_rooms(&cards()), ["All"]);
+        a.hide_room("Bedroom", &cards(), 1);
+        assert_eq!(a.hidden_rooms(&cards()), ["All", "Bedroom"], "All is listed first");
+        a.show_room(ALL, 2);
+        assert_eq!(rooms_of(&a), ["All", "Entry", "hall", "Kitchen"]);
+        assert_eq!(a.view(&rooms_of(&a)), "All");
+    }
+
+    #[test]
+    fn the_last_button_of_the_row_cannot_be_hidden() {
+        let one = [Card { id: "light.a", room: "Kitchen" }];
+        let mut a = arr(json!({}));
+        assert_eq!(rooms_of_cards(&a, &one), ["All", "Kitchen"]);
+        assert!(a.hide_room(ALL, &one, 0).is_some());
+        assert_eq!(rooms_of_cards(&a, &one), ["Kitchen"]);
+        assert!(!a.can_hide_room("Kitchen", &one) && a.hide_room("Kitchen", &one, 1).is_none(), "one button is left: the widget keeps a view");
+        let mut b = arr(json!({}));
+        assert!(b.hide_room("Kitchen", &one, 0).is_some());
+        assert!(!b.can_hide_room(ALL, &one), "All is the last when the only room is hidden");
+    }
+
+    fn rooms_of_cards(a: &Arrangement, cards: &[Card]) -> Vec<String> {
+        a.rooms(cards)
+    }
+
+    #[test]
+    fn a_room_is_lifted_moved_among_the_shown_rooms_and_put_down_or_back_as_it_was() {
+        let mut a = arr(json!({"rooms": {"order": [], "hidden": ["Entry"], "names": {}}}));
+        assert!(!a.begin_room_move(ALL, &cards()), "All cannot be moved");
+        assert!(!a.begin_room_move("Entry", &cards()), "nor a room that is hidden");
+        assert!(a.begin_room_move("Bedroom", &cards()));
+        assert!(a.move_room_to(2) && !a.move_room_to(2));
+        assert_eq!(rooms_of(&a), ["All", "hall", "Kitchen", "Bedroom"], "the others make way");
+        assert_eq!(a.areas(&cards()), ["Entry", "hall", "Kitchen", "Bedroom"], "the hidden room keeps its place");
+        let body = a.drop_room_move(5).unwrap();
+        assert_eq!(body, json!({"room_place": "Bedroom", "at": 3, "order": ["Bedroom", "Entry", "hall", "Kitchen"]}));
+        assert_eq!(rooms_of(&a), ["All", "hall", "Kitchen", "Bedroom"]);
+        assert!(a.begin_room_move("Kitchen", &cards()) && a.move_room_to(0));
+        a.cancel_room_move();
+        assert_eq!(rooms_of(&a), ["All", "hall", "Kitchen", "Bedroom"], "Back puts the order back");
+        assert!(a.begin_room_move("Kitchen", &cards()) && a.move_room_to(0) && a.move_room_to(1));
+        assert_eq!(a.drop_room_move(6), None, "put down where it was: nothing to post");
+    }
+
+    #[test]
+    fn each_profile_has_its_own_rooms() {
+        let mut a = arr(json!({"rooms": {"order": ["Kitchen"], "hidden": ["All"], "names": {"Kitchen": "Cooking"}}}));
+        assert!(a.begin_room_move("Entry", &cards()));
+        a.set_topic(&topic(json!({"rev": 2, "profile": "isabel"})), false);
+        assert!(a.moving_room().is_none());
+        assert_eq!((rooms_of(&a), a.room_label("Kitchen")), (["All", "Bedroom", "Entry", "hall", "Kitchen"].map(String::from).to_vec(), "Kitchen"));
     }
 }

@@ -21,6 +21,10 @@ pub const MAX_PINS: usize = 64;
 pub const MAX_HIDDEN: usize = 64;
 /// The most cards a person sizes.
 pub const MAX_SIZED: usize = 64;
+/// The most rooms that keep an order, a name or a place under "+".
+pub const MAX_ROOMS: usize = 64;
+/// The longest name a person gives a room, in characters.
+pub const MAX_ROOM_NAME: usize = 40;
 /// The longest an id is (Home Assistant's own limit is 255; the TV's is `tile::domain_of`'s).
 const MAX_ID: usize = 128;
 /// The biggest file read back: every list at its cap with the longest ids is about 280 KB, a real one a few KB.
@@ -37,11 +41,63 @@ pub struct Arrangement {
     pub pins: BTreeMap<String, Vec<String>>,
     pub hidden: Vec<String>,
     pub sizes: BTreeMap<String, String>,
+    pub rooms: Rooms,
+}
+
+/// How this person has the row of rooms: the order, the rooms left out of it, and the names they gave. A room is the Home Assistant area's
+/// name (or a camera's room); "All" is never in `order` or `names`, and is the only view that can be in `hidden` without being a room.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Rooms {
+    /// The rooms in the order the person put them; one not in it stands after these, alphabetically.
+    pub order: Vec<String>,
+    pub hidden: Vec<String>,
+    pub names: BTreeMap<String, String>,
+}
+
+impl Rooms {
+    fn stored(&self) -> Value {
+        json!({"order": self.order, "hidden": self.hidden, "names": self.names})
+    }
+
+    fn load(doc: &Value) -> Self {
+        let room_list = |v: &Value, all: bool| -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            for r in v.as_array().into_iter().flatten().filter_map(Value::as_str) {
+                if view_ok(r) && (all || r != ALL) && !out.iter().any(|o| o == r) && out.len() < MAX_ROOMS {
+                    out.push(r.to_owned());
+                }
+            }
+            out
+        };
+        let names = doc["names"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(room, n)| Some((room, name_of(n.as_str()?)?)))
+            .filter(|(room, _)| view_ok(room) && *room != ALL)
+            .take(MAX_ROOMS)
+            .map(|(room, n)| (room.clone(), n))
+            .collect();
+        Self { order: room_list(&doc["order"], false), hidden: room_list(&doc["hidden"], true), names }
+    }
+
+    /// The order the person sees now (`seen`, every room with a card, hidden ones in their places) becomes the stored order, the rooms it
+    /// does not name keeping theirs after it: a place is then a place among what is on the screen.
+    fn adopt(&mut self, seen: &[String]) {
+        let rest: Vec<String> = self.order.iter().filter(|r| !seen.contains(r)).cloned().collect();
+        self.order = seen.iter().cloned().chain(rest).collect();
+    }
+}
+
+/// A name as kept: trimmed, cut to [`MAX_ROOM_NAME`] characters; none for one that is empty or has a control character.
+fn name_of(text: &str) -> Option<String> {
+    let t = text.trim();
+    (!t.is_empty() && !t.chars().any(char::is_control)).then(|| t.chars().take(MAX_ROOM_NAME).collect::<String>().trim_end().to_owned())
 }
 
 impl Default for Arrangement {
     fn default() -> Self {
-        Self { rev: 0, view: ALL.to_owned(), pins: BTreeMap::new(), hidden: Vec::new(), sizes: BTreeMap::new() }
+        Self { rev: 0, view: ALL.to_owned(), pins: BTreeMap::new(), hidden: Vec::new(), sizes: BTreeMap::new(), rooms: Rooms::default() }
     }
 }
 
@@ -61,6 +117,42 @@ fn clean(list: &Value, cap: usize) -> Vec<String> {
         }
     }
     out
+}
+
+/// A room's name as the body gives it; `all` lets "All" through (it can be hidden, never moved or renamed).
+fn room_of(text: &str, all: bool) -> Result<String, String> {
+    if !view_ok(text) {
+        return Err(format!("a room is a name of at most {MAX_VIEW_NAME} characters"));
+    }
+    if text == ALL && !all {
+        return Err("All stays first and keeps its name".into());
+    }
+    Ok(text.to_owned())
+}
+
+/// Takes the order the screen shows (`order` of the body, when it has one) into `rooms`.
+fn adopt_seen(rooms: &mut Rooms, order: Option<&Value>) -> Result<(), String> {
+    let Some(order) = order else { return Ok(()) };
+    let list = order.as_array().ok_or("order is a list of rooms")?;
+    if list.len() > MAX_ROOMS {
+        return Err(format!("at most {MAX_ROOMS} rooms keep a place"));
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for r in list {
+        let room = room_of(r.as_str().ok_or("order is a list of rooms")?, false)?;
+        if !seen.contains(&room) {
+            seen.push(room);
+        }
+    }
+    rooms.adopt(&seen);
+    Ok(())
+}
+
+/// Whether `next` is a change of `rooms`; it takes its place if so.
+fn set_rooms(rooms: &mut Rooms, next: Rooms) -> bool {
+    let changed = *rooms != next;
+    *rooms = next;
+    changed
 }
 
 impl Arrangement {
@@ -92,6 +184,7 @@ impl Arrangement {
             pins,
             hidden: clean(&doc["hidden"], MAX_HIDDEN),
             sizes,
+            rooms: Rooms::load(&doc["rooms"]),
         }
     }
 
@@ -109,7 +202,7 @@ impl Arrangement {
     }
 
     fn stored(&self) -> Value {
-        json!({"rev": self.rev, "view": self.view, "pins": self.pins, "hidden": self.hidden, "sizes": self.sizes})
+        json!({"rev": self.rev, "view": self.view, "pins": self.pins, "hidden": self.hidden, "sizes": self.sizes, "rooms": self.rooms.stored()})
     }
 
     /// The topic's document: what is stored and the sorted order of the cards.
@@ -125,10 +218,10 @@ impl Arrangement {
     /// changed anything: a change to what already is changes nothing, and the revision stays.
     pub fn apply(&mut self, body: &Value, known: &dyn Fn(&str) -> bool) -> Result<bool, String> {
         let fields = body.as_object().ok_or("the body is not a JSON object")?;
-        let ops: Vec<&str> = ["pin", "unpin", "place", "hide", "show", "size"].into_iter().filter(|k| fields.contains_key(*k)).collect();
+        let ops: Vec<&str> = ["pin", "unpin", "place", "hide", "show", "size", "room_place", "room_hide", "room_show", "room_name"].into_iter().filter(|k| fields.contains_key(*k)).collect();
         let op = match ops.as_slice() {
             [] if fields.contains_key("view") => "view",
-            [] => return Err("say pin, unpin, place, hide, show, size or view".into()),
+            [] => return Err("say pin, unpin, place, hide, show, size, room_place, room_hide, room_show, room_name or view".into()),
             [one] => one,
             _ => return Err("one change per call".into()),
         };
@@ -136,6 +229,9 @@ impl Arrangement {
             "pin" | "unpin" => &[op, "view"],
             "place" => &["place", "view", "at"],
             "size" => &["size", "to"],
+            "room_place" => &["room_place", "at", "order"],
+            "room_hide" => &["room_hide", "order"],
+            "room_name" => &["room_name", "to"],
             "view" => &["view"],
             _ => &[op],
         };
@@ -216,6 +312,57 @@ impl Arrangement {
                 }
                 self.hidden.retain(|h| h != id);
                 hidden
+            }
+            "room_place" => {
+                let room = room_of(text("room_place")?, false)?;
+                let at = fields.get("at").and_then(Value::as_u64).ok_or("room_place needs the position it goes to")? as usize;
+                let mut next = self.rooms.clone();
+                adopt_seen(&mut next, fields.get("order"))?;
+                next.order.retain(|r| *r != room);
+                let to = at.min(next.order.len());
+                next.order.insert(to, room);
+                if next.order.len() > MAX_ROOMS {
+                    return Err(format!("at most {MAX_ROOMS} rooms keep a place"));
+                }
+                set_rooms(&mut self.rooms, next)
+            }
+            "room_hide" => {
+                let room = room_of(text("room_hide")?, true)?;
+                let mut next = self.rooms.clone();
+                adopt_seen(&mut next, fields.get("order"))?;
+                if !next.hidden.contains(&room) {
+                    if next.hidden.len() >= MAX_ROOMS {
+                        return Err(format!("at most {MAX_ROOMS} rooms are hidden"));
+                    }
+                    next.hidden.push(room);
+                }
+                set_rooms(&mut self.rooms, next)
+            }
+            "room_show" => {
+                let room = room_of(text("room_show")?, true)?;
+                let mut next = self.rooms.clone();
+                next.hidden.retain(|r| *r != room);
+                set_rooms(&mut self.rooms, next)
+            }
+            "room_name" => {
+                let room = room_of(text("room_name")?, false)?;
+                let to = fields.get("to").and_then(Value::as_str).ok_or("a name is text, empty for the room's own")?;
+                if to.chars().any(char::is_control) {
+                    return Err("a name has no control characters".into());
+                }
+                let mut next = self.rooms.clone();
+                match name_of(to) {
+                    Some(n) => {
+                        if next.names.len() >= MAX_ROOMS && !next.names.contains_key(&room) {
+                            return Err(format!("at most {MAX_ROOMS} rooms are named"));
+                        }
+                        next.names.insert(room, n);
+                    }
+                    None => {
+                        next.names.remove(&room);
+                    }
+                }
+                set_rooms(&mut self.rooms, next)
             }
             _ => {
                 let id = text("size")?;
@@ -364,6 +511,85 @@ mod tests {
         assert!(serde_json::to_vec(&a.stored()).unwrap().len() as u64 <= FILE_MAX, "a full arrangement fits the biggest file read");
         std::fs::write(&file, vec![b' '; FILE_MAX as usize + 1]).unwrap();
         assert_eq!(Arrangement::load(&file), Arrangement::default(), "a file past the cap is not read");
+    }
+
+    #[test]
+    fn a_room_is_placed_among_the_rooms_on_the_screen_and_all_stays_first_and_keeps_its_name() {
+        let mut a = Arrangement::default();
+        let seen = json!(["Bedroom", "Hall", "Kitchen"]);
+        assert_eq!(apply(&mut a, json!({"room_place": "Kitchen", "at": 0, "order": seen})), Ok(true));
+        assert_eq!(a.rooms.order, ["Kitchen", "Bedroom", "Hall"], "the alphabetical order the person saw is kept but for the room that moved");
+        assert_eq!(apply(&mut a, json!({"room_place": "Kitchen", "at": 99})), Ok(true), "past the end is the end");
+        assert_eq!(a.rooms.order, ["Bedroom", "Hall", "Kitchen"]);
+        assert_eq!(apply(&mut a, json!({"room_place": "Kitchen", "at": 2})), Ok(false), "a place it is at changes nothing");
+        let before = a.clone();
+        for body in [
+            json!({"room_place": "All", "at": 1}),
+            json!({"room_name": "All", "to": "Everything"}),
+            json!({"room_place": "Hall", "at": 0, "order": ["All", "Hall"]}),
+            json!({"room_place": "Hall"}),
+            json!({"room_place": "Hall", "at": 0, "to": "x"}),
+            json!({"room_hide": "Hall", "at": 0}),
+            json!({"room_show": "Hall", "order": []}),
+            json!({"room_name": "Hall"}),
+            json!({"room_name": "Hall", "to": "a\nb"}),
+            json!({"room_place": "", "at": 0}),
+        ] {
+            assert!(apply(&mut a, body.clone()).is_err(), "{body}");
+        }
+        assert_eq!(a, before);
+    }
+
+    #[test]
+    fn all_can_be_hidden_and_a_hidden_room_keeps_its_place_until_it_is_shown() {
+        let mut a = Arrangement::default();
+        assert_eq!(apply(&mut a, json!({"room_hide": "Hall", "order": ["Bedroom", "Hall", "Kitchen"]})), Ok(true));
+        assert_eq!(apply(&mut a, json!({"room_hide": "All"})), Ok(true));
+        assert_eq!(apply(&mut a, json!({"room_hide": "Hall"})), Ok(false));
+        assert_eq!((a.rooms.hidden.as_slice(), a.rooms.order.as_slice()), (["Hall".to_owned(), "All".to_owned()].as_slice(), ["Bedroom".to_owned(), "Hall".to_owned(), "Kitchen".to_owned()].as_slice()));
+        assert_eq!(apply(&mut a, json!({"room_show": "All"})), Ok(true));
+        assert_eq!(apply(&mut a, json!({"room_show": "All"})), Ok(false));
+        assert_eq!(apply(&mut a, json!({"room_show": "Hall"})), Ok(true));
+        assert_eq!(a.rooms, Rooms { order: vec!["Bedroom".into(), "Hall".into(), "Kitchen".into()], ..Rooms::default() });
+        assert_eq!(a.rev, 4);
+    }
+
+    #[test]
+    fn a_name_is_trimmed_cut_at_forty_characters_and_an_empty_one_goes_back_to_the_areas() {
+        let mut a = Arrangement::default();
+        assert_eq!(apply(&mut a, json!({"room_name": "Kitchen", "to": "  Cooking  "})), Ok(true));
+        assert_eq!(a.rooms.names["Kitchen"], "Cooking");
+        assert_eq!(apply(&mut a, json!({"room_name": "Kitchen", "to": "Cooking"})), Ok(false));
+        assert_eq!(apply(&mut a, json!({"room_name": "Hall", "to": "x".repeat(60)})), Ok(true));
+        assert_eq!(a.rooms.names["Hall"].chars().count(), MAX_ROOM_NAME);
+        assert_eq!(apply(&mut a, json!({"room_name": "Kitchen", "to": ""})), Ok(true));
+        assert_eq!(apply(&mut a, json!({"room_name": "Hall", "to": "   "})), Ok(true));
+        assert!(a.rooms.names.is_empty(), "an empty name is the area's own");
+    }
+
+    #[test]
+    fn the_room_lists_are_capped_in_a_call_and_in_a_file_and_the_rooms_come_back_from_the_file() {
+        let mut a = Arrangement::default();
+        let many: Vec<String> = (0..MAX_ROOMS).map(|i| format!("room{i}")).collect();
+        for r in &many {
+            apply(&mut a, json!({"room_hide": r})).unwrap();
+            apply(&mut a, json!({"room_name": r, "to": "n"})).unwrap();
+        }
+        assert!(apply(&mut a, json!({"room_hide": "one more"})).is_err());
+        assert!(apply(&mut a, json!({"room_name": "one more", "to": "n"})).is_err());
+        assert!(apply(&mut a, json!({"room_place": "one more", "at": 0, "order": many})).is_err(), "a place past the cap is refused");
+        assert_eq!(apply(&mut a, json!({"room_place": "room0", "at": 3, "order": many})), Ok(true));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("onhome.json");
+        a.save(&file).unwrap();
+        assert_eq!(Arrangement::load(&file), a);
+        let wide = json!({"rooms": {"order": (0..200).map(|i| format!("r{i}")).chain(["All".to_owned()]).collect::<Vec<_>>(),
+                                    "hidden": (0..200).map(|i| format!("r{i}")).collect::<Vec<_>>(),
+                                    "names": (0..200).map(|i| (format!("r{i}"), json!("n"))).collect::<Map<_, _>>()}});
+        std::fs::write(&file, wide.to_string()).unwrap();
+        let b = Arrangement::load(&file);
+        assert_eq!((b.rooms.order.len(), b.rooms.hidden.len(), b.rooms.names.len()), (MAX_ROOMS, MAX_ROOMS, MAX_ROOMS));
+        assert!(serde_json::to_vec(&a.stored()).unwrap().len() as u64 <= FILE_MAX);
     }
 
     #[test]

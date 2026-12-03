@@ -2,12 +2,13 @@
 //! on it does, as a control to send. The bodies underneath are the pure sheets of this folder; this is the glue that makes rows of them and turns
 //! the scaffold's asks back into their calls. The footer (pin, move, hide, the card's size) is the same for every kind of card.
 
+use super::arrange::ALL;
 use super::chart::{self};
 use super::colour::{self, ColourSheet, Mode, Preset, Row as CRow};
 use super::items::{Item, Kind, camera_of};
 use super::layout::{Metrics, Size};
 use super::sensor::{Doc, Load, RANGES, SensorSheet};
-use super::smart::{Hidden, Smart};
+use super::smart::{Hidden, HiddenRoom, ROOM_POPUP, ROOMS_HIDDEN, RoomFoot, Smart};
 use super::thermostat::{Row as TRow, ThermostatSheet};
 use super::{Act, Done, Kind as RowKind, Sheet, num_text, rows_of};
 use crate::home::clock;
@@ -30,6 +31,13 @@ pub struct Foot {
     pub size: Size,
 }
 
+/// What a pop-up of the room row is made from: a room button's, or the "+"'s list of the rooms out of the row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoomCtx {
+    Menu(RoomFoot),
+    Hidden(Vec<HiddenRoom>),
+}
+
 /// What the pop-up is made from, as the model has it now.
 pub struct Ctx<'a> {
     pub item: &'a Item,
@@ -37,6 +45,8 @@ pub struct Ctx<'a> {
     pub tile: &'a Value,
     pub foot: Option<&'a Foot>,
     pub hidden: &'a [Hidden],
+    /// Set for the pop-ups of the room row, whose `item` is only a stand-in.
+    pub room: Option<&'a RoomCtx>,
     pub twelve: bool,
     /// The type and spacing at the person's text size, which the pop-up's layout is made for.
     pub m: Metrics,
@@ -60,6 +70,13 @@ pub enum Next {
     Size(Size),
     /// A hidden card shows again.
     Show(String),
+    /// The pop-up goes and the room button is lifted.
+    RoomMove,
+    /// The pop-up goes and the name of the room is asked for.
+    RoomRename,
+    RoomHide,
+    /// A room under the "+" is in the row again.
+    ShowRoom(String),
     /// The camera's whole view.
     Full(String),
 }
@@ -72,6 +89,8 @@ enum Body {
     History(SensorSheet),
     Camera(String),
     Hidden,
+    RoomMenu,
+    RoomsHidden,
 }
 
 #[derive(Clone, Debug)]
@@ -102,6 +121,28 @@ fn foot_acts(foot: &Foot) -> Vec<Foot3> {
     v
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoomAct {
+    Move,
+    Rename,
+    Hide,
+}
+
+impl RoomAct {
+    fn glyph(self) -> &'static str {
+        match self {
+            RoomAct::Move => "move",
+            RoomAct::Rename => "pencil",
+            RoomAct::Hide => "eye-off",
+        }
+    }
+}
+
+/// The buttons of a room's pop-up, in order: what its button may do ("All" can only be hidden, and the last button left cannot be).
+fn room_acts(foot: &RoomFoot) -> Vec<RoomAct> {
+    [(foot.can_move, RoomAct::Move), (foot.can_rename, RoomAct::Rename), (foot.can_hide, RoomAct::Hide)].into_iter().filter_map(|(on, a)| on.then_some(a)).collect()
+}
+
 fn size_icon(size: Size) -> &'static str {
     match size {
         Size::Small => "square",
@@ -130,11 +171,21 @@ pub fn foot_of(smart: &Smart, id: &str) -> Option<Foot> {
     (item.kind != Kind::Hidden).then(|| Foot { index, pinned: smart.is_pinned(item), sizes: smart.sizes_of(index).to_vec(), size: smart.size_in_grid(index).unwrap_or_else(|| item.face().default_size()) })
 }
 
+/// What the pop-up `id` of a room button (or of the "+") is made from: none for any other pop-up, and for a room that is gone.
+pub fn room_popup(smart: &Smart, id: &str) -> Option<RoomCtx> {
+    if id == ROOMS_HIDDEN {
+        return Some(RoomCtx::Hidden(smart.hidden_rooms()));
+    }
+    smart.room_foot(id.strip_prefix(ROOM_POPUP)?).map(RoomCtx::Menu)
+}
+
 /// What the pop-up of this item is made of.
 pub fn open(ctx: &Ctx, asking: bool) -> Popup {
     let item = ctx.item;
     let available = ctx.tile.get("available").and_then(Value::as_bool) != Some(false);
     let body = match item.kind {
+        _ if matches!(ctx.room, Some(RoomCtx::Menu(_))) => Body::RoomMenu,
+        _ if ctx.room.is_some() => Body::RoomsHidden,
         Kind::Camera => Body::Camera(camera_of(&item.id).unwrap_or("").to_owned()),
         Kind::Hidden => Body::Hidden,
         Kind::Sensor | Kind::Binary => Body::History(SensorSheet::new(&item.id)),
@@ -239,6 +290,8 @@ impl Popup {
             Body::History(_) => "history",
             Body::Camera(_) => "camera",
             Body::Hidden => "hidden",
+            Body::RoomMenu => "room",
+            Body::RoomsHidden => "rooms",
         }
     }
 
@@ -288,7 +341,7 @@ impl Popup {
         let mut head = Head { glyph: item.icon.clone(), tint: None, name: item.title(), line: join(&[&item.area, &item.words]), picture: None };
         let mut rows: Vec<Row> = Vec::new();
         let power = rows_of(ctx.tile).iter().any(|r| r.id == "power");
-        if power && !matches!(self.body, Body::Hidden) {
+        if power && !matches!(self.body, Body::Hidden | Body::RoomMenu | Body::RoomsHidden) {
             rows.push(Row::Power { id: "power".into(), on: item.on });
         }
         match &self.body {
@@ -308,17 +361,43 @@ impl Popup {
                     rows.push(Row::List { id: "hidden".into(), items: ctx.hidden.iter().map(|h| (h.name.clone(), h.room.clone())).collect() });
                 }
             }
+            Body::RoomMenu | Body::RoomsHidden => self.rooms(ctx, &mut head, &mut rows),
         }
         if !item.why.is_empty() && !rows.iter().any(|r| r.focusable() && !matches!(r, Row::Power { .. })) {
             rows.push(Row::Note(item.why.clone()));
         }
         if !self.asking()
-            && !matches!(self.body, Body::Hidden)
+            && !matches!(self.body, Body::Hidden | Body::RoomMenu | Body::RoomsHidden)
             && let Some(foot) = ctx.foot
         {
             rows.push(footer(foot));
         }
         Spec { head, rows, notice }
+    }
+
+    /// The pop-up of a room button (Move, Rename, Hide as icons only) and the one the "+" opens.
+    fn rooms(&self, ctx: &Ctx, head: &mut Head, rows: &mut Vec<Row>) {
+        match ctx.room {
+            Some(RoomCtx::Menu(foot)) => {
+                let n = foot.cards;
+                *head = Head { glyph: if foot.room == ALL { "layout-grid" } else { "house" }.into(), tint: None, name: foot.name.clone(), line: format!("{n} {}", if n == 1 { "card" } else { "cards" }), picture: None };
+                let buttons: Vec<Btn> = room_acts(foot).into_iter().map(|a| Btn { label: String::new(), glyph: a.glyph(), on: false }).collect();
+                if buttons.is_empty() {
+                    rows.push(Row::Note("Nothing to change here".into()));
+                } else {
+                    rows.push(Row::Bar { id: "room".into(), buttons, choice: None, rule: false });
+                }
+            }
+            Some(RoomCtx::Hidden(list)) => {
+                *head = Head { glyph: "eye-off".into(), tint: None, name: "Hidden rooms".into(), line: format!("{} {}", list.len(), if list.len() == 1 { "room" } else { "rooms" }), picture: None };
+                if list.is_empty() {
+                    rows.push(Row::Note("Nothing is hidden".into()));
+                } else {
+                    rows.push(Row::List { id: "rooms".into(), items: list.iter().map(|h| (h.name.clone(), String::new())).collect() });
+                }
+            }
+            None => {}
+        }
     }
 
     fn controls(&self, ctx: &Ctx, sheet: &Sheet, now: u64, head: &mut Head, rows: &mut Vec<Row>) {
@@ -576,6 +655,19 @@ impl Popup {
                 Body::Camera(cam) => Next::Full(cam.clone()),
                 _ => Next::Nothing,
             },
+            Ask::Pick { id, index } if id == "room" => match ctx.room {
+                Some(RoomCtx::Menu(foot)) => match room_acts(foot).get(index) {
+                    Some(RoomAct::Move) => Next::RoomMove,
+                    Some(RoomAct::Rename) => Next::RoomRename,
+                    Some(RoomAct::Hide) => Next::RoomHide,
+                    None => Next::Nothing,
+                },
+                _ => Next::Nothing,
+            },
+            Ask::Pick { id, index } if id == "rooms" => match ctx.room {
+                Some(RoomCtx::Hidden(list)) => list.get(index).map_or(Next::Nothing, |h| Next::ShowRoom(h.room.clone())),
+                _ => Next::Nothing,
+            },
             Ask::Pick { id, index } if id == "hidden" => ctx.hidden.get(index).map_or(Next::Nothing, |h| Next::Show(h.id.clone())),
             ask => self.body_ask(ctx, ask, now),
         }
@@ -708,7 +800,7 @@ impl Popup {
                 }
                 _ => Next::Nothing,
             },
-            Body::Camera(_) | Body::Hidden => Next::Nothing,
+            Body::Camera(_) | Body::Hidden | Body::RoomMenu | Body::RoomsHidden => Next::Nothing,
         }
     }
 
@@ -767,7 +859,7 @@ mod tests {
     }
 
     fn ctx<'a>(item: &'a Item, tile: &'a Value, foot: Option<&'a Foot>) -> Ctx<'a> {
-        Ctx { item, tile, foot, hidden: &[], twelve: true, m: Metrics::nominal(1.0) }
+        Ctx { item, tile, foot, hidden: &[], room: None, twelve: true, m: Metrics::nominal(1.0) }
     }
 
     fn lock() -> Value {
@@ -909,7 +1001,7 @@ mod tests {
         let mut item = item_of(&lock());
         item.kind = Kind::Hidden;
         let hidden = [Hidden { id: "light.a".into(), name: "Lamp".into(), room: "Hall".into() }, Hidden { id: "light.b".into(), name: "Desk".into(), room: "Study".into() }];
-        let c = Ctx { item: &item, tile: &tile, foot: None, hidden: &hidden, twelve: true, m: Metrics::nominal(1.0) };
+        let c = Ctx { item: &item, tile: &tile, foot: None, hidden: &hidden, room: None, twelve: true, m: Metrics::nominal(1.0) };
         let mut p = open(&c, false);
         let spec = p.spec(&c, 0);
         assert_eq!((spec.head.name.as_str(), ids(&spec)), ("Hidden", vec!["hidden".to_owned()]));
@@ -926,5 +1018,62 @@ mod tests {
         assert_eq!(p.spec(&c, 200).notice.as_deref(), Some("Home Assistant did not do that"));
         assert_eq!(p.spec(&c, 100 + NOTICE_MS).notice, None);
         assert_eq!(p.due_at(), Some(100 + NOTICE_MS));
+    }
+
+    fn room_ctx<'a>(item: &'a Item, tile: &'a Value, room: &'a RoomCtx) -> Ctx<'a> {
+        Ctx { item, tile, foot: None, hidden: &[], room: Some(room), twelve: true, m: Metrics::nominal(1.0) }
+    }
+
+    fn room_foot_of(room: &str, cards: usize, can_move: bool, can_hide: bool) -> RoomFoot {
+        RoomFoot { room: room.into(), name: room.into(), cards, can_move, can_rename: can_move, can_hide }
+    }
+
+    fn glyphs(spec: &Spec) -> Vec<(String, String)> {
+        spec.rows.iter().filter_map(|r| if let Row::Bar { buttons, .. } = r { Some(buttons.iter().map(|b| (b.glyph.to_string(), b.label.clone())).collect::<Vec<_>>()) } else { None }).flatten().collect()
+    }
+
+    #[test]
+    fn a_rooms_pop_up_says_its_name_and_cards_and_has_move_rename_and_hide_as_bare_icons() {
+        let tile = Value::Null;
+        let item = item_of(&lock());
+        let room = RoomCtx::Menu(room_foot_of("Kitchen", 4, true, true));
+        let c = room_ctx(&item, &tile, &room);
+        let mut p = open(&c, false);
+        let spec = p.spec(&c, 0);
+        assert_eq!((spec.head.name.as_str(), spec.head.line.as_str()), ("Kitchen", "4 cards"));
+        assert_eq!(glyphs(&spec), [("move", ""), ("pencil", ""), ("eye-off", "")].map(|(g, l)| (g.to_owned(), l.to_owned())), "icons only: no sub-labels");
+        assert_eq!(p.apply(&c, Ask::Pick { id: "room".into(), index: 0 }, 0), Next::RoomMove);
+        assert_eq!(p.apply(&c, Ask::Pick { id: "room".into(), index: 1 }, 0), Next::RoomRename);
+        assert_eq!(p.apply(&c, Ask::Pick { id: "room".into(), index: 2 }, 0), Next::RoomHide);
+    }
+
+    #[test]
+    fn all_offers_hide_only_and_the_last_button_has_no_hide() {
+        let tile = Value::Null;
+        let item = item_of(&lock());
+        let all = RoomCtx::Menu(room_foot_of("All", 1, false, true));
+        let c = room_ctx(&item, &tile, &all);
+        let mut p = open(&c, false);
+        assert_eq!(glyphs(&p.spec(&c, 0)).iter().map(|g| g.0.as_str()).collect::<Vec<_>>(), ["eye-off"]);
+        assert_eq!(p.apply(&c, Ask::Pick { id: "room".into(), index: 0 }, 0), Next::RoomHide);
+        let last = RoomCtx::Menu(room_foot_of("Kitchen", 1, false, false));
+        let c = room_ctx(&item, &tile, &last);
+        let mut p = open(&c, false);
+        let spec = p.spec(&c, 0);
+        assert!(glyphs(&spec).is_empty() && spec.head.line == "1 card");
+        assert_eq!(p.apply(&c, Ask::Pick { id: "room".into(), index: 0 }, 0), Next::Nothing);
+    }
+
+    #[test]
+    fn the_hidden_rooms_list_names_them_and_ok_on_one_brings_it_back() {
+        let tile = Value::Null;
+        let item = item_of(&lock());
+        let list = RoomCtx::Hidden(vec![HiddenRoom { room: "All".into(), name: "All".into() }, HiddenRoom { room: "Hall".into(), name: "Lobby".into() }]);
+        let c = room_ctx(&item, &tile, &list);
+        let mut p = open(&c, false);
+        let spec = p.spec(&c, 0);
+        assert_eq!((spec.head.name.as_str(), spec.head.line.as_str()), ("Hidden rooms", "2 rooms"));
+        assert_eq!(ids(&spec), ["rooms".to_owned()]);
+        assert_eq!(p.apply(&c, Ask::Pick { id: "rooms".into(), index: 1 }, 0), Next::ShowRoom("Hall".into()));
     }
 }

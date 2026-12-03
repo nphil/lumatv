@@ -22,13 +22,13 @@
 //! | `GET /v1/onhome/shared?q=&area=&group=&offset=&limit=` | what Home Assistant shares, for the picker: rows, the groups and areas with their counts |
 //! | `GET /v1/onhome/history?id=&range=` | one sensor's history; an answer is kept 5 minutes (64 at most), so a card and a pop-up ask once |
 //! | `POST /v1/onhome/picks` | the owner's list: `{"show": id}`, `{"hide": id}`, `{"all": true}` (owner only) |
-//! | `POST /v1/onhome/arrange` | the signed-in profile's own arrangement, one change per call: `{"pin": id, "view": v}`, `{"unpin": id, "view": v}`, `{"place": id, "view": v, "at": n}`, `{"hide": id}`, `{"show": id}`, `{"size": id, "to": "small"\|"wide"\|"large"\|null}`, `{"view": v}`; 422 for an unknown id or field, a full list; any profile, with or without the Home Assistant plugin (cameras are cards too) |
+//! | `POST /v1/onhome/arrange` | the signed-in profile's own arrangement, one change per call: `{"pin": id, "view": v}`, `{"unpin": id, "view": v}`, `{"place": id, "view": v, "at": n}`, `{"hide": id}`, `{"show": id}`, `{"size": id, "to": "small"\|"wide"\|"large"\|null}`, `{"view": v}`, and for the row of rooms `{"room_place": room, "at": n}`, `{"room_hide": room}` ("All" too), `{"room_show": room}`, `{"room_name": room, "to": name}` (empty: the area's own; at most 40 characters); `room_place` and `room_hide` may carry `"order": [room]`, the rooms as the screen shows them, which becomes the stored order first; 422 for an unknown id or field, a full list; any profile, with or without the Home Assistant plugin (cameras are cards too) |
 //! | `POST /v1/onhome/act` | `{"id", "verb", "value"?}`: one control of one tile (`tile::plan` says which are possible); a success is a use of the tile for this profile |
 //!
 //! Topic `onhome`: `{state, words, detail, at, tiles, shared, controllable, paused, picked, revision}`; a tile is `{id, name, area, group,
 //! words, tone, icon, available, can, verbs, sensitive, ctl, why?, changed}`, `changed` being Unix seconds of the last state change that is
 //! not a number (null when none is known). Topic `onhome_arrange`: `{profile, rev, view, pins: {view: [id]}, hidden: [id], sizes: {id: size},
-//! order: [id]}` of the active profile (`profile` is its id, empty before the profiles are up, so a switch shows in the document), replaced when the profile switches; `order` holds every camera and shown thing, best first, and is
+//! rooms: {order: [room], hidden: [room], names: {room: name}}, order: [id]}` of the active profile (`profile` is its id, empty before the profiles are up, so a switch shows in the document), replaced when the profile switches; `order` holds every camera and shown thing, best first, and is
 //! republished when it differs at most once a minute. A card is a Home Assistant entity id or a camera's id (topic `cameras`, which gives
 //! each camera its `room`). `tests/fixtures/onhome-r2.json` holds all three documents for every kind; a test fails when it and the code differ.
 //!
@@ -78,7 +78,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/v1/onhome/shared?q=&area=&group=&offset=&limit=", "what Home Assistant shares with the TV, for the picker"),
     ("GET", "/v1/onhome/history?id=&range=", "the history of one shown sensor from Home Assistant's recorder (range 1h, 6h, 24h, 7d or 30d): a curve with its extremes and average, on/off bands, or the recent changes"),
     ("POST", "/v1/onhome/picks", "what Home shows: show, hide or all (the owner's profile only)"),
-    ("POST", "/v1/onhome/arrange", "the signed-in profile's own arrangement of the card, one change per call: pin, unpin, place, hide, show, size or view"),
+    ("POST", "/v1/onhome/arrange", "the signed-in profile's own arrangement of the card, one change per call: pin, unpin, place, hide, show, size, view, or a change of the row of rooms (room_place, room_hide, room_show, room_name)"),
     ("POST", "/v1/onhome/act", "one control of one tile: {id, verb, value?}; 409 says why not in words; a lock only locks here, never unlocks"),
     ("POST", "/v1/onhome/unlock", "unlock one lock: the TV's own shell only ({id, token}: the token is in a file only the shell reads, and the peer must be the loopback)"),
 ];
