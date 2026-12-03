@@ -14,11 +14,12 @@
 //! nobody has asked about for [`TUNE_IDLE_MS`] is closed too, and a pipeline a dead run left is closed at the next start (its id is
 //! on record in `channels-pipeline`). The tuner plugin's stream and these never run together.
 
-use crate::ai::luna::LunaTv;
+use crate::ai::luna::{Held, LunaTv};
 use crate::http::{Request, Response, error_response};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
@@ -69,13 +70,44 @@ const MAX_REFUSALS: usize = 3;
 /// The copy of the list's edits is capped: more channels than any tuner holds are not kept.
 const MAX_ENTRIES: usize = 5000;
 
+/// A call's connection kept up; dropping it ends the connection.
+trait Hold: Send {
+    /// The process that holds the connection, for the record a dead run leaves.
+    fn pid(&self) -> Option<u32>;
+}
+
+impl Hold for Held {
+    fn pid(&self) -> Option<u32> {
+        Some(Held::pid(self))
+    }
+}
+
 trait Platform: Send + Sync {
     fn call(&self, uri: &str, payload: &Value) -> Result<Value, String>;
+    /// A call whose connection stays up until the returned [`Hold`] is dropped.
+    fn open_held(&self, uri: &str, payload: &Value) -> Result<(Value, Box<dyn Hold>), String>;
+    /// Ends the connection a dead run left, by its pid.
+    fn end_left(&self, pid: u32);
 }
 
 impl Platform for LunaTv {
     fn call(&self, uri: &str, payload: &Value) -> Result<Value, String> {
         LunaTv::call(self, uri, payload).map_err(|e| e.to_string())
+    }
+    fn open_held(&self, uri: &str, payload: &Value) -> Result<(Value, Box<dyn Hold>), String> {
+        LunaTv::call_held(self, uri, payload).map(|(v, h)| (v, Box::new(h) as Box<dyn Hold>)).map_err(|e| e.to_string())
+    }
+    fn end_left(&self, pid: u32) {
+        crate::ai::luna::end_held(pid);
+    }
+}
+
+/// What the TV says when its tuner is taken, in words for the person at the page.
+fn plain(error: String) -> String {
+    if error.contains("No resource") {
+        "Close the app that is using the tuner, then try again.".to_owned()
+    } else {
+        error
     }
 }
 
@@ -194,6 +226,8 @@ struct Inner {
     state: Mutex<State>,
     /// Calls that change the list or the tune go one at a time.
     one_at_a_time: Mutex<()>,
+    /// The connection that opened each live pipeline, by id: the TV closes a pipeline when its opener goes.
+    holds: Mutex<HashMap<String, Box<dyn Hold>>>,
 }
 
 pub struct Channels(Arc<Inner>);
@@ -208,6 +242,7 @@ impl Channels {
             spawn: true,
             state: Mutex::new(State::default()),
             one_at_a_time: Mutex::new(()),
+            holds: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -263,7 +298,7 @@ fn ids_of(body: &Value) -> Result<Vec<String>, String> {
 
 impl Inner {
     fn call(&self, uri: &str, payload: Value) -> Result<Value, String> {
-        self.bus.call(uri, &payload)
+        self.bus.call(uri, &payload).map_err(plain)
     }
 
     // ----------------------------------------------------------------------------------------------------------- the list
@@ -424,25 +459,38 @@ impl Inner {
 
     // ----------------------------------------------------------------------------------------------------------- pipelines
 
-    /// Opens the windowless scan pipeline and puts its id on record, after closing the one a run that died left.
+    /// Opens the windowless scan pipeline and keeps the connection that opened it up until [`Inner::close_pipeline`]: the TV closes a
+    /// pipeline when its opener goes. The id and the connection's pid go on record, after ending what a run that died left.
     fn open_pipeline(&self) -> Result<String, String> {
         if let Ok(left) = std::fs::read_to_string(self.pipeline_file()) {
-            self.close_pipeline(left.trim());
+            let mut parts = left.split_whitespace();
+            let id = parts.next().unwrap_or_default();
+            if let Some(pid) = parts.next().and_then(|p| p.parse().ok()) {
+                self.bus.end_left(pid);
+            }
+            self.close_pipeline(id);
         }
-        let reply = self.call(
-            &format!("{BROADCAST}/open"),
-            json!({"options": {"appId": "com.webos.app.channelsetting", "windowId": "", "purpose": "SCAN"}}),
-        )?;
+        let (reply, hold) = self
+            .bus
+            .open_held(&format!("{BROADCAST}/open"), &json!({"options": {"appId": "com.webos.app.channelsetting", "windowId": "", "purpose": "SCAN"}}))
+            .map_err(plain)?;
         let id = reply["broadcastId"].as_str().filter(|i| id_ok(i)).ok_or("the TV gave no tuner to scan with")?.to_owned();
-        let _ = lumatv_feeds::cache::atomic_write(&self.pipeline_file(), id.as_bytes());
+        let record = match hold.pid() {
+            Some(pid) => format!("{id} {pid}"),
+            None => id.clone(),
+        };
+        let _ = lumatv_feeds::cache::atomic_write(&self.pipeline_file(), record.as_bytes());
+        self.holds.lock().insert(id.clone(), hold);
         Ok(id)
     }
 
+    /// Stops and closes the pipeline, then lets go of the connection that opened it.
     fn close_pipeline(&self, id: &str) {
         let both = json!({"broadcastId": id});
         let _ = self.call(&format!("{BROADCAST}/stop"), both.clone());
         let _ = self.call(&format!("{BROADCAST}/close"), both);
-        if std::fs::read_to_string(self.pipeline_file()).is_ok_and(|on| on.trim() == id) {
+        self.holds.lock().remove(id);
+        if std::fs::read_to_string(self.pipeline_file()).is_ok_and(|on| on.split_whitespace().next() == Some(id)) {
             let _ = std::fs::remove_file(self.pipeline_file());
         }
     }
@@ -927,17 +975,53 @@ mod tests {
         scan_started: bool,
         calls: Vec<(String, Value)>,
         open: Vec<String>,
+        opened: usize,
         mode_cable: bool,
         refuse_tune: bool,
     }
 
     struct Bus(Arc<Mutex<Tv>>);
 
+    /// The connection that opened a pipeline: the TV closes the pipeline when it is dropped.
+    struct Opener(Arc<Mutex<Tv>>, String);
+    impl Hold for Opener {
+        fn pid(&self) -> Option<u32> {
+            Some(4242)
+        }
+    }
+    impl Drop for Opener {
+        fn drop(&mut self) {
+            let mut tv = self.0.lock();
+            tv.calls.push(("release".into(), json!({"broadcastId": self.1})));
+            let id = self.1.clone();
+            tv.open.retain(|o| *o != id);
+        }
+    }
+
     impl Platform for Bus {
+        fn open_held(&self, _uri: &str, payload: &Value) -> Result<(Value, Box<dyn Hold>), String> {
+            let mut tv = self.0.lock();
+            tv.calls.push(("open".into(), payload.clone()));
+            tv.opened += 1;
+            let id = format!("0000004c-{}", tv.opened);
+            tv.open.push(id.clone());
+            Ok((json!({"returnValue": true, "broadcastId": id}), Box::new(Opener(self.0.clone(), id))))
+        }
+
+        fn end_left(&self, pid: u32) {
+            self.0.lock().calls.push(("end_left".into(), json!({"pid": pid})));
+        }
+
         fn call(&self, uri: &str, payload: &Value) -> Result<Value, String> {
             let mut tv = self.0.lock();
             let method = uri.rsplit('/').next().unwrap_or("").to_owned();
             tv.calls.push((method.clone(), payload.clone()));
+            // a pipeline whose opener is gone is gone: every call on it is refused
+            if let Some(id) = payload["broadcastId"].as_str()
+                && !tv.open.iter().any(|o| o == id)
+            {
+                return Err(format!("failed: No resource: {id}"));
+            }
             Ok(match method.as_str() {
                 "getChannelList" => {
                     let group = payload["channelGroup"][0].as_str().unwrap_or("All");
@@ -958,11 +1042,6 @@ mod tests {
                     json!({"returnValue": true, "channelGroupList": items})
                 }
                 "getChannelMode" => json!({"returnValue": true, "channelMode": if tv.mode_cable { "Cable" } else { "Terrestrial" }}),
-                "open" => {
-                    let id = format!("0000004c-{}", tv.open.len() + 1);
-                    tv.open.push(id.clone());
-                    json!({"returnValue": true, "broadcastId": id})
-                }
                 "stop" => json!({"returnValue": true}),
                 "close" => {
                     let id = payload["broadcastId"].as_str().unwrap_or("").to_owned();
@@ -1057,6 +1136,7 @@ mod tests {
             spawn: false,
             state: Mutex::new(State::default()),
             one_at_a_time: Mutex::new(()),
+            holds: Mutex::new(HashMap::new()),
         });
         Rig { inner, tv, clock, _dir: dir }
     }
@@ -1126,6 +1206,12 @@ mod tests {
         // the TV answers the start but never says it is scanning and gives no progress
         struct Quiet(Arc<Mutex<Tv>>);
         impl Platform for Quiet {
+            fn open_held(&self, uri: &str, payload: &Value) -> Result<(Value, Box<dyn Hold>), String> {
+                Bus(self.0.clone()).open_held(uri, payload)
+            }
+            fn end_left(&self, pid: u32) {
+                Bus(self.0.clone()).end_left(pid);
+            }
             fn call(&self, uri: &str, payload: &Value) -> Result<Value, String> {
                 match uri.rsplit('/').next().unwrap() {
                     "getAutoScanProgress" => Ok(json!({"returnValue": true, "progress": 0})),
@@ -1142,6 +1228,7 @@ mod tests {
             spawn: false,
             state: Mutex::new(State::default()),
             one_at_a_time: Mutex::new(()),
+            holds: Mutex::new(HashMap::new()),
         });
         inner.begin("full").unwrap();
         inner.run("full");
@@ -1237,9 +1324,75 @@ mod tests {
     fn a_scan_closes_the_pipeline_a_dead_run_left() {
         let r = rig(lineup(), None);
         r.tv.lock().open.push("old-1".into());
-        std::fs::write(r.inner.pipeline_file(), "old-1").unwrap();
+        std::fs::write(r.inner.pipeline_file(), "old-1 777").unwrap();
         let id = r.inner.open_pipeline().unwrap();
-        assert_eq!(r.tv.lock().open, [id]);
+        assert_eq!(r.tv.lock().open, std::slice::from_ref(&id));
+        assert_eq!(calls(&r, "end_left"), [json!({"pid": 777})], "the dead run's connection is ended, not just its pipeline closed");
+        assert_eq!(std::fs::read_to_string(r.inner.pipeline_file()).unwrap(), format!("{id} 4242"));
+    }
+
+    /// The method names of the calls on the pipeline, in the order the TV saw them.
+    fn lifecycle(r: &Rig) -> Vec<String> {
+        const WANTED: [&str; 8] = ["open", "startAutoScan", "setAtscManualTuning", "saveAtscManualTuning", "stopAutoScan", "stop", "close", "release"];
+        r.tv.lock().calls.iter().map(|(m, _)| m.clone()).filter(|m| WANTED.contains(&m.as_str())).collect()
+    }
+
+    #[test]
+    fn every_call_on_a_pipeline_comes_between_its_open_and_its_release() {
+        // the fake TV refuses a call on a pipeline whose opener is gone, as the real one does ("No resource")
+        let full = rig(lineup(), None);
+        full.tv.lock().found_by_scan = vec![("1_7_7_1_0_0_0".into(), "SEVEN".into())];
+        full.inner.begin("full").unwrap();
+        full.inner.run("full");
+        assert_eq!(full.inner.status()["scan"]["phase"], "done");
+        assert_eq!(lifecycle(&full), ["open", "startAutoScan", "stop", "close", "release"]);
+
+        let quick = rig(lineup(), None);
+        quick.inner.begin("quick").unwrap();
+        quick.inner.run("quick");
+        assert_eq!(quick.inner.status()["scan"]["phase"], "done");
+        let order = lifecycle(&quick);
+        assert_eq!((order.first().map(String::as_str), order.iter().filter(|m| *m == "open").count()), (Some("open"), 1));
+        assert_eq!(order[order.len() - 3..], ["stop", "close", "release"]);
+        assert!(order.iter().any(|m| m == "setAtscManualTuning"));
+
+        let tune = rig(lineup(), None);
+        Inner::tune(&tune.inner, &json!({"rf": 7})).unwrap();
+        assert_eq!(lifecycle(&tune), ["open", "setAtscManualTuning"], "the tune keeps its pipeline, and its connection, open");
+        tune.inner.tune_stop();
+        assert_eq!(lifecycle(&tune), ["open", "setAtscManualTuning", "stop", "close", "release"]);
+    }
+
+    #[test]
+    fn a_taken_tuner_is_said_in_plain_words_and_nothing_is_left() {
+        struct Taken(Bus);
+        impl Platform for Taken {
+            fn call(&self, uri: &str, payload: &Value) -> Result<Value, String> {
+                self.0.call(uri, payload)
+            }
+            fn open_held(&self, _: &str, _: &Value) -> Result<(Value, Box<dyn Hold>), String> {
+                Err("failed: No resource: 0000000f-5f80-0d07-b516-4e011b8cb7d7".into())
+            }
+            fn end_left(&self, _: u32) {}
+        }
+        let r = rig(lineup(), None);
+        let inner = Arc::new(Inner {
+            bus: Box::new(Taken(Bus(r.tv.clone()))),
+            clock: Box::new(r.clock.clone()),
+            dir: r.inner.dir.clone(),
+            busy: Box::new(|| None),
+            spawn: false,
+            state: Mutex::new(State::default()),
+            one_at_a_time: Mutex::new(()),
+            holds: Mutex::new(HashMap::new()),
+        });
+        inner.begin("quick").unwrap();
+        inner.run("quick");
+        let scan = inner.status()["scan"].clone();
+        assert_eq!(scan["phase"], "failed");
+        assert_eq!(scan["error"], "Close the app that is using the tuner, then try again.");
+        assert!(Inner::tune(&inner, &json!({"rf": 7})).is_err_and(|e| e.starts_with("Close the app")));
+        assert!(inner.holds.lock().is_empty());
     }
 
     #[test]

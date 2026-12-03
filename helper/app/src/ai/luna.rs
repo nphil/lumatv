@@ -11,7 +11,7 @@ use crate::ai::types::{
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -64,6 +64,45 @@ fn id_shape_ok(id: &str, max: usize) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// A `luna-send` kept running; ending it ends the connection the TV ties its calls' effects to.
+pub(crate) struct Held(std::process::Child);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Held {
+    pub(crate) fn pid(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+/// Ends the `luna-send` of a run that died holding one, when `pid` is still a `luna-send` (it may have been reused).
+pub(crate) fn end_held(pid: u32) {
+    let is_luna_send = std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c.split(|b| *b == 0).next().is_some_and(|argv0| argv0.ends_with(b"luna-send")));
+    if is_luna_send {
+        // SAFETY: kill(2) on a pid just checked to be a luna-send.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    }
+}
+
+/// Fails the call when the TV answered `returnValue: false`, with its own error text.
+fn refusal(value: Value) -> Result<Value, ActionError> {
+    if value.get("returnValue").and_then(Value::as_bool) == Some(false) {
+        let why = value
+            .get("errorText")
+            .and_then(Value::as_str)
+            .map(one_line)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "the TV refused the call".to_owned());
+        return Err(ActionError::new("failed", why));
+    }
+    Ok(value)
 }
 
 /// Text from the TV as one plain line of at most [`MAX_TEXT`] characters.
@@ -199,16 +238,55 @@ impl LunaTv {
         else {
             return Err(ActionError::new("unavailable", "the TV gave no answer"));
         };
-        if value.get("returnValue").and_then(Value::as_bool) == Some(false) {
-            let why = value
-                .get("errorText")
-                .and_then(Value::as_str)
-                .map(one_line)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "the TV refused the call".to_owned());
-            return Err(ActionError::new("failed", why));
+        refusal(value)
+    }
+
+    /// Like [`Self::call`], but the `luna-send` stays up after the answer until the returned [`Held`] is dropped. The TV ties what
+    /// some calls make to the connection that made them: `utp.broadcast/open` closes its pipeline the moment the opener's connection
+    /// ends (the log's SVCMONITOR_CLOSE, 15 ms after a one-shot open), and a pipeline that is gone answers "No resource".
+    pub(crate) fn call_held(&self, uri: &str, payload: &Value) -> Result<(Value, Held), ActionError> {
+        let program =
+            crate::sys::which(&self.program).unwrap_or_else(|| PathBuf::from(&self.program));
+        let body = serde_json::to_string(payload)
+            .map_err(|_| ActionError::new("failed", "the request could not be built"))?;
+        // `-i` keeps listening after the first reply, which is what keeps the connection.
+        let mut child = Command::new(program)
+            .arg("-i")
+            .arg(uri)
+            .arg(body)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| ActionError::new("unavailable", "the TV's luna-send cannot be run"))?;
+        let out = child.stdout.take();
+        let held = Held(child);
+        let Some(out) = out else {
+            return Err(ActionError::new("unavailable", "the TV gave no answer"));
+        };
+        let (tx, rx) = mpsc::channel();
+        let spawned = thread::Builder::new()
+            .name("luna-held".to_owned())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let mut sent = false;
+                for line in BufReader::new(out).lines().map_while(Result::ok) {
+                    if let Ok(value) = serde_json::from_str::<Value>(&line)
+                        && !sent
+                    {
+                        sent = true;
+                        let _ = tx.send(value);
+                    }
+                }
+            });
+        if spawned.is_err() {
+            return Err(ActionError::new("unavailable", "the TV gave no answer"));
         }
-        Ok(value)
+        match rx.recv_timeout(self.timeout) {
+            Ok(value) => refusal(value).map(|v| (v, held)),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(ActionError::new("timeout", "the TV did not answer in time")),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(ActionError::new("unavailable", "the TV gave no answer")),
+        }
     }
 
     /// Every app the TV lists, hidden ones included, from the cache when it is under 30 s old.
