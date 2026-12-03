@@ -15,6 +15,7 @@ pub mod host;
 pub mod kit;
 pub mod lab;
 pub mod panels;
+pub mod schedule;
 pub mod settings;
 pub mod shell;
 pub mod system;
