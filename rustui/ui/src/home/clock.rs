@@ -196,7 +196,14 @@ pub fn weekday_of(year: i32, month: u32, day: u32) -> u32 {
     ((h + 6) % 7) as u32
 }
 
-// ---- the analogue face
+// ---- the faces' pictures, rastered on the CPU into premultiplied pixels
+/// A premultiplied RGBA picture `w` by `h`; every shape is anti-aliased and laid over what is there, so a colour with an alpha is a plate.
+pub struct Pix<'a> {
+    pub px: &'a mut [u8],
+    pub w: u32,
+    pub h: u32,
+}
+
 fn blend(px: &mut [u8], colour: Rgba, a: f32) {
     if a <= 0.0 {
         return;
@@ -218,78 +225,94 @@ fn seg_dist(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
     ((p.0 - cx).powi(2) + (p.1 - cy).powi(2)).sqrt()
 }
 
-/// A round-capped stroke from `a` to `b`, `w` wide, into `pixels` (`side` square, premultiplied).
-pub fn stroke(pixels: &mut [u8], side: u32, a: (f32, f32), b: (f32, f32), w: f32, colour: Rgba) {
-    let r = w / 2.0;
-    let (minx, maxx) = ((a.0.min(b.0) - r - 1.0).floor().max(0.0) as u32, (a.0.max(b.0) + r + 1.0).ceil().min(side as f32) as u32);
-    let (miny, maxy) = ((a.1.min(b.1) - r - 1.0).floor().max(0.0) as u32, (a.1.max(b.1) + r + 1.0).ceil().min(side as f32) as u32);
-    for y in miny..maxy {
-        for x in minx..maxx {
-            let d = seg_dist((x as f32 + 0.5, y as f32 + 0.5), a, b);
-            let cov = (r - d + 0.5).clamp(0.0, 1.0);
-            let i = ((y * side + x) * 4) as usize;
-            blend(&mut pixels[i..i + 4], colour, cov);
+impl Pix<'_> {
+    /// Runs `coverage` over the pixels of the box `x0..x1` by `y0..y1` (clipped to the picture) and lays `colour` over each by its coverage.
+    fn paint(&mut self, (x0, y0, x1, y1): (f32, f32, f32, f32), colour: Rgba, coverage: impl Fn(f32, f32) -> f32) {
+        let (minx, maxx) = (x0.floor().max(0.0) as u32, x1.ceil().min(self.w as f32).max(0.0) as u32);
+        let (miny, maxy) = (y0.floor().max(0.0) as u32, y1.ceil().min(self.h as f32).max(0.0) as u32);
+        for y in miny..maxy {
+            for x in minx..maxx {
+                let cov = coverage(x as f32 + 0.5, y as f32 + 0.5);
+                let i = ((y * self.w + x) * 4) as usize;
+                blend(&mut self.px[i..i + 4], colour, cov);
+            }
         }
     }
-}
 
-/// A disc at `c` of radius `r`.
-pub fn disc(pixels: &mut [u8], side: u32, c: (f32, f32), r: f32, colour: Rgba) {
-    stroke(pixels, side, c, c, 2.0 * r, colour);
-}
+    /// A round-capped stroke from `a` to `b`, `w` wide.
+    pub fn stroke(&mut self, a: (f32, f32), b: (f32, f32), w: f32, colour: Rgba) {
+        let r = w / 2.0;
+        self.paint((a.0.min(b.0) - r - 1.0, a.1.min(b.1) - r - 1.0, a.0.max(b.0) + r + 1.0, a.1.max(b.1) + r + 1.0), colour, |x, y| (r - seg_dist((x, y), a, b) + 0.5).clamp(0.0, 1.0));
+    }
 
-/// A ring at `c`: radius `r`, `w` wide.
-pub fn ring(pixels: &mut [u8], side: u32, c: (f32, f32), r: f32, w: f32, colour: Rgba) {
-    let (minx, maxx) = ((c.0 - r - w).floor().max(0.0) as u32, (c.0 + r + w).ceil().min(side as f32) as u32);
-    let (miny, maxy) = ((c.1 - r - w).floor().max(0.0) as u32, (c.1 + r + w).ceil().min(side as f32) as u32);
-    for y in miny..maxy {
-        for x in minx..maxx {
-            let d = (((x as f32 + 0.5) - c.0).powi(2) + ((y as f32 + 0.5) - c.1).powi(2)).sqrt();
-            let cov = (w / 2.0 - (d - r).abs() + 0.5).clamp(0.0, 1.0);
-            let i = ((y * side + x) * 4) as usize;
-            blend(&mut pixels[i..i + 4], colour, cov);
+    pub fn disc(&mut self, c: (f32, f32), r: f32, colour: Rgba) {
+        self.paint((c.0 - r - 1.0, c.1 - r - 1.0, c.0 + r + 1.0, c.1 + r + 1.0), colour, |x, y| (r - ((x - c.0).powi(2) + (y - c.1).powi(2)).sqrt() + 0.5).clamp(0.0, 1.0));
+    }
+
+    /// A rounded rectangle at `(x, y)`, `w` by `h`.
+    pub fn plate(&mut self, (x, y, w, h): (f32, f32, f32, f32), radius: f32, colour: Rgba) {
+        let r = radius.min(w / 2.0).min(h / 2.0);
+        self.paint((x - 1.0, y - 1.0, x + w + 1.0, y + h + 1.0), colour, |px, py| {
+            let dx = (x + r - px).max(px - (x + w - r)).max(0.0);
+            let dy = (y + r - py).max(py - (y + h - r)).max(0.0);
+            (0.5 - ((dx * dx + dy * dy).sqrt() - r)).clamp(0.0, 1.0)
+        });
+    }
+
+    /// The moon: a disc with a second disc taken out of it, up and to the right.
+    pub fn crescent(&mut self, c: (f32, f32), r: f32, colour: Rgba) {
+        let bite = (c.0 + r * 0.45, c.1 - r * 0.35);
+        let br = r * 0.82;
+        self.paint((c.0 - r - 1.0, c.1 - r - 1.0, c.0 + r + 1.0, c.1 + r + 1.0), colour, |x, y| {
+            let inside = (r - ((x - c.0).powi(2) + (y - c.1).powi(2)).sqrt() + 0.5).clamp(0.0, 1.0);
+            let cut = (br - ((x - bite.0).powi(2) + (y - bite.1).powi(2)).sqrt() + 0.5).clamp(0.0, 1.0);
+            inside * (1.0 - cut)
+        });
+    }
+
+    /// The sun: a disc with eight short rays.
+    pub fn sun(&mut self, c: (f32, f32), r: f32, colour: Rgba) {
+        self.disc(c, r * 0.55, colour);
+        for i in 0..8 {
+            let a = i as f32 * std::f32::consts::FRAC_PI_4;
+            let (s, co) = (a.sin(), a.cos());
+            self.stroke((c.0 + r * 0.78 * s, c.1 - r * 0.78 * co), (c.0 + r * s, c.1 - r * co), (r * 0.2).max(1.6), colour);
         }
     }
-}
 
-/// The dial: a faint ring, twelve ticks (the quarters longer and in the full ink).
-pub fn draw_dial(pixels: &mut [u8], side: u32, ink: Rgba, ink3: Rgba) {
-    pixels.fill(0);
-    let c = (side as f32 / 2.0, side as f32 / 2.0);
-    let r = side as f32 / 2.0 - 2.0;
-    let k = side as f32 / 166.0;
-    ring(pixels, side, c, r, 1.5 * k, ink3);
-    for i in 0..12 {
-        let a = i as f32 * std::f32::consts::PI / 6.0;
-        let quarter = i % 3 == 0;
-        let (len, w, col) = if quarter { (10.0 * k, 3.0 * k, ink) } else { (6.0 * k, 2.0 * k, ink3) };
-        let (sx, sy) = (c.0 + (r - 6.0 * k) * a.sin(), c.1 - (r - 6.0 * k) * a.cos());
-        let (ex, ey) = (c.0 + (r - 6.0 * k - len) * a.sin(), c.1 - (r - 6.0 * k - len) * a.cos());
-        stroke(pixels, side, (sx, sy), (ex, ey), w, col);
+    /// A bell: a dome on a flared rim with a clapper; `r` is half its height.
+    pub fn bell(&mut self, c: (f32, f32), r: f32, colour: Rgba) {
+        let w = (r * 0.2).max(1.6);
+        self.stroke((c.0 - r * 0.62, c.1 + r * 0.45), (c.0 - r * 0.62, c.1 - r * 0.1), w, colour);
+        self.stroke((c.0 - r * 0.62, c.1 - r * 0.1), (c.0 - r * 0.3, c.1 - r * 0.62), w, colour);
+        self.stroke((c.0 - r * 0.3, c.1 - r * 0.62), (c.0 + r * 0.3, c.1 - r * 0.62), w, colour);
+        self.stroke((c.0 + r * 0.3, c.1 - r * 0.62), (c.0 + r * 0.62, c.1 - r * 0.1), w, colour);
+        self.stroke((c.0 + r * 0.62, c.1 - r * 0.1), (c.0 + r * 0.62, c.1 + r * 0.45), w, colour);
+        self.stroke((c.0 - r * 0.9, c.1 + r * 0.45), (c.0 + r * 0.9, c.1 + r * 0.45), w, colour);
+        self.disc((c.0, c.1 + r * 0.8), r * 0.2, colour);
     }
-}
 
-/// The hands at `civil`'s time: the hour and the minute in the ink, the second in its colour, a hub at the centre.
-pub fn draw_hands(pixels: &mut [u8], side: u32, t: &Civil, ink: Rgba, second: Option<Rgba>) {
-    pixels.fill(0);
-    let c = (side as f32 / 2.0, side as f32 / 2.0);
-    let r = side as f32 / 2.0 - 2.0;
-    let k = side as f32 / 166.0;
-    let hand = |px: &mut [u8], angle: f32, len: f32, back: f32, w: f32, col: Rgba| {
-        let (s, co) = (angle.sin(), angle.cos());
-        stroke(px, side, (c.0 - back * s, c.1 + back * co), (c.0 + len * s, c.1 - len * co), w, col);
-    };
-    let pi2 = 2.0 * std::f32::consts::PI;
-    let ha = ((t.hour % 12) as f32 + t.minute as f32 / 60.0) / 12.0 * pi2;
-    let ma = (t.minute as f32 + t.second as f32 / 60.0) / 60.0 * pi2;
-    hand(pixels, ha, r * 0.52, 0.0, 6.0 * k, ink);
-    hand(pixels, ma, r * 0.78, 0.0, 4.0 * k, ink);
-    if let Some(sc) = second {
-        let sa = t.second as f32 / 60.0 * pi2;
-        hand(pixels, sa, r * 0.86, r * 0.18, 1.8 * k, sc);
-        disc(pixels, side, c, 4.5 * k, sc);
-    } else {
-        disc(pixels, side, c, 4.5 * k, ink);
+    /// The hour and the minute hand of a dial of radius `r` at `c`, for the time `hour:minute`; a hand is never under 3 px wide, which a
+    /// room's distance and the panel's care both want (no thin bright lines). `thin` is the lighter pair of a dial with numerals. The hub is
+    /// `hub`'s colour, and the second hand `second`'s with `t.second` when the face has one.
+    pub fn hands(&mut self, c: (f32, f32), r: f32, t: &Civil, (ink, hub): (Rgba, Rgba), second: Option<Rgba>, thin: bool) {
+        let k = r / 50.0;
+        let pi2 = 2.0 * std::f32::consts::PI;
+        let hand = |pix: &mut Self, angle: f32, len: f32, back: f32, w: f32, col: Rgba| {
+            let (s, co) = (angle.sin(), angle.cos());
+            pix.stroke((c.0 - back * s, c.1 + back * co), (c.0 + len * s, c.1 - len * co), w, col);
+        };
+        let ha = ((t.hour % 12) as f32 + t.minute as f32 / 60.0) / 12.0 * pi2;
+        let ma = (t.minute as f32 + t.second as f32 / 60.0) / 60.0 * pi2;
+        hand(self, ha, 27.0 * k, 5.0 * k, ((if thin { 3.2 } else { 4.6 }) * k).max(3.0), ink);
+        hand(self, ma, 41.0 * k, 6.0 * k, ((if thin { 2.2 } else { 3.2 }) * k).max(3.0), ink);
+        if let Some(sc) = second {
+            let sa = t.second as f32 / 60.0 * pi2;
+            hand(self, sa, 43.0 * k, 9.0 * k, (1.2 * k).max(2.4), sc);
+            self.disc(c, 3.2 * k.max(1.4), sc);
+        } else {
+            self.disc(c, 3.2 * k.max(1.0), hub);
+        }
     }
 }
 
@@ -371,17 +394,15 @@ mod tests {
     }
 
     #[test]
-    fn the_face_and_the_hands_draw_inside_the_square() {
-        let side = 166;
+    fn the_hands_point_where_the_time_says_and_are_never_thin() {
+        let (side, r) = (166u32, 83.0);
         let mut px = vec![0u8; (side * side * 4) as usize];
-        draw_dial(&mut px, side, Rgba(255, 255, 255, 255), Rgba(255, 255, 255, 110));
-        assert!(px.chunks_exact(4).any(|p| p[3] > 0));
         let t = Civil { year: 2026, month: 10, day: 25, hour: 3, minute: 0, second: 15, weekday: 0 };
-        draw_hands(&mut px, side, &t, Rgba(255, 255, 255, 255), Some(Rgba(255, 59, 92, 255)));
-        // at three o'clock the hour hand points right of the centre
+        Pix { px: &mut px, w: side, h: side }.hands((r, r), r, &t, (Rgba(255, 255, 255, 255), Rgba(255, 255, 255, 255)), None, true);
         let at = |x: u32, y: u32| px[((y * side + x) * 4 + 3) as usize];
-        assert!(at(110, 83) > 0);
+        assert!(at(110, 83) > 0, "at three o'clock the hour hand points right of the centre");
         assert!(at(83, 20) > 0, "the minute hand points up");
         assert_eq!(at(0, 0), 0);
+        assert!((0..side).filter(|x| at(*x, 40) == 255).count() >= 2, "the minute hand is wider than a pixel even on the lighter pair");
     }
 }

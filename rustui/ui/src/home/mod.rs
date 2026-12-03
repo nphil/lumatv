@@ -8,6 +8,7 @@ pub mod bar_date;
 pub mod calendar_page;
 pub mod calendar_surface;
 pub mod clock;
+pub mod clock_card;
 pub(crate) mod dashboard;
 mod dashboard_sheet;
 mod dashboard_sizes;
@@ -42,6 +43,7 @@ pub mod weather_sprites;
 pub mod weather_view;
 pub mod weather_week;
 pub mod widgets;
+pub mod zones;
 
 pub use model::Home;
 pub use surface::HomeSurface;

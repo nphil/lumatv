@@ -1414,7 +1414,7 @@ impl Home {
         // the clock's minute, and its second hand when the analogue face shows one: only while Home is seen (behind an app or with the screen
         // off nothing shows it, and the wake draws it for the time it is)
         if self.active && self.screen_on {
-            let step = if self.theme.pointer("/clock/style").and_then(Value::as_str) == Some("analog") { 1000 } else { 60_000 };
+            let step = if super::clock_card::Face::of(self.theme.pointer("/clock/style").and_then(Value::as_str)).has_dial() { 1000 } else { 60_000 };
             take(Some((self.now / step + 1) * step));
         }
         due

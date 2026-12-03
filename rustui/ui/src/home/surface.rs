@@ -1318,7 +1318,7 @@ impl HomeSurface {
             let mine = inner == Some(c.id.as_str());
             match &mut c.content {
                 // with the screen off a second hand drew a frame a second; the redraw at wake brings the clock to the time first
-                Content::Clock(cl) if home.screen_on => cl.tick(kit, &t),
+                Content::Clock(cl) if home.screen_on => cl.tick(kit, &t, now, home.clock.next.as_ref().map(|n| n.1)),
                 Content::Clock(_) => {}
                 Content::Weather(w) => {
                     // the words and the picture of the card, and the sky's sprites, are made inside the card's group, which a lift of its own owns
