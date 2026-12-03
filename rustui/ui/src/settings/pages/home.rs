@@ -1,7 +1,7 @@
 //! Home & look (`settings/PageLook.qml`, `docs/mocks/30-settings-home`): the theme's few knobs a person changes from the sofa
 //! (`theme.json`, the file `lumatv theme set` and Home's popovers write: a row writes a patch that applies at once and is saved), in four
-//! tabs; the rows that are the TV's own settings (Home Settings and AI Recommendation on Home, LG's screen saver ads on Screensaver, Always
-//! Ready on Standby) go through LG's service on LG's keys. The layout of the pop-ups has its own page, the screensaver's sources too.
+//! tabs; the rows that are the TV's own settings (Power On Screen on Home, Always Ready on Standby) go through LG's service on LG's keys.
+//! LG's ad and tip switches live in People & access. Where the pop-ups appear has its own page, the screensaver's sources too.
 
 use crate::settings::ctx::{Ctx, Spec, ask, toast};
 use crate::settings::names;
@@ -14,15 +14,15 @@ use serde_json::{Value, json};
 use std::rc::Rc;
 
 pub fn page() -> Page {
-    Page::new("look", "Home & look", "house").rail().tabs(&["Look", "Home", "Screensaver", "Standby"]).reads(reads).rows(rows).opened(|_| weather_source::opened()).answered(|c, name, _| weather_source::answered(c, name))
+    Page::new("look", "Home & look", "house").section("look").reads(reads).rows(rows).opened(|_| weather_source::opened()).answered(|c, name, _| weather_source::answered(c, name))
 }
 
 fn reads(_: &Ctx) -> Vec<Read> {
     vec![
         Read::owner("base.weather"),
-        Read::lg("general", &["aiNudge", "aiSettingsNudge", "lifeOnScreenMode", "homeAutoLaunch", "homePromotion", "screenSaverAd"]),
-        Read::lg("option", &["broadcastInfoNoti", "lifeOnScreenEnergySaving", "lifeOnScreenNotification", "lifeOnScreenUsingMotionSensor"]),
-        Read::lg("other", &["contentRecommendation", "lgLogoDisplay"]),
+        Read::lg("general", &["lifeOnScreenMode", "homeAutoLaunch"]),
+        Read::lg("option", &["lifeOnScreenEnergySaving", "lifeOnScreenNotification", "lifeOnScreenUsingMotionSensor"]),
+        Read::lg("other", &["lgLogoDisplay"]),
     ]
 }
 
@@ -118,8 +118,6 @@ fn rows(c: &Ctx) -> Vec<Row> {
     let mut week_start = theme_seg("weekstart", 1, "clock", "Week starts on", &["Monday", "Sunday"], Some(usize::from(!monday)), |i| json!({"clock": {"weekStart": if i == 0 { "monday" } else { "sunday" }}}));
     week_start.help = "The first day of the clock's week and months. Until one is chosen, the TV's region decides.".into();
     rows.push(week_start);
-    rows.push(Row::link("homeassistant").tab(1).icon("house-wifi").label("Home Assistant").value(&super::homeassistant::words(c)).does(vec![Op::Open { page: "homeassistant".into(), arg: Default::default() }]));
-    rows.push(Row::link("cameras").tab(1).icon("video").label("Cameras").value(&super::cameras::summary(c)).does(vec![Op::Open { page: "cameras".into(), arg: Default::default() }]));
     rows.push(theme_toggle(c, ("greeting", 1, "sunrise", "Greeting", "Good morning, afternoon or evening under the digital clock."), "clock.greeting", true));
     rows.extend(weather_source::rows(c));
     // LG's Home Settings: Power On Screen writes what LG's row writes with it, the input app stays off and the choice is marked the owner's
@@ -129,11 +127,6 @@ fn rows(c: &Ctx) -> Vec<Row> {
         _ => Vec::new(),
     }));
     rows.push(power);
-    rows.push(c.toggle(Spec::new("general.homePromotion").tab(1).icon("star").label("Show promotions in LG's Home").help("The sponsored ads in LG's own Home menu.").lg_shown()));
-    rows.push(c.toggle(Spec::new("other.contentRecommendation").tab(1).icon("list-video").label("Show content recommendations in LG's Home").help("The content recommendations in LG's own Home menu. Not available in every country.").lg_shown()));
-    rows.push(c.toggle(Spec::new("option.broadcastInfoNoti").tab(1).icon("sparkles").label("Show Who.Where.What? suggestions").help("LG's suggestions about the people, places and things in what Live TV is showing.").lg_shown()));
-    rows.push(c.toggle(Spec::new("general.aiNudge").tab(1).icon("sparkles").label("Show feature tips on Home").help("LG's tips about features, shown now and then on Home.").lg_shown()));
-    rows.push(c.toggle(Spec::new("general.aiSettingsNudge").tab(1).icon("sparkles").label("Show setting tips in LG's Settings").help("LG's tips about settings, shown inside LG's Settings screens.").lg_shown()));
 
     // ---- Screensaver
     let style = c.theme_str("screensaver.style").unwrap_or("clock").to_string();
@@ -180,7 +173,6 @@ fn rows(c: &Ctx) -> Vec<Row> {
     standby.admin = true;
     rows.push(standby);
     rows.push(Row::link("during").tab(2).icon("bell").label("During the screensaver").does(vec![Op::Open { page: "duringsaver".into(), arg: Default::default() }]));
-    rows.push(c.toggle(Spec::new("general.screenSaverAd").tab(2).icon("star").label("Show ads on LG's screen saver").help("The ads some apps, such as LG Channels, put on LG's screen saver.").lg_shown()));
 
     // ---- Standby
     rows.push(c.toggle(Spec::new("other.lgLogoDisplay").tab(3).icon("tv").label("LG logo").help("LG's own logo, shown by the TV when it turns off.")));
@@ -213,11 +205,11 @@ fn popups_row(c: &Ctx) -> Row {
     let reg = lumatv_placement::Registry::shipped();
     let user = reg.user_from_json(c.theme_at("layout.overlays").unwrap_or(&Value::Null));
     let moved = user.customised();
-    Row::link("popups").tab(0).icon("layout-grid").label("Layout of pop-ups").value(if moved == 0 { "Default".to_string() } else { format!("{moved} moved") }.as_str()).does(vec![Op::Open { page: "popups".into(), arg: Default::default() }])
+    Row::link("popups").tab(0).icon("layout-grid").label(names::plain("popups")).value(if moved == 0 { "Default".to_string() } else { format!("{moved} moved") }.as_str()).does(vec![Op::Open { page: "popups".into(), arg: Default::default() }])
 }
 
 pub fn popups() -> Page {
-    Page::new("popups", "Layout of pop-ups", "layout-grid").parent("look").back("Home & look").hidden_from_search().rows(popup_rows)
+    Page::new("popups", names::plain("popups"), "layout-grid").parent("look").hidden_from_search().rows(popup_rows)
 }
 
 /// One row for each item the registry places, valued with where it sits; "Edit in preview" opens the editor (kind `layout`) on a picture of
@@ -247,9 +239,9 @@ mod tests {
     fn world() -> World {
         let mut w = World::new(lg_with(
             &[
-                ("general", json!({"settings": {"homeAutoLaunch": "on", "homePromotion": "off", "lifeOnScreenMode": "off", "screenSaverAd": "off", "aiNudge": "off", "aiSettingsNudge": "off"}})),
-                ("option", json!({"settings": {"lifeOnScreenEnergySaving": "auto", "lifeOnScreenNotification": "true", "lifeOnScreenUsingMotionSensor": "true", "broadcastInfoNoti": "off"}, "errorKey": []})),
-                ("other", json!({"settings": {"contentRecommendation": "off", "lgLogoDisplay": "on"}})),
+                ("general", json!({"settings": {"homeAutoLaunch": "on", "lifeOnScreenMode": "off"}})),
+                ("option", json!({"settings": {"lifeOnScreenEnergySaving": "auto", "lifeOnScreenNotification": "true", "lifeOnScreenUsingMotionSensor": "true"}, "errorKey": []})),
+                ("other", json!({"settings": {"lgLogoDisplay": "on"}})),
             ],
             &[],
         ));
@@ -361,7 +353,8 @@ mod tests {
         let [Op::LgMany { category, settings, .. }] = &ops[..] else { panic!() };
         assert_eq!(category, "general");
         assert_eq!((settings["homeAutoLaunch"].as_str(), settings["selectedInputApp"].as_str(), settings["checkHomeAutoLaunchValue"].as_str()), (Some("off"), Some("off"), Some("user")));
-        assert!(by_id(&r, "general.homePromotion").visible && by_id(&r, "general.homePromotion").tab == 1);
+        assert!(!r.iter().any(|x| x.id.starts_with("general.homePromotion") || x.id == "general.aiNudge" || x.id == "general.screenSaverAd"), "LG's ad and tip switches are People & access's now");
+        assert!(!r.iter().any(|x| x.id == "homeassistant" || x.id == "cameras"), "the plugins' pages are linked from Plugins");
     }
 
     #[test]
@@ -428,7 +421,7 @@ mod tests {
     fn the_layout_of_the_popups_is_a_row_with_the_count_of_what_is_moved_and_a_page_with_a_row_for_each_item() {
         let mut w = world();
         let r = rows(&w.ctx());
-        assert_eq!((by_id(&r, "popups").label.as_str(), by_id(&r, "popups").value.as_str()), ("Layout of pop-ups", "Default"));
+        assert_eq!((by_id(&r, "popups").label.as_str(), by_id(&r, "popups").value.as_str()), ("Where pop-ups appear", "Default"));
         w.theme["layout"] = json!({"overlays": {"volume": {"anchor": "left", "dx": 0, "dy": 0.5}}});
         assert_eq!(by_id(&rows(&w.ctx()), "popups").value, "1 moved");
         let p = popup_rows(&w.ctx());

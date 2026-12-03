@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::rc::Rc;
 
 pub fn page() -> Page {
-    Page::new("duringsaver", "During the screensaver", "moon").parent("look").back("Home & look").hidden_from_search().reads(reads).rows(rows).figure(figure)
+    Page::new("duringsaver", "During the screensaver", "moon").parent("look").hidden_from_search().reads(reads).rows(rows).figure(figure)
 }
 
 fn reads(_: &Ctx) -> Vec<Read> {

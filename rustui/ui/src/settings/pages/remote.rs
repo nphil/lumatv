@@ -12,7 +12,7 @@
 use super::owner::{Field, toggle as owner_toggle};
 use crate::home::dock::Dock;
 use crate::settings::ctx::{Ctx, Spec};
-use crate::settings::names::Table;
+use crate::settings::names::{self, Table};
 use crate::settings::page::{Page, Read};
 use crate::settings::row::{Arg, Op, PageArg, Row, patch_of};
 use serde_json::{Map, Value, json};
@@ -37,11 +37,11 @@ const DIGITS: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
 const SECONDS: Table = &[("basic", "Basic"), ("0.5", "0.5 s"), ("1", "1 s"), ("1.5", "1.5 s"), ("2", "2 s"), ("2.5", "2.5 s"), ("3", "3 s"), ("3.5", "3.5 s"), ("4", "4 s"), ("4.5", "4.5 s"), ("5", "5 s")];
 
 pub fn page() -> Page {
-    Page::new("remote", "Remote & pointer", "mouse-pointer-2").rail().tabs(&["Pointer", "Keys", "Buttons", "Voice"]).reads(reads).rows(rows).summary(summary)
+    Page::new("remote", "Remote & pointer", "mouse-pointer-2").section("remote").reads(reads).rows(rows).summary(summary)
 }
 
 pub fn app_key() -> Page {
-    Page::new("appkey", "Number key", "hash").parent("remote").back("Remote & pointer").hidden_from_search().reads(app_reads).rows(app_rows).title_of(app_title).opened(app_opened)
+    Page::new("appkey", "Number key", "hash").parent("remote").hidden_from_search().reads(app_reads).rows(app_rows).title_of(app_title).opened(app_opened)
 }
 
 fn reads(_: &Ctx) -> Vec<Read> {
@@ -205,7 +205,7 @@ fn rows(c: &Ctx) -> Vec<Row> {
             rows.push(Row::link(&format!("number:{d}")).tab(1).icon("hash").label(&format!("Number key {d}")).value(&value).does(vec![Op::Open { page: "appkey".into(), arg: PageArg::Json(json!({"digit": d})) }]));
         }
     }
-    rows.push(c.toggle(Spec::new("option.remoteSlowInput").tab(1).icon("timer").label("Extend Pressing Time on Remote").help("For a slower hand: a key must be held longer to count as a long press, and repeats come slower.")));
+    rows.push(c.toggle(Spec::new("option.remoteSlowInput").tab(1).icon("timer").label(names::plain("option.remoteSlowInput")).help(&names::help("option.remoteSlowInput", "For a slower hand: a key must be held longer to count as a long press, and repeats come slower."))));
     let slow_on = c.lg.is("option.remoteSlowInput", "on");
     for (ds, icon, label, help) in [
         ("option.longPressInterval", "hourglass", "Activate time for long press", "How long a key is held before it counts as a long press."),
@@ -213,7 +213,7 @@ fn rows(c: &Ctx) -> Vec<Row> {
     ] {
         let mut r = c.choice(Spec::new(ds).tab(1).icon(icon).label(label).help(help).names(SECONDS));
         r.enabled = slow_on && c.lg.usable(ds);
-        r.detail = if !c.lg.has(ds) { "TV not answering" } else if slow_on { "" } else { "Turn Extend Pressing Time on" }.into();
+        r.detail = if !c.lg.has(ds) { "TV not answering" } else if slow_on { "" } else { "Turn longer key press on" }.into();
         rows.push(r);
     }
     rows.extend(super::buttons::rows(c, 2));
@@ -407,7 +407,7 @@ mod tests {
         let w = world();
         let r = rows(&w.ctx());
         let long = row(&r, "option.longPressInterval");
-        assert!(!long.enabled && long.detail == "Turn Extend Pressing Time on" && long.value == "Basic");
+        assert!(!long.enabled && long.detail == "Turn longer key press on" && long.value == "Basic");
         let lg = lg_with(&[("option", json!({"settings": {"remoteSlowInput": "on", "longPressInterval": "2", "repeatInterval": "basic"}}))], &[]);
         let mut w = World::new(lg);
         w.owners = world_with(VOICE, &doc(&[("enabled", "bool", json!(true))])).owners;

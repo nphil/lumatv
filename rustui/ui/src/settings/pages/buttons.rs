@@ -45,7 +45,6 @@ const GO: [(&str, &str, &str, &str); 6] = [
 pub fn button() -> Page {
     Page::new("button", "Button", "keyboard")
         .parent("remote")
-        .back("Remote & pointer")
         .hidden_from_search()
         .reads(button_reads)
         .rows(button_rows)

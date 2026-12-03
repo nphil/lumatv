@@ -6,7 +6,7 @@ use crate::settings::row::{Arg, Card, Op, Row};
 use ui::lucent::palette::Mode;
 
 pub fn page() -> Page {
-    Page::new("themes", "Themes", "palette").parent("look").back("Home & look").tabs(&["Light", "Dark"]).rows(rows)
+    Page::new("themes", "Themes", "palette").parent("look").tabs(&["Light", "Dark"]).rows(rows)
 }
 
 fn rows(c: &Ctx) -> Vec<Row> {
