@@ -16,7 +16,12 @@ const OWNER: &str = "base.ambient";
 const TESTING_MS: u64 = 1500;
 
 pub fn page() -> Page {
-    Page::new("ambient", "Ambient light", "lamp").rail().tabs(&["Light", "Layout", "Colour"]).reads(reads).rows(rows).summary(summary).answered(answered)
+    Page::new("ambient", "Ambient light", "lamp").parent("picture").tabs(&["Light", "Layout", "Colour"]).reads(reads).rows(rows).summary(summary).answered(answered)
+}
+
+/// What the Picture page reads to say on its Ambient light row whether the lights are on.
+pub fn read() -> Read {
+    Read::owner(OWNER)
 }
 
 fn reads(_: &Ctx) -> Vec<Read> {
@@ -27,7 +32,7 @@ fn field<'a>(key: &'a str, tab: usize, icon: &'a str, label: &'a str) -> Field<'
     Field::new(OWNER, key, tab, icon, label)
 }
 
-fn summary(c: &Ctx) -> String {
+pub fn summary(c: &Ctx) -> String {
     match c.owner(OWNER).filter(|o| o.has("enabled")).and_then(|o| o.get("enabled")) {
         None => "Not available".into(),
         Some(v) if v == &json!(true) => "On".into(),

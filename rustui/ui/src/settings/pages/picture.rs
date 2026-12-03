@@ -4,7 +4,7 @@
 //! as not visible (HDR-only rows while an SDR picture plays, the ones this set never shows) is left out as LG leaves it out. A row the
 //! service has no key for is left out, one it has not answered is dimmed; the aspect ratio and TruMotion are per-input settings (the
 //! service answers them only for an app), so they are offered while an input is in front, and the head's chip names that input. The rail
-//! shows the mode in force. Fine Tune, White Balance (Colour tab) and HDMI Signalling (Expert tab) are pages of their own. LumaTV's
+//! shows the mode in force. Fine-tune colours, White Balance (Colour tab), HDMI signalling (Expert tab) and Zoom and shift (under Aspect ratio) are pages of their own. LumaTV's
 //! picture presets follow LG's modes, and the modes for LumaTV and for videos are the helper's (topic `picture`, `helper/app/src/picture.rs`).
 
 use crate::host::sio::SERVICE;
@@ -18,7 +18,7 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 
 pub fn page() -> Page {
-    Page::new("picture", "Picture", "image").rail().tabs(&["Mode", "Brightness", "Colour", "Clarity", "Motion", "Expert"]).reads(reads).rows(rows).summary(summary).chip(chip)
+    Page::new("picture", "Picture", "image").section("picture").reads(reads).rows(rows).summary(summary).chip(chip)
 }
 
 const MODES: [&str; 9] = ["filmMaker", "cinema", "normal", "vivid", "game", "sports", "eco", "expert1", "expert2"];
@@ -45,6 +45,7 @@ fn reads(c: &Ctx) -> Vec<Read> {
         Read::lg("picture", &["truMotionJudder", "truMotionBlur", "motionPro", "filmMakerMode", "hdrDynamicToneMapping", "expressionEnhancer", "applyToAllInput"]),
         Read::lg("aiPicture", &["ai_Picture", "ai_Genre", "ai_Brightness"]),
         Read::lg("other", &["colorimetry"]),
+        super::ambient::read(),
     ];
     if let Some(app) = c.input_app() {
         r.push(Read::lg_app("aspectRatio", &["arcPerApp", "justScan"], &app));
@@ -141,12 +142,14 @@ fn rows(c: &Ctx) -> Vec<Row> {
     ));
     // Just Scan is per input like the aspect ratio: LG reads and writes it with the app's id, and the TV answers nothing to a read without one
     rows.push(per_app(c, c.toggle(Spec::new("aspectRatio.justScan").tab(0).icon("monitor").label("Show the whole picture (Just Scan)").app(app.clone()).help("Shows the picture whole, without cropping its edges. Turn it off if a line shows at an edge.")), "aspectRatio.justScan"));
+    rows.push(per_app(c, Row::link("zoom").tab(0).icon("maximize-2").label("Zoom and shift").help("Fills the screen more, or moves the picture up, down or sideways. It is set for the input in front.").does(go("zoom")), "aspectRatio.arcPerApp"));
+    rows.push(Row::link("ambient").tab(0).icon("lamp").label("Ambient light").help("The lights around the TV: when they are on, how they follow the picture and their colour.").value(&super::ambient::summary(c)).does(go("ambient")));
 
     // ---- Brightness
     rows.push(c.slider(Spec::new("picture.contrast").tab(1).icon("contrast").label("Contrast").range(0.0, 100.0, 1.0)));
     rows.push(c.slider(Spec::new("picture.brightness").tab(1).icon("sun-dim").label("Brightness").range(0.0, 100.0, 1.0).help("Lifts or deepens the dark parts. The panel's own light is OLED pixel brightness.")));
     rows.push(c.toggle(Spec::new("picture.eyeComfortMode").tab(1).icon("eye").label("Eye comfort").help("A warmer picture for the evening.")));
-    rows.push(c.seg_tv(Spec::new("picture.dynamicContrast").tab(1).icon("contrast").label("Auto Dynamic Contrast").names(names::LMHA).help("Adjusts the contrast to how bright the picture is.")));
+    rows.push(c.seg_tv(Spec::new("picture.dynamicContrast").tab(1).icon("contrast").label(names::plain("picture.dynamicContrast")).names(names::LMHA).help(&names::help("picture.dynamicContrast", "Adjusts the contrast to how bright the picture is."))));
     rows.push(c.seg_tv(Spec::new("picture.peakBrightness").tab(1).icon("sun").label("Peak Brightness").names(names::LMHA).help("How bright the brightest parts of the picture may get.")));
     rows.push(c.seg_tv(Spec::new("picture.gamma").tab(1).icon("gauge").label("Gamma").names(names::GAMMA).help("The lower the number, the brighter the middle tones.")));
     rows.push(c.slider(Spec::new("picture.nearBlackDetail").tab(1).icon("moon").label("Near Black Detail").range(-3.0, 3.0, 1.0).lg_shown()));
@@ -159,10 +162,10 @@ fn rows(c: &Ctx) -> Vec<Row> {
     rows.push(c.slider(Spec::new("picture.colorTemperature").tab(2).icon("sun-medium").label("Color Temperature").range(-50.0, 50.0, 1.0).help("Below zero is warmer (redder), above zero is cooler (bluer).")));
     rows.push(c.seg_tv(Spec::new("picture.colorGamut").tab(2).icon("palette").label("Color Gamut").names(names::COLOR_GAMUT)));
     rows.push(c.seg_tv(Spec::new("picture.dynamicColor").tab(2).icon("sliders-horizontal").label("Color Adjustment").names(names::LMHA)));
-    rows.push(Row::link("finetune").tab(2).icon("sliders-horizontal").label("Fine Tune").help("Saturation, tint and luminance of each of the six colours.").does(go("finetune")));
+    rows.push(Row::link("finetune").tab(2).icon("sliders-horizontal").label(names::plain("finetune")).help(&names::help("finetune", "Saturation, tint and luminance of each of the six colours.")).does(go("finetune")));
     rows.push(Row::link("whitebalance").tab(2).icon("sun-medium").label("White Balance").help("The grey scale's red, green and blue, at 2, 10 or 22 points.").does(go("whitebalance")));
 
-    // ---- Clarity
+    // ---- Detail & motion: sharpness and noise first, then motion
     rows.push(c.slider(Spec::new("picture.sharpness").tab(3).icon("aperture").label("Sharpness").range(0.0, 50.0, 1.0).help("Filmmaker keeps the picture as made. More adds edges.")));
     rows.push(c.seg_tv(Spec::new("picture.superResolution").tab(3).icon("image").label("Super Resolution").names(names::LMHA).help("Sharpens a soft picture, such as a low-resolution broadcast.")));
     rows.push(c.seg_tv(Spec::new("picture.noiseReduction").tab(3).icon("zap").label("Noise Reduction").names(names::LMHA)));
@@ -171,30 +174,29 @@ fn rows(c: &Ctx) -> Vec<Row> {
     rows.push(c.toggle(Spec::new("picture.realCinema").tab(3).icon("film").label("Real Cinema").help("Plays film as 24 frames a second, the way it was shot.")));
     rows.push(c.toggle(Spec::new("picture.dolbyPrecisionDetail").tab(3).icon("image").label("Precision Detail").help("More detail in Dolby Vision pictures.").lg_shown()));
 
-    // ---- Motion
-    rows.push(per_app(c, c.choice(Spec::new("picture.truMotionMode").tab(4).icon("fast-forward").label("TruMotion").names(names::TRU_MOTION).app(app.clone()).help("Smooths motion. Off keeps the film's own look.")), "picture.truMotionMode"));
-    let mut judder = c.slider(Spec::new("picture.truMotionJudder").tab(4).icon("timer").label("De-Judder").range(0.0, 10.0, 1.0).help("Smooths the stutter of film on a 60 Hz screen."));
+    rows.push(per_app(c, c.choice(Spec::new("picture.truMotionMode").tab(3).icon("fast-forward").label("TruMotion").names(names::TRU_MOTION).app(app.clone()).help("Smooths motion. Off keeps the film's own look.")), "picture.truMotionMode"));
+    let mut judder = c.slider(Spec::new("picture.truMotionJudder").tab(3).icon("timer").label("De-Judder").range(0.0, 10.0, 1.0).help("Smooths the stutter of film on a 60 Hz screen."));
     judder.visible = user_motion && !c.lg.missing("picture.truMotionJudder");
     rows.push(judder);
-    let mut blur = c.slider(Spec::new("picture.truMotionBlur").tab(4).icon("activity").label("De-Blur").range(0.0, 10.0, 1.0).help("Sharpens moving objects."));
+    let mut blur = c.slider(Spec::new("picture.truMotionBlur").tab(3).icon("activity").label("De-Blur").range(0.0, 10.0, 1.0).help("Sharpens moving objects."));
     blur.visible = user_motion && !c.lg.missing("picture.truMotionBlur");
     rows.push(blur);
-    rows.push(c.toggle(Spec::new("picture.motionPro").tab(4).icon("fast-forward").label("OLED Motion Pro").help("Reduces blur in fast motion by dimming the screen a little.")));
+    rows.push(c.toggle(Spec::new("picture.motionPro").tab(3).icon("fast-forward").label("OLED Motion Pro").help("Reduces blur in fast motion by dimming the screen a little.")));
 
     // ---- Expert
-    rows.push(c.toggle(Spec::new("picture.filmMakerMode").tab(5).icon("clapperboard").label("Filmmaker Auto Start").help("Switches to Filmmaker mode by itself when a film asks for it.")));
-    rows.push(c.seg_tv(Spec::new("picture.hdrDynamicToneMapping").tab(5).icon("sun-medium").label("Dynamic Tone Mapping").names(names::TONE_MAPPING).help("Adjusts the contrast of HDR pictures scene by scene.")));
-    rows.push(c.seg_tv(Spec::new("picture.expressionEnhancer").tab(5).icon("sparkles").label("Expression Enhancer").names(names::EXPRESSION)));
-    rows.push(c.toggle(Spec::new("aiPicture.ai_Genre").tab(5).icon("wand-sparkles").label("AI genre selection").help("Picks a look for sport, film or news by what is playing.")));
-    rows.push(c.toggle(Spec::new("aiPicture.ai_Brightness").tab(5).icon("sun-medium").label("AI brightness").help("Follows the room light and the scene.")));
-    let mut signalling = Row::link("signalling").tab(5).icon("cable").label("HDMI Signalling").help("What the TV is told an HDMI picture is: colorimetry, EOTF and the HDR values. AUTO is the source's own.").does(go("signalling"));
+    rows.push(c.toggle(Spec::new("picture.filmMakerMode").tab(4).icon("clapperboard").label("Filmmaker Auto Start").help("Switches to Filmmaker mode by itself when a film asks for it.")));
+    rows.push(c.seg_tv(Spec::new("picture.hdrDynamicToneMapping").tab(4).icon("sun-medium").label("Dynamic Tone Mapping").names(names::TONE_MAPPING).help("Adjusts the contrast of HDR pictures scene by scene.")));
+    rows.push(c.seg_tv(Spec::new("picture.expressionEnhancer").tab(4).icon("sparkles").label("Expression Enhancer").names(names::EXPRESSION)));
+    rows.push(c.toggle(Spec::new("aiPicture.ai_Genre").tab(4).icon("wand-sparkles").label("AI genre selection").help("Picks a look for sport, film or news by what is playing.")));
+    rows.push(c.toggle(Spec::new("aiPicture.ai_Brightness").tab(4).icon("sun-medium").label("AI brightness").help("Follows the room light and the scene.")));
+    let mut signalling = Row::link("signalling").tab(4).icon("cable").label(names::plain("signalling")).help(&names::help("signalling", "What the TV is told an HDMI picture is: colorimetry, EOTF and the HDR values. AUTO is the source's own.")).does(go("signalling"));
     signalling.visible = c.lg.shown("other.colorimetry");
     rows.push(signalling);
-    rows.push(Row::link("displaylab").tab(5).icon("scan-eye").label("Display lab").help("Compare two looks of the screen side by side on test cards, one step at a time.").does(vec![Op::Shell(ShellRequest::DisplayLab)]));
-    let mut apply = Row::action("applyall", "Apply").tab(5).icon("list-checks").label("Apply to All Inputs").help("Gives every input this mode's settings.");
+    rows.push(Row::link("displaylab").tab(4).icon("scan-eye").label("Display lab").help("Compare two looks of the screen side by side on test cards, one step at a time.").does(vec![Op::Shell(ShellRequest::DisplayLab)]));
+    let mut apply = Row::action("applyall", "Apply").tab(4).icon("list-checks").label("Apply to All Inputs").help("Gives every input this mode's settings.");
     apply.enabled = c.lg.usable("picture.applyToAllInput");
     rows.push(apply.does(ask("list-checks", "Apply to all inputs?", "Every input gets this mode's settings.", "Apply", "Cancel", false, vec![Op::Lg { ds: "picture.applyToAllInput".into(), value: json!("picture"), app: None }])));
-    let mut reset = Row::action("reset", "Reset").tab(5).icon("rotate-ccw").label("Reset").danger();
+    let mut reset = Row::action("reset", "Reset").tab(4).icon("rotate-ccw").label("Reset").danger();
     reset.enabled = c.lg.picture_context_ready();
     let dim = c.lg.dimension("picture").cloned().unwrap_or(Value::Null);
     let mode = c.lg.opt_text("picture.pictureMode").unwrap_or_default();
@@ -340,13 +342,13 @@ fn modified(c: &Ctx) -> Option<Value> {
 }
 
 fn child(id: &'static str, title: &'static str, icon: &'static str) -> Page {
-    Page::new(id, title, icon).parent("picture").back("Picture").hidden_from_search()
+    Page::new(id, title, icon).parent("picture").hidden_from_search()
 }
 
 // ---------------------------------------------------------------------------------------------------------- Fine Tune
 
 pub fn fine_tune() -> Page {
-    child("finetune", "Fine Tune", "sliders-horizontal").reads(fine_reads).rows(fine_rows)
+    child("finetune", names::plain("finetune"), "sliders-horizontal").reads(fine_reads).rows(fine_rows)
 }
 
 const COLOURS: [&str; 6] = ["Red", "Green", "Blue", "Cyan", "Magenta", "Yellow"];
@@ -582,7 +584,7 @@ fn wb_rows(c: &Ctx) -> Vec<Row> {
 // ---------------------------------------------------------------------------------------------------------- HDMI Signalling
 
 pub fn signalling() -> Page {
-    child("signalling", "HDMI Signalling", "cable").reads(signal_reads).rows(signal_rows).chip(chip)
+    child("signalling", names::plain("signalling"), "cable").reads(signal_reads).rows(signal_rows).chip(chip)
 }
 
 const SIGNAL_KEYS: [&str; 7] = ["colorimetry", "eotf", "masteringPeak", "masteringColor", "maxCLL", "maxFALL", "dolbyVSVDBVer"];
@@ -613,6 +615,55 @@ fn signal_rows(c: &Ctx) -> Vec<Row> {
         true,
         vec![Op::Act { uri: format!("{SERVICE}/resetSystemSettings"), payload: json!({"category": "other", "keys": SIGNAL_KEYS}) }, Op::Refresh],
     )));
+    rows
+}
+
+// ---------------------------------------------------------------------------------------------------------- Zoom and shift
+
+pub fn zoom() -> Page {
+    child("zoom", "Zoom and shift", "maximize-2").reads(zoom_reads).rows(zoom_rows).chip(chip)
+}
+
+const ZOOM_KEYS: [&str; 7] = ["arcPerApp", "vertZoomVRatio", "vertZoomVPosition", "allDirZoomHRatio", "allDirZoomVRatio", "allDirZoomHPosition", "allDirZoomVPosition"];
+
+fn zoom_reads(c: &Ctx) -> Vec<Read> {
+    c.input_app().map(|app| vec![Read::lg_app("aspectRatio", &ZOOM_KEYS, &app)]).unwrap_or_default()
+}
+
+/// LG's two zoom aspect ratios and their ratio and position keys (the TV's own list for each key gives the limits). A zoom is left by
+/// choosing an aspect ratio on the Mode tab, so this page lists only the rows of the zoom in force.
+fn zoom_rows(c: &Ctx) -> Vec<Row> {
+    let app = c.input_app();
+    let mode = c.lg.opt_text("aspectRatio.arcPerApp").unwrap_or_default();
+    let mut rows = vec![per_app(
+        c,
+        c.seg(
+            Spec::new("aspectRatio.arcPerApp")
+                .id("zoommode")
+                .tab(0)
+                .icon("maximize-2")
+                .label("Zoom")
+                .app(app.clone())
+                .help("Vertical zoom stretches the picture up and down. 4-way zoom also moves it sideways. Pick an aspect ratio on the Mode tab to leave a zoom.")
+                .options(&["Vertical", "4-way"])
+                .values(&["vertZoom", "allDirZoom"]),
+        ),
+        "aspectRatio.arcPerApp",
+    )];
+    let row = |key: &str, label: &str, icon: &str, help: &str, shown: bool, min: f64| {
+        let ds = format!("aspectRatio.{key}");
+        let mut r = per_app(c, c.range(Spec::new(&ds).id(key).tab(0).icon(icon).label(label).help(help).app(app.clone()).range(min, 9.0, 1.0)), &ds);
+        r.visible &= shown;
+        r
+    };
+    let vert = mode == "vertZoom";
+    let all = mode == "allDirZoom";
+    rows.push(row("vertZoomVRatio", "Zoom", "maximize-2", "How far the picture is stretched up and down.", vert, 0.0));
+    rows.push(row("vertZoomVPosition", "Shift up or down", "rectangle-horizontal", "Moves the stretched picture up or down.", vert, -9.0));
+    rows.push(row("allDirZoomHRatio", "Zoom across", "maximize-2", "How far the picture is stretched from side to side.", all, 0.0));
+    rows.push(row("allDirZoomVRatio", "Zoom up and down", "maximize-2", "How far the picture is stretched up and down.", all, 0.0));
+    rows.push(row("allDirZoomHPosition", "Shift left or right", "rectangle-horizontal", "Moves the picture left or right.", all, -9.0));
+    rows.push(row("allDirZoomVPosition", "Shift up or down", "rectangle-horizontal", "Moves the picture up or down.", all, -9.0));
     rows
 }
 
@@ -669,6 +720,39 @@ mod tests {
         let act = mode.act.as_ref().unwrap();
         assert!(matches!(&act(Arg::Index(1))[..], [Op::Lg { value, .. }] if value == "filmMaker"));
         assert!(act(Arg::Index(2)).is_empty());
+    }
+
+    #[test]
+    fn detail_and_motion_are_one_tab_and_the_names_are_plain_with_lgs_in_the_help() {
+        let w = picture_world();
+        let r = rows(&w.ctx());
+        assert_eq!(page().tabs.len(), 5);
+        let tab = |id: &str| by_id(&r, id).tab;
+        assert_eq!((tab("picture.sharpness"), tab("picture.truMotionMode"), tab("picture.motionPro"), tab("picture.filmMakerMode"), tab("reset")), (3, 3, 3, 4, 4));
+        assert!(r.iter().all(|row| row.tab < 5));
+        let contrast = by_id(&r, "picture.dynamicContrast");
+        assert_eq!(contrast.label, "Dynamic contrast");
+        assert!(contrast.help.ends_with("LG calls this \u{201c}Auto Dynamic Contrast\u{201d}."));
+        assert_eq!(by_id(&r, "finetune").label, "Fine-tune colours");
+    }
+
+    #[test]
+    fn the_mode_tab_links_ambient_light_with_its_state_and_zoom_and_shift_for_the_input_in_front() {
+        let w = picture_world();
+        let r = rows(&w.ctx());
+        assert_eq!((by_id(&r, "ambient").tab, by_id(&r, "ambient").value.as_str()), (0, "Not available"));
+        let zoom = by_id(&r, "zoom");
+        assert!(zoom.tab == 0 && matches!(&(zoom.act.as_ref().unwrap())(Arg::Press)[..], [Op::Open { page, .. }] if page == "zoom"));
+    }
+
+    #[test]
+    fn zoom_and_shift_lists_only_the_rows_of_the_zoom_in_force() {
+        let mut w = World::new(lg_with(&[("aspectRatio", json!({"settings": {"arcPerApp": "allDirZoom", "allDirZoomHRatio": 2, "vertZoomVRatio": 1}}))], &[]));
+        w.topics.set_channel("foreground", json!({"app": "com.webos.app.hdmi1", "home": false}));
+        let shown = |w: &World| zoom_rows(&w.ctx()).into_iter().filter(|r| r.visible).map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(shown(&w), ["zoommode", "allDirZoomHRatio", "allDirZoomVRatio", "allDirZoomHPosition", "allDirZoomVPosition"]);
+        let w = World::new(lg_with(&[("aspectRatio", json!({"settings": {"arcPerApp": "vertZoom"}}))], &[]));
+        assert_eq!(shown(&w), ["zoommode", "vertZoomVRatio", "vertZoomVPosition"]);
     }
 
     #[test]

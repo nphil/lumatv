@@ -54,8 +54,8 @@ pub mod widgets;
 /// tabs and the page then calls `section`.
 pub fn all() -> Vec<Page> {
     vec![
-        picture::page().section_head("picture"),
-        sound::page().section("sound"),
+        picture::page(),
+        sound::page(),
         inputs::page(),
         network::page(),
         remote::page().section("remote"),
@@ -66,7 +66,7 @@ pub fn all() -> Vec<Page> {
         // the sections they were are now pages of the section that holds their job
         privacy::page().demoted("profiles"),
         ai::page().demoted("profiles"),
-        ambient::page().demoted("picture"),
+        ambient::page(),
         game_optimizer::page(),
         prewarm::page(),
         privacy::held(),
@@ -105,6 +105,7 @@ pub fn all() -> Vec<Page> {
         picture::fine_tune(),
         picture::white_balance(),
         picture::signalling(),
+        picture::zoom(),
         sound::equalizer(),
         sound::hdmi_audio(),
         sound::usb(),

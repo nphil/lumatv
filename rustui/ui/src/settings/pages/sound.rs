@@ -14,11 +14,11 @@ use crate::settings::row::{Arg, Op, Row};
 use serde_json::{Value, json};
 
 pub fn page() -> Page {
-    Page::new("sound", "Sound", "volume-2").rail().tabs(&["Output", "Mode", "Advanced", "Devices"]).reads(reads).rows(rows).summary(summary)
+    Page::new("sound", "Sound", "volume-2").section("sound").reads(reads).rows(rows).summary(summary)
 }
 
 fn child(id: &'static str, title: &'static str, icon: &'static str) -> Page {
-    Page::new(id, title, icon).parent("sound").back("Sound")
+    Page::new(id, title, icon).parent("sound")
 }
 
 pub fn equalizer() -> Page {
@@ -26,7 +26,7 @@ pub fn equalizer() -> Page {
 }
 
 pub fn hdmi_audio() -> Page {
-    child("hdmiaudio", "HDMI input audio", "cable").reads(hdmi_reads).rows(hdmi_rows)
+    child("hdmiaudio", names::plain("hdmiaudio"), "cable").reads(hdmi_reads).rows(hdmi_rows)
 }
 
 pub fn usb() -> Page {
@@ -245,10 +245,10 @@ fn rows(c: &Ctx) -> Vec<Row> {
                 .names(names::SOUND_OUTPUT)
                 .values(&OUTPUT_VALUES)
                 .in_force(&out)
-                .help("Where the TV's sound goes. Bluetooth speakers are paired on their own page."),
+                .help("Where the TV's sound goes. Bluetooth speakers are paired under Network & devices."),
         ),
     );
-    // Always shown: the receiver plugin's switch is on its page, and must stay reachable whatever the sound out is.
+    // A plugin's link shows only while the plugin is on; it is switched on from the Plugins section.
     let rx_off = super::receiver::off(c);
     rows.push(
         Row::link("receiver")
@@ -256,7 +256,7 @@ fn rows(c: &Ctx) -> Vec<Row> {
             .icon("boom-box")
             .label("Receiver")
             .help("The receiver's own volume, input and sound modes.")
-            .value(if rx_off { "Off" } else { "" })
+            .visible(super::receiver::on(c))
             .does(go("receiver")),
     );
     rows.push(
@@ -265,7 +265,7 @@ fn rows(c: &Ctx) -> Vec<Row> {
             .icon("audio-lines")
             .label("Dolby TrueHD & Atmos passthrough")
             .help("Dolby TrueHD from an app to the receiver, unchanged.")
-            .value(if super::audio_passthrough::off(c) { "Off" } else { "" })
+            .visible(!super::audio_passthrough::off(c))
             .does(go("audio-passthrough")),
     );
     rows.push(
@@ -275,6 +275,7 @@ fn rows(c: &Ctx) -> Vec<Row> {
             .label("Voice assistant")
             .help("Talk to Home Assistant through the TV's microphone.")
             .value(&super::voice_assistant::summary(c))
+            .visible(super::voice_assistant::on(c))
             .does(go("voice-assistant")),
     );
     let level = rc.and_then(|r| r.get("volumeAbs")).and_then(Value::as_f64);
@@ -309,8 +310,8 @@ fn rows(c: &Ctx) -> Vec<Row> {
             Spec::new("sound.soundOutputDigital")
                 .tab(0)
                 .icon("cable")
-                .label("Digital sound output")
-                .help("Pass through hands the original soundtrack to the receiver. Applies to every input and app.")
+                .label(names::plain("sound.soundOutputDigital"))
+                .help(&names::help("sound.soundOutputDigital", "Pass through hands the original soundtrack to the receiver. Applies to every input and app."))
                 .options(&["Auto", "PCM", "Pass through"])
                 .values(&DIGITAL_VALUES),
         )
@@ -332,7 +333,6 @@ fn rows(c: &Ctx) -> Vec<Row> {
         Arg::Toggle(v) => vec![Op::Lg { ds: "sound.soundOutput".into(), value: json!(if v { "tv_speaker_external_arc" } else { "external_arc" }), app: None }],
         _ => Vec::new(),
     }));
-    rows.push(Row::link("btaudio").tab(0).icon("headphones").label("Bluetooth Speakers").does(go("btaudio")));
     rows.push(
         Row::link("usbsound")
             .tab(0)
@@ -408,9 +408,9 @@ fn rows(c: &Ctx) -> Vec<Row> {
             Spec::new("sound.tvSetupConfiguration")
                 .tab(2)
                 .icon("monitor-speaker")
-                .label("Installation Type")
+                .label(names::plain("sound.tvSetupConfiguration"))
                 .names(names::TV_SETUP)
-                .help("Tunes the TV's speakers for a stand or a wall mount."),
+                .help(&names::help("sound.tvSetupConfiguration", "Tunes the TV's speakers for a stand or a wall mount.")),
         ),
         tv && out != "external_arc",
         TV_ONLY,
@@ -432,9 +432,9 @@ fn rows(c: &Ctx) -> Vec<Row> {
             Spec::new("general.tvOnSound")
                 .tab(2)
                 .icon("bell")
-                .label("TV Power Sound Volume")
+                .label(names::plain("general.tvOnSound"))
                 .names(names::LOW_TO_HIGH)
-                .help("The sound the TV makes when it turns on or off."),
+                .help(&names::help("general.tvOnSound", "The sound the TV makes when it turns on or off.")),
         ),
     );
     let mut apply =
@@ -476,8 +476,8 @@ fn rows(c: &Ctx) -> Vec<Row> {
         Row::link("hdmiaudio")
             .tab(3)
             .icon("cable")
-            .label("Select HDMI Input Audio Format")
-            .help("Bitstream or PCM, for each HDMI input.")
+            .label(names::plain("hdmiaudio"))
+            .help(&names::help("hdmiaudio", "Bitstream or PCM, for each HDMI input."))
             .visible(hdmi_listed)
             .does(go("hdmiaudio")),
     );
@@ -486,8 +486,8 @@ fn rows(c: &Ctx) -> Vec<Row> {
             Spec::new("sound.lgSoundSync")
                 .tab(3)
                 .icon("cable")
-                .label("LG Sound Sync")
-                .help("Lets the remote set the volume of a sound bar on the optical out.")
+                .label(names::plain("sound.lgSoundSync"))
+                .help(&names::help("sound.lgSoundSync", "Lets the remote set the volume of a sound bar on the optical out."))
                 .lg_shown(),
         ),
         out == "external_optical",
@@ -498,8 +498,8 @@ fn rows(c: &Ctx) -> Vec<Row> {
             Spec::new("sound.soundAlive")
                 .tab(3)
                 .icon("boom-box")
-                .label("TV Sound Mode Share")
-                .help("Gives a LG sound bar on HDMI the sound mode of the TV's speakers.")
+                .label(names::plain("sound.soundAlive"))
+                .help(&names::help("sound.soundAlive", "Gives a LG sound bar on HDMI the sound mode of the TV's speakers."))
                 .lg_shown(),
         ),
         to_rx,
@@ -520,9 +520,9 @@ fn rows(c: &Ctx) -> Vec<Row> {
             Spec::new("sound.digitalAudioPriority")
                 .tab(3)
                 .icon("audio-lines")
-                .label("DTV Audio Setting")
+                .label(names::plain("sound.digitalAudioPriority"))
                 .names(names::DTV_AUDIO)
-                .help("The digital audio format a broadcast is played in, when it offers more than one."),
+                .help(&names::help("sound.digitalAudioPriority", "The digital audio format a broadcast is played in, when it offers more than one.")),
         ),
     );
     rows
@@ -750,7 +750,7 @@ mod tests {
         let w = tv("external_arc", "standard");
         let r = rows(&w.ctx());
         assert_eq!(summary(&w.ctx()), "Receiver");
-        assert!(by_id(&r, "receiver").visible && by_id(&r, "tvtoo").enabled && !by_id(&r, "tvtoo").on);
+        assert!(by_id(&r, "tvtoo").enabled && !by_id(&r, "tvtoo").on);
         let balance = by_id(&r, "sound.audioBalance");
         assert!(!balance.enabled && balance.detail == "Needs the TV speakers");
         assert!(by_id(&r, "sound.autoVolume").enabled, "the receiver counts for automatic volume");
@@ -835,14 +835,15 @@ mod tests {
     }
 
     #[test]
-    fn with_the_receiver_plugin_off_its_page_stays_reachable_and_the_volume_says_why_it_is_empty() {
+    fn with_the_receiver_plugin_off_its_link_is_gone_and_the_volume_says_why_it_is_empty() {
         let mut w = tv("tv_speaker", "standard");
         w.topics.set_helper("plugins", json!({"firstParty": [{"id": "denon-receiver", "state": "off"}]}));
         w.topics.set_helper("receiver", json!({"enabled": false, "reachable": false, "fresh": false}));
         let r = rows(&w.ctx());
-        let link = by_id(&r, "receiver");
-        assert!(link.visible && link.value == "Off", "the way to its switch, with the sound on the TV speakers");
-        assert!(matches!(&(link.act.as_ref().unwrap())(Arg::Press)[..], [Op::Open { page, .. }] if page == "receiver"));
+        assert!(!by_id(&r, "receiver").visible && r.iter().all(|row| row.id != "btaudio"), "plugin links wait for the plugin; Bluetooth speakers live under Network & devices");
+        w.topics.set_helper("plugins", json!({"firstParty": [{"id": "denon-receiver", "state": "on"}]}));
+        let link = by_id(&rows(&w.ctx()), "receiver").visible;
+        assert!(link);
         assert_eq!(by_id(&r, "rcvolume").detail, "Receiver plugin is off");
     }
 
