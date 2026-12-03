@@ -880,7 +880,7 @@ shell)
     if [ -z "$bad" ]; then pass shell "$detail"; else fail shell "$detail"; fi
     ;;
 rust)
-    asked=$(echo "${LUMATV_RUST_KINDS:-home osd toast format alert quick picker drawer settings cameras saver menu confirm switcher cards popup capture layout entry keyboard ai banner displaylab guide}" | tr ',' ' ')
+    asked=$(echo "${LUMATV_RUST_KINDS:-home osd toast format alert quick picker drawer settings cameras saver menu confirm switcher cards popup capture layout entry keyboard ai banner displaylab guide clock}" | tr ',' ' ')
     home; sleep 3
     k0=$(rust_kinds_on)
     ctl shell > $OUT/rust-start.json
