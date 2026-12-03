@@ -98,6 +98,7 @@ pub mod hue_rest;
 pub mod hue_store;
 pub mod images;
 pub mod live;
+pub mod channels;
 pub mod lgchannels;
 pub mod log;
 pub mod luna;

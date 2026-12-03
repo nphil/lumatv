@@ -188,6 +188,8 @@ pub struct Api {
     pub profiles: Arc<crate::profiles::Profiles>,
     pub privacy: Arc<lumatv_privacy::Privacy>,
     pub lgchannels: Arc<crate::lgchannels::Channels>,
+    /// The channel list and scans of Settings' Auto tuning, Channel tuning and Channel Manager (`/v1/channels/...`).
+    pub channels: crate::channels::Channels,
     pub receiver_tx: Sender<receiver::Cmd>,
     pub feeds_tx: Sender<homefeeds::Cmd>,
     /// Game mode's requests (`/v1/gamemode`), answered by the foreground-priority thread.
@@ -507,6 +509,7 @@ impl Api {
             .chain(crate::profiles::ROUTES.iter())
             .chain(crate::privacy::ROUTES.iter())
             .chain(crate::lgchannels::ROUTES.iter())
+            .chain(crate::channels::ROUTES.iter())
             .chain(crate::scrypted::routes::ROUTES.iter())
             .chain(crate::onhome::ROUTES.iter())
             .chain(crate::guidedata::ROUTES.iter())
@@ -892,6 +895,7 @@ impl Handler for Api {
                 crate::privacy::handle(&self.privacy, request, rest, self.profiles.can_admin())
             }
             ["v1", "lgchannels"] => crate::lgchannels::handle(&self.lgchannels, request, self.profiles.can_admin()),
+            ["v1", "channels", rest @ ..] => self.channels.handle(request, rest, self.profiles.can_admin()),
             ["v1", "image", root, file] if get => self.images.serve(request, root, file),
             ["v1", "images"] if get => self.ok(self.images.status()),
             ["v1", "cameras", rest @ ..] => self.cameras.handle(request, rest),
@@ -1007,6 +1011,7 @@ mod tests {
                 profiles: crate::profiles::Profiles::open(&ctx),
                 privacy: crate::privacy::new(&ctx),
                 lgchannels: Arc::new(crate::lgchannels::Channels::new(ctx.paths.data_dir.clone(), &ctx.config.luna.send)),
+                channels: crate::channels::Channels::new(ctx.paths.data_dir.clone(), &ctx.config.luna.send, || None),
                 started_at: 1000,
                 data_dir: "/var/lib/test".into(),
                 fetch_backend: json!({"backend": "test"}),
@@ -1114,6 +1119,7 @@ mod tests {
                 + crate::profiles::ROUTES.len()
                 + crate::privacy::ROUTES.len()
                 + crate::lgchannels::ROUTES.len()
+                + crate::channels::ROUTES.len()
                 + crate::scrypted::routes::ROUTES.len()
                 + crate::onhome::ROUTES.len()
                 + crate::guidedata::ROUTES.len()

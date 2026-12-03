@@ -443,6 +443,10 @@ impl Service {
             onhome,
             privacy,
             lgchannels,
+            channels: {
+                let hub = ctx.hub.clone();
+                crate::channels::Channels::new(paths.data_dir.clone(), &config.luna.send, move || crate::channels::tuner_busy(&hub))
+            },
             capture: crate::capture::Capture::new(&config.capture),
             previews: crate::previews::Previews::new(&config, &paths, ctx.hub.clone()),
             displaylab,
