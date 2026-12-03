@@ -326,8 +326,10 @@ impl ClockPage {
         typed.push(d);
         let n: u32 = typed.parse().unwrap_or(0);
         let (h, m) = match typed.len() {
-            1 | 2 => (n, u32::from(alarm.minute)),
-            3 => (n / 100, n % 100),
+            1 => (n, u32::from(alarm.minute)),
+            // two digits are an hour, or an hour and the first digit of the minutes when they are no hour ("73" is 7:3x)
+            2 if n < 24 => (n, u32::from(alarm.minute)),
+            2 => (n / 10, n % 10 * 10),
             _ => (n / 100, n % 100),
         };
         if h < 24 && m < 60 {
