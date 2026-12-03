@@ -11,6 +11,7 @@ pub mod bluetooth;
 pub mod buttons;
 pub mod cameras;
 pub mod capture;
+pub mod channels;
 pub mod dashboards;
 pub mod game_optimizer;
 pub mod gaming;
@@ -112,6 +113,9 @@ pub fn all() -> Vec<Page> {
         sound::usb(),
         receiver::page(),
         tuner::page(),
+        channels::auto(),
+        channels::tune(),
+        channels::manager(),
         guide_data::page(),
         plex::page(),
         ha_device::page(),

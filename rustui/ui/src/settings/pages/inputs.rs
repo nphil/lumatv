@@ -327,6 +327,10 @@ fn live_tv_rows(c: &Ctx, rows: &mut Vec<Row>) {
     colour.enabled = live && c.lg.usable("channel.analogSystemColor");
     colour.detail = if live { String::new() } else { "Live TV only".into() };
     rows.push(lg_channels(c));
+    // after LG's own switch: at 200% text a disabled row below the first three could not be reached, and this switch is often disabled
+    for link in super::channels::links() {
+        rows.push(link.tab(LIVE));
+    }
     rows.push(
         c.choice(
             Spec::new("channel.autoscanChannelGroup")
@@ -518,7 +522,10 @@ mod tests {
         assert!(!by_id(&r, "channel.analogSystemColor").enabled && by_id(&r, "channel.analogSystemColor").detail == "Live TV only");
         assert_eq!(by_id(&r, "channel.analogSystemColor").value, "NTSC");
         assert!(!by_id(&r, "option.interactive-service").visible, "no ATSC 3.0 tuner");
-        assert!(r.iter().filter(|x| x.tab == LIVE).all(|x| !x.id.starts_with("auto") && !x.id.starts_with("channeltun")), "tuning is not a hand-off to LG");
+        for page in ["autotune", "chantune", "chanmanager"] {
+            let ops = (by_id(&r, page).act.as_ref().unwrap())(Arg::Press);
+            assert!(matches!(&ops[..], [Op::Open { page: to, .. }] if to == page), "{page} opens LumaTV's own page, not LG's");
+        }
         assert!(!by_id(&r, "tuner").visible && !by_id(&r, "guidedata").visible, "the plugins are not running");
         w.docs.set("atsc3", json!({"configs": {"system.supportATSC3tuner": true}}));
         w.topics.set_channel("foreground", json!({"app": "com.webos.app.livetv"}));

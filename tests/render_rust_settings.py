@@ -166,6 +166,39 @@ SCENES += [
     Scene('game-optimizer-dashboard', 'gameopt', lg=game_lg, foreground=GAME_FRONT, keys=['up', 'right', 'right', 'right', 'down']),
 ]
 
+# ---- Channels: the helper's list and what its scan or tuner is doing (`GET /v1/channels`, `/v1/channels/status`)
+def chan_entry(i, number, name, rf, hidden=False, favorites=()):
+    return {'id': '1_%d_%s_0_0_0' % (rf, number.replace('-', '_')), 'number': number, 'name': name, 'rf': rf, 'hidden': hidden, 'favorites': list(favorites)}
+
+
+CHAN_ENTRIES = [chan_entry(0, '7-1', 'KABC-DT', 7, favorites=['A']), chan_entry(1, '7-2', 'Laff', 7, hidden=True), chan_entry(2, '9-1', 'KCAL', 9, favorites=['A', 'B']),
+                chan_entry(3, '11-1', 'KTLA', 11), chan_entry(4, '13-1', 'KCOP', 13, hidden=True), chan_entry(5, '29-1', 'KOCE', 29, favorites=['B'])]
+CHAN_LIST = {'mode': 'antenna', 'backup': {'at': 1, 'count': 6},
+             'groups': [{'id': '200', 'name': 'A', 'channels': [CHAN_ENTRIES[2]['id'], CHAN_ENTRIES[0]['id']]}, {'id': '201', 'name': 'B', 'channels': [CHAN_ENTRIES[5]['id'], CHAN_ENTRIES[2]['id']]}],
+             'channels': CHAN_ENTRIES}
+CHAN_IDLE = {'scan': {'phase': 'idle'}, 'tune': None, 'backup': {'at': 1, 'count': 6}, 'busy': None}
+CHAN_RUNNING = dict(CHAN_IDLE, scan={'phase': 'running', 'kind': 'full', 'progress': 42, 'rf': 18, 'found': 9, 'stopping': False})
+CHAN_DONE = dict(CHAN_IDLE, scan={'phase': 'done', 'kind': 'full', 'progress': 100, 'result': {
+    'kind': 'full', 'stopped': False, 'before': 6, 'found': 8, 'new': 3, 'gone': 1, 'hidden': 2, 'favorites': 3, 'missing': 1}})
+CHAN_TUNED = dict(CHAN_IDLE, tune={'rf': 29, 'locked': True, 'strength': 58, 'quality': 76, 'state': 'TUNE_COMPLETED', 'in_list': True,
+                                   'found': {'major': 29, 'minor': 1, 'name': 'KOCE'}})
+
+
+def chan_routes(status):
+    return {'GET /v1/channels': lambda b: CHAN_LIST, 'GET /v1/channels/status': lambda b: status}
+
+
+SCENES += [
+    Scene('autotune', 'autotune', routes=chan_routes(CHAN_IDLE), keys=['right']),
+    Scene('autotune-confirm', 'autotune', routes=chan_routes(CHAN_IDLE), keys=['right', 'down', 'ok']),
+    Scene('autotune-running', 'autotune', routes=chan_routes(CHAN_RUNNING), keys=['right']),
+    Scene('autotune-result', 'autotune', routes=chan_routes(CHAN_DONE), keys=['right']),
+    Scene('chantune', 'chantune', routes=chan_routes(CHAN_TUNED), keys=['right']),
+    Scene('chanmanager', 'chanmanager', routes=chan_routes(CHAN_IDLE), keys=['right']),
+    Scene('chanmanager-menu', 'chanmanager', routes=chan_routes(CHAN_IDLE), keys=['right', 'down', 'ok']),
+    Scene('chanmanager-favourites', 'chanmanager', routes=chan_routes(CHAN_IDLE), keys=['right', 'up', 'right', 'down']),
+]
+
 WIFI_STATUS = {'returnValue': True, 'wired': {'state': 'disconnected'}, 'wifi': {
     'state': 'connected', 'ssid': "Nate's Home", 'signalBars': 3, 'signalLevel': -58, 'channelFrequency': 5180, 'ipAddress': '192.168.1.57',
     'netmask': '255.255.255.0', 'gateway': '192.168.1.1', 'dns1': '192.168.1.1', 'method': 'dhcp'}}
