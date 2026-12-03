@@ -43,7 +43,32 @@ fn summary(c: &Ctx) -> String {
 }
 
 fn reads(_: &Ctx) -> Vec<Read> {
-    vec![Read::lg("network", &["wolwowlOnOff", "deviceName", "ipv6Enable", "bleAdvertisingOnOff"]), super::bluetooth::features_read()]
+    vec![
+        Read::lg("network", &["wolwowlOnOff", "deviceName", "ipv6Enable", "bleAdvertisingOnOff"]),
+        Read::lg("other", &["supportAirplay"]),
+        Read::Watch { name: "airplay", uri: AIRPLAY_STATUS, payload: json!({}) },
+        Read::Watch { name: "airplayrun", uri: AIRPLAY_RUNNING, payload: json!({}) },
+        super::bluetooth::features_read(),
+    ]
+}
+
+const AIRPLAY_STATUS: &str = "luna://airplay.service/getStatus";
+const AIRPLAY_RUNNING: &str = "luna://com.webos.service.airplayadaptor/airplayStatus";
+/// The one hand-off to an LG screen Settings makes: the AirPlay app's own page, where the code, the password and HomeKit are set (they live
+/// in that app's private store and have no luna method).
+const AIRPLAY_PAGE: &str = "luna://airplay.service/showAirplayPage";
+
+/// What the AirPlay row says. LG's AirPlay service runs only while a session or the AirPlay app is up, so an answer that is an error
+/// ("service not running"), or no answer yet, is Off and not a fault.
+fn airplay_status(status: &Value, running: &Value) -> &'static str {
+    let flag = |d: &Value, k: &str| d.get("returnValue").and_then(Value::as_bool) != Some(false) && d.get(k).and_then(Value::as_bool) == Some(true);
+    if flag(running, "airplayRunning") {
+        "In use"
+    } else if flag(status, "airplayEnabled") {
+        "On"
+    } else {
+        "Off"
+    }
 }
 
 fn opened(_: &Ctx) -> Vec<Op> {
@@ -146,6 +171,19 @@ fn rows(c: &Ctx) -> Vec<Row> {
     }]));
     rows.push(c.toggle(Spec::new("network.ipv6Enable").tab(2).on_off("true", "false").icon("globe").label("IPv6").lg_shown()));
     rows.push(c.toggle(Spec::new("network.bleAdvertisingOnOff").tab(BLUETOOTH).icon("radio").label("Wake from a phone (Bluetooth)").help("Lets a phone turn the TV on over Bluetooth. Uses a little power while off.").lg_shown()));
+
+    // ---- AirPlay: both rows are left out where the TV says it has no AirPlay
+    let airplay = c.lg.is("other.supportAirplay", "true");
+    rows.push(Row::info("airplay").tab(2).icon("cast").label("AirPlay").value(airplay_status(c.docs.get("airplay"), c.docs.get("airplayrun"))).visible(airplay));
+    rows.push(
+        Row::link("airplaysettings")
+            .tab(2)
+            .icon("cast")
+            .label("AirPlay & HomeKit settings")
+            .help("Opens LG's own AirPlay page: it is LG's screen, not LumaTV's. The access code, password and HomeKit are set there.")
+            .visible(airplay)
+            .does(vec![Op::Act { uri: AIRPLAY_PAGE.into(), payload: json!({}) }]),
+    );
 
     // ---- Bluetooth
     rows.push(Row::link("btaudio").tab(BLUETOOTH).icon("headphones").label("Speakers").help("Bluetooth speakers and headphones that play the TV's sound.").does(go("btaudio")));
@@ -410,6 +448,30 @@ mod tests {
         let mut w = World::new(lg_with(&[("network", json!({"settings": {"wolwowlOnOff": "true", "deviceName": "Living room", "ipv6Enable": "false"}}))], &[]));
         w.docs.set("net", json!({"returnValue": true, "wifi": {"state": "connected", "ssid": "Nate's Home", "signalLevel": -50, "ipAddress": "192.168.1.9", "channelFrequency": 5180, "method": "dhcp"}, "wired": {"state": "disconnected"}}));
         w
+    }
+
+    #[test]
+    fn the_airplay_row_reads_on_in_use_or_off_and_hides_where_the_tv_has_none() {
+        let mut w = World::new(lg_with(&[("other", json!({"settings": {"supportAirplay": true}}))], &[]));
+        let r = rows(&w.ctx());
+        assert_eq!(by_id(&r, "airplay").value, "Off", "no answer yet");
+        w.docs.set("airplay", json!({"returnValue": false, "errorText": "airplay.service is not running"}));
+        assert_eq!(by_id(&rows(&w.ctx()), "airplay").value, "Off", "a service that is not running is off, not a fault");
+        w.docs.set("airplay", json!({"returnValue": true, "airplayEnabled": true}));
+        assert_eq!(by_id(&rows(&w.ctx()), "airplay").value, "On");
+        w.docs.set("airplayrun", json!({"returnValue": true, "airplayRunning": true}));
+        assert_eq!(by_id(&rows(&w.ctx()), "airplay").value, "In use");
+        let off = World::new(lg_with(&[("other", json!({"settings": {"supportAirplay": false}}))], &[]));
+        let r = rows(&off.ctx());
+        assert!(!by_id(&r, "airplay").visible && !by_id(&r, "airplaysettings").visible);
+    }
+
+    #[test]
+    fn the_airplay_hand_off_opens_only_lgs_airplay_page() {
+        let w = World::new(lg_with(&[("other", json!({"settings": {"supportAirplay": true}}))], &[]));
+        let r = rows(&w.ctx());
+        let ops = (by_id(&r, "airplaysettings").act.as_ref().unwrap())(Arg::Press);
+        assert!(matches!(&ops[..], [Op::Act { uri, .. }] if uri == "luna://airplay.service/showAirplayPage"));
     }
 
     #[test]
