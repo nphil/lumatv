@@ -1730,6 +1730,22 @@ mod tests {
         assert_eq!(state.panel_want(), 0.5);
     }
 
+    #[test]
+    fn a_held_up_or_down_under_the_saver_leaves_the_panel_dim_alone() {
+        use crate::input::code::{KEY_DOWN, KEY_ENTER, KEY_UP};
+        let (mut state, _dir) = state_with("saver");
+        state.shell_rust.ui_state = json!({"saver": true});
+        state.care_key_at(5_000_000_000, KEY_UP);
+        state.care_key_at(6_000_000_000, KEY_DOWN);
+        assert_eq!(state.panel.hold_until_ns(), 0, "the dim delay is not pushed back");
+        state.care_key_at(7_000_000_000, KEY_ENTER);
+        assert!(state.panel.hold_until_ns() > 7_000_000_000, "any other key holds the dim off");
+        let held = state.panel.hold_until_ns();
+        state.shell_rust.ui_state = Value::Null;
+        state.care_key_at(9_000_000_000, KEY_UP);
+        assert!(state.panel.hold_until_ns() > held, "without the saver Up is an ordinary key");
+    }
+
     /// A card of `app` brought to the front.
     fn front_card(state: &mut State, surface: u32, app: &str) {
         let id = state.scene.create_window(crate::surface::SurfaceId(surface));

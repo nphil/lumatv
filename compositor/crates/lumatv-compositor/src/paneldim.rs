@@ -332,6 +332,11 @@ impl PanelDim {
     }
 
     /// Whether the user's value is below where they put it, or a write that may have changed it is still unconfirmed.
+    #[cfg(test)]
+    pub(crate) fn hold_until_ns(&self) -> u64 {
+        self.hold_until_ns
+    }
+
     pub fn dimmed(&self) -> bool {
         self.held.as_ref().is_some_and(|h| h.written != h.orig || h.confirmed != h.orig)
     }
@@ -743,21 +748,35 @@ impl State {
     }
 
     /// [`State::care_input`], with or without the wake of LG's saver: the Power key asks for standby and does not wake the screen it is
-    /// about to turn off.
+    /// already waking.
     pub fn care_input_with(&mut self, wake_saver: bool) {
-        self.care_input_at(crate::output::monotonic_ns(), wake_saver);
+        self.care_input_at(crate::output::monotonic_ns(), wake_saver, true);
     }
 
-    /// [`State::care_input_with`] at `now`, on the clock `tick_at` is given (tests drive both).
-    pub fn care_input_at(&mut self, now: u64, wake_saver: bool) {
+    /// A key's care: Up and Down held while the Rust saver is up speed its drift (an easter egg), so they must not put the panel's brightness
+    /// back or push its dim later; the saver is still woken by every other key.
+    pub fn care_key(&mut self, code: u32) {
+        self.care_key_at(crate::output::monotonic_ns(), code);
+    }
+
+    /// [`State::care_key`] at `now`.
+    pub fn care_key_at(&mut self, now: u64, code: u32) {
+        let saver_speed = matches!(code, crate::input::code::KEY_UP | crate::input::code::KEY_DOWN) && self.shell_rust_saver_up();
+        self.care_input_at(now, true, !saver_speed);
+    }
+
+    /// [`State::care_input_with`] at `now`, on the clock `tick_at` is given (tests drive both). `panel` false leaves the panel dim alone.
+    pub fn care_input_at(&mut self, now: u64, wake_saver: bool, panel: bool) {
         self.nooperation_activity();
         self.vwin_input(now);
         if wake_saver {
             self.wake_lg_saver();
         }
         self.scene.input(now);
-        let call = self.panel.input(now);
-        self.panel_send(call);
+        if panel {
+            let call = self.panel.input(now);
+            self.panel_send(call);
+        }
     }
 
     fn panel_send(&mut self, call: Option<Call>) {

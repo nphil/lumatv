@@ -194,7 +194,7 @@ fn with_nothing_set_in_the_theme_an_idle_home_dims_the_panel_to_the_shipped_leve
     });
     assert_eq!(tv.value(), 68, "round(80 x 0.85)");
     server.eval(move |s| {
-        s.care_input_at(t, true);
+        s.care_input_at(t, true, true);
         deliver(s);
         deliver(s);
         run(s, t, 1_000);
@@ -215,7 +215,7 @@ fn a_key_puts_the_value_back_and_the_journal_goes() {
     });
     assert_eq!(tv.value(), 64);
     server.eval(move |s| {
-        s.care_input_at(t, true);
+        s.care_input_at(t, true, true);
         deliver(s);
         deliver(s);
         assert!(!journal_of().exists());
@@ -264,7 +264,7 @@ fn a_refused_write_stops_panel_dimming() {
         assert_eq!(s.scene.care.home_want(), 0.8);
         assert_eq!(plan(s), (0, false));
         assert!((s.scene.last_plan().home_dim - 0.2).abs() < 0.0001, "refused write dims native Home");
-        s.care_input_at(t, true);
+        s.care_input_at(t, true, true);
         run(s, t, 250);
         assert_eq!(s.scene.last_plan().home_dim, 0.0, "input restores Home");
         assert!(s.journal.iter().any(|l| l.contains("the GPU dim does the work")), "{:?}", s.journal);
