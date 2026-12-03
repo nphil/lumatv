@@ -3161,7 +3161,6 @@ impl Home {
             date: self.date_place(),
             profile_left: self.theme.pointer("/layout/statusBar/profile").and_then(Value::as_str) == Some("left"),
             dirty: ed.dirty(),
-            next_name: "Dashboard".into(),
         })
     }
 
@@ -3170,7 +3169,7 @@ impl Home {
         let want = self.editor.as_ref().and_then(Editor::popup);
         match (want, self.edit_menu.as_ref().map(|m| m.which)) {
             (Some(w), have) if have != Some(w) => {
-                self.edit_menu = self.edit_facts().map(|f| super::edit_menus::Menu::new(w, &f));
+                self.edit_menu = self.edit_facts().and_then(|f| super::edit_menus::Menu::new(w, &f));
             }
             (None, Some(_)) => self.edit_menu = None,
             _ => {}
@@ -3236,16 +3235,13 @@ impl Home {
                 ed.open(Popup::Add);
                 Vec::new()
             }
-            Act::OpenNewDashboard => {
-                ed.open(Popup::NewDashboard);
-                Vec::new()
-            }
+            Act::OpenNewDashboard => Vec::new(),
             Act::ClockStyle(style) => ed.set_option("style", json!(style), now),
             Act::Apps | Act::Wallpaper => {
                 ed.close_popup();
                 Vec::new()
             }
-            Act::Date(_) | Act::ProfileLeft(_) | Act::Dashboard(_) => Vec::new(),
+            Act::Date(_) | Act::ProfileLeft(_) => Vec::new(),
         };
         match act {
             Act::Apps => {
@@ -3259,7 +3255,7 @@ impl Home {
             }
             Act::Date(place) => self.bar_option(super::bar_date::Place::KEY, json!(place.key()), out),
             Act::ProfileLeft(left) => self.bar_option("profile", json!(if left { "left" } else { "right" }), out),
-            // `Act::Dashboard` (the New dashboard sheet's name and Create) is the dashboards' (`home/dashboard.rs`): the list and the helper's copy
+            Act::OpenNewDashboard => self.open_new_dashboard(out),
             _ => {}
         }
         self.edit_outs(outs, out);

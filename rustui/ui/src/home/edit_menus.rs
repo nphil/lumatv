@@ -34,16 +34,6 @@ pub struct Facts {
     pub profile_left: bool,
     /// Something was changed since editing began: "Undo changes" has something to undo.
     pub dirty: bool,
-    /// The name a new dashboard starts with.
-    pub next_name: String,
-}
-
-/// What a sheet asks of the dashboards (the list and the helper are `home/dashboard.rs`'s).
-#[derive(Clone, Debug, PartialEq)]
-pub enum Dash {
-    /// The name field was chosen.
-    Name,
-    Create { copy: bool, name: String },
 }
 
 /// What a key or a click in a pop-up asks of Home.
@@ -66,7 +56,6 @@ pub enum Act {
     Undo,
     /// Add a widget of this type at the "+" spot.
     Add(&'static str),
-    Dashboard(Dash),
 }
 
 fn act_row(id: &str, label: &str, danger: bool) -> Row {
@@ -86,16 +75,17 @@ pub struct Menu {
     pub state: State,
     /// The tile of the Add widget grid the cursor is on (row by row).
     pub tile: usize,
-    /// The New dashboard sheet: a copy of this Home rather than a blank one, and the name.
-    pub copy: bool,
-    pub name: String,
 }
 
 impl Menu {
-    pub fn new(which: Popup, facts: &Facts) -> Self {
-        let mut me = Self { which, state: State::default(), tile: 0, copy: false, name: facts.next_name.clone() };
+    /// The menu of `which`; the New dashboard sheet is the dashboards' (`home/dashboard_sheet.rs`), so it has none here.
+    pub fn new(which: Popup, facts: &Facts) -> Option<Self> {
+        if which == Popup::NewDashboard {
+            return None;
+        }
+        let mut me = Self { which, state: State::default(), tile: 0 };
         me.state = State::new(&me.spec(facts));
-        me
+        Some(me)
     }
 
     pub fn spec(&self, f: &Facts) -> Spec {
@@ -110,11 +100,7 @@ impl Menu {
                 Spec { head: head("plus", "Home", "Add to it, or start another"), rows, notice: None }
             }
             Popup::Add => Spec { head: head("plus", "Add widget", "It goes to the next free spot"), rows: vec![Row::Preview], notice: None },
-            Popup::NewDashboard => Spec {
-                head: head("layers", "New dashboard", "Empty, or a copy of this one"),
-                rows: vec![segments("kind", "Start from", &["Blank", "A copy"], usize::from(self.copy)), act_row("name", &format!("Name: {}", self.name), false), act_row("create", "Create", false)],
-                notice: None,
-            },
+            Popup::NewDashboard => unreachable!("the dashboards' sheet owns it"),
         }
     }
 
@@ -214,12 +200,6 @@ impl Menu {
                 "add" => Act::OpenAdd,
                 "dash" => Act::OpenNewDashboard,
                 "undo" => Act::Undo,
-                "kind" => {
-                    self.copy = index == 1;
-                    Act::None
-                }
-                "name" => Act::Dashboard(Dash::Name),
-                "create" => Act::Dashboard(Dash::Create { copy: self.copy, name: self.name.clone() }),
                 _ => Act::None,
             },
             _ => {
@@ -247,7 +227,7 @@ mod tests {
     use crate::home::onhome::layout::Metrics;
 
     fn facts(target: Target, kind: &str) -> Facts {
-        Facts { target, kind: kind.into(), title: String::new(), clock: 1, date: DatePlace::Centre, profile_left: false, dirty: false, next_name: "Dashboard".into() }
+        Facts { target, kind: kind.into(), title: String::new(), clock: 1, date: DatePlace::Centre, profile_left: false, dirty: false }
     }
 
     fn ids(m: &Menu, f: &Facts) -> Vec<String> {
@@ -258,7 +238,7 @@ mod tests {
     fn each_element_offers_only_what_it_can_do() {
         let ids_of = |t: Target, k: &str| {
             let f = facts(t, k);
-            ids(&Menu::new(Popup::Element, &f), &f)
+            ids(&Menu::new(Popup::Element, &f).unwrap(), &f)
         };
         assert_eq!(ids_of(Target::Widget("clock".into()), "clock"), ["style", "move", "resize", "remove"]);
         assert_eq!(ids_of(Target::Widget("news".into()), "news"), ["move", "resize", "remove"]);
@@ -269,7 +249,7 @@ mod tests {
     #[test]
     fn the_clock_style_applies_as_the_slider_moves_and_remove_is_one_ok_away() {
         let f = facts(Target::Widget("clock".into()), "clock");
-        let mut m = Menu::new(Popup::Element, &f);
+        let mut m = Menu::new(Popup::Element, &f).unwrap();
         assert_eq!(m.key(&f, "left"), Act::ClockStyle("analog"), "the slider opens on the style, which is digital");
         assert_eq!(m.key(&f, "down"), Act::None);
         assert_eq!(m.key(&f, "down"), Act::None);
@@ -281,7 +261,7 @@ mod tests {
     #[test]
     fn undo_changes_shows_only_when_there_is_something_to_undo() {
         let mut f = facts(Target::StatusBar, "");
-        let m = Menu::new(Popup::Plus, &f);
+        let m = Menu::new(Popup::Plus, &f).unwrap();
         assert_eq!(ids(&m, &f), ["add", "dash"]);
         f.dirty = true;
         assert_eq!(ids(&m, &f), ["add", "dash", "undo"]);
@@ -290,7 +270,7 @@ mod tests {
     #[test]
     fn the_add_grid_walks_its_two_by_two_and_adds_the_tile_under_the_cursor() {
         let f = facts(Target::StatusBar, "");
-        let mut m = Menu::new(Popup::Add, &f);
+        let mut m = Menu::new(Popup::Add, &f).unwrap();
         assert_eq!(m.key(&f, "left"), Act::None);
         assert_eq!(m.key(&f, "down"), Act::None);
         assert_eq!(m.key(&f, "right"), Act::None);
@@ -303,16 +283,5 @@ mod tests {
         let c = |f: &Frame| (f.x + f.w / 2.0, f.y + f.h / 2.0);
         let (x, y) = c(&t[2]);
         assert_eq!(m.press(&f, &lay, x, y), Act::Add("news"));
-    }
-
-    #[test]
-    fn a_new_dashboard_remembers_blank_or_copy_for_create() {
-        let f = facts(Target::StatusBar, "");
-        let mut m = Menu::new(Popup::NewDashboard, &f);
-        assert_eq!(m.key(&f, "right"), Act::None);
-        assert!(m.copy);
-        m.key(&f, "down");
-        m.key(&f, "down");
-        assert_eq!(m.key(&f, "ok"), Act::Dashboard(Dash::Create { copy: true, name: "Dashboard".into() }));
     }
 }
