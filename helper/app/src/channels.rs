@@ -145,6 +145,9 @@ struct Backup {
     list: Listing,
 }
 
+/// A channel the TV found on the RF channel: major number, minor number, name.
+type Found = (u64, u64, String);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Phase {
     #[default]
@@ -464,7 +467,7 @@ impl Inner {
     }
 
     /// The TV's tuning state of the RF channel and the first channel it found on it.
-    fn tuning(&self, id: &str) -> Option<(String, Option<(u64, u64, String)>)> {
+    fn tuning(&self, id: &str) -> Option<(String, Option<Found>)> {
         let reply = self.call(&format!("{SCAN}/getAtscTuningStatus"), json!({"broadcastId": id})).ok()?;
         let info = &reply["tuneFullInfo"];
         let state = info["tuneState"].as_str()?.to_owned();
