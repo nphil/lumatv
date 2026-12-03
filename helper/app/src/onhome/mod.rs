@@ -422,7 +422,7 @@ impl OnHome {
             } else if state.bridge.is_none() {
                 match self.start_bridge() {
                     Ok(bridge) => {
-                        crate::log_info!("onhome: listening at {}", bridge.local_addr());
+                        crate::log_info!("onhome: listening at {}, announced at {:?}", bridge.local_addr(), self.addresses().first());
                         state.bridge = Some(bridge);
                         state.problem = None;
                     }
@@ -448,7 +448,7 @@ impl OnHome {
 
     fn start_bridge(&self) -> Result<Arc<Bridge>, String> {
         let inner = &self.inner;
-        let ip = sys::lan_ipv4(inner.deps.bind).ok_or_else(|| "the TV has no private network address".to_owned())?;
+        let ip = *self.addresses().first().ok_or_else(|| "the TV has no private network address".to_owned())?;
         let mut device = inner.deps.device.clone();
         if let Some(mac) = crate::ble::interface_mac(ip) {
             let six: String = mac.chars().filter(char::is_ascii_hexdigit).collect::<String>().to_ascii_lowercase();
@@ -457,7 +457,8 @@ impl OnHome {
         }
         let me = self.clone();
         let config = BridgeConfig {
-            bind: format!("{ip}:{}", inner.config.port),
+            // every address of the TV: the TV has a wired and a wireless one at times, and the hub dials the one it knows. Only a private peer is let in.
+            bind: format!("{}:{}", inner.deps.bind.unwrap_or(Ipv4Addr::UNSPECIFIED), inner.config.port),
             key: inner.deps.key.clone(),
             device,
             timing: ha_bridge::Timing::default(),
@@ -479,16 +480,25 @@ impl OnHome {
         state.bridge.take()
     }
 
-    /// Announces the listener at the TV's address while it listens (the address can move: a changed one is announced anew).
+    /// The TV's private addresses, the one to announce first: the one asked for in a test, else wired before wireless (`sys::rank_lan_addresses`).
+    fn addresses(&self) -> Vec<Ipv4Addr> {
+        match self.inner.deps.bind {
+            Some(ip) => sys::lan_ipv4(Some(ip)).into_iter().collect(),
+            None => sys::lan_ipv4_ranked(),
+        }
+    }
+
+    /// Announces the listener at the TV's first address while it listens (the address can move: a changed one is announced anew, the
+    /// listener stays).
     fn keep_announced(&self, state: &mut State) {
         let inner = &self.inner;
         let Some(bridge) = state.bridge.clone() else { return };
         if !inner.deps.announce {
             return;
         }
-        let ip = match bridge.local_addr().ip() {
-            std::net::IpAddr::V4(ip) => ip,
-            std::net::IpAddr::V6(_) => return,
+        let Some(ip) = self.addresses().first().copied() else {
+            state.announced = None;
+            return;
         };
         if state.announced.as_ref().is_some_and(|(_, at)| *at == ip) {
             return;

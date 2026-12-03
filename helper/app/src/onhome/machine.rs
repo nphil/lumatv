@@ -505,6 +505,10 @@ impl Machine {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => return,
             };
+            // The listener is on every address: only a peer on a private network gets as far as the key.
+            if !matches!(peer.ip(), std::net::IpAddr::V4(ip) if crate::sys::is_lan_address(ip)) {
+                continue;
+            }
             // A TV that is not paired has no key and lets nobody in.
             let Some(key) = (self.cfg.key)() else { continue };
             let waiting = self.conns.keys().filter(|id| Some(**id) != self.active).count();

@@ -199,6 +199,32 @@ pub fn lan_ipv4(explicit: Option<std::net::Ipv4Addr>) -> Option<std::net::Ipv4Ad
     interfaces.iter().map(|(_, ip)| *ip).find(private)
 }
 
+/// Whether an interface name is a wired one (`eth0`, `enp1s0`); wireless ones are `wlan0`, `wlp2s0`.
+fn is_wired(name: &str) -> bool {
+    name.starts_with("eth") || name.starts_with("en")
+}
+
+/// The private addresses of the TV, the one to give out first at the front: those of a wired interface, then that of the default route's
+/// interface, then the rest. With two interfaces on one network (wired and Wi-Fi) the wired one is the one a hub keeps, and it does not
+/// move with the Wi-Fi's roaming.
+pub fn rank_lan_addresses(interfaces: &[(String, std::net::Ipv4Addr)], default_interface: Option<&str>) -> Vec<std::net::Ipv4Addr> {
+    let mut found: Vec<&(String, std::net::Ipv4Addr)> = interfaces.iter().filter(|(_, ip)| ip.is_private() || ip.is_link_local()).collect();
+    found.sort_by_key(|(name, _)| (!is_wired(name), Some(name.as_str()) != default_interface));
+    let mut out: Vec<std::net::Ipv4Addr> = Vec::new();
+    for (_, ip) in found {
+        if !out.contains(ip) {
+            out.push(*ip);
+        }
+    }
+    out
+}
+
+/// [`rank_lan_addresses`] of this TV as it is now.
+pub fn lan_ipv4_ranked() -> Vec<std::net::Ipv4Addr> {
+    let default = std::fs::read_to_string("/proc/net/route").ok().and_then(|text| default_route_interface(&text));
+    rank_lan_addresses(&ipv4_interfaces(), default.as_deref())
+}
+
 pub fn pid() -> u32 {
     std::process::id()
 }
@@ -751,6 +777,20 @@ mod tests {
         );
         assert_eq!(lan_ipv4(Some(Ipv4Addr::new(8, 8, 8, 8))), None);
         assert!(ipv4_interfaces().iter().any(|(_, ip)| ip.is_loopback()));
+    }
+
+    #[test]
+    fn with_a_wired_and_a_wireless_address_the_wired_one_comes_first_whatever_the_default_route_is() {
+        use std::net::Ipv4Addr;
+        let both = [("lo".to_owned(), Ipv4Addr::LOCALHOST), ("wlan0".to_owned(), Ipv4Addr::new(192, 168, 1, 180)), ("eth0".to_owned(), Ipv4Addr::new(192, 168, 1, 242)), ("ppp0".to_owned(), Ipv4Addr::new(8, 8, 8, 8))];
+        let wired = Ipv4Addr::new(192, 168, 1, 242);
+        let wireless = Ipv4Addr::new(192, 168, 1, 180);
+        assert_eq!(rank_lan_addresses(&both, Some("wlan0")), [wired, wireless]);
+        assert_eq!(rank_lan_addresses(&both, Some("eth0")), [wired, wireless]);
+        assert_eq!(rank_lan_addresses(&both[..2], Some("wlan0")), [wireless]);
+        assert!(rank_lan_addresses(&both[..1], None).is_empty());
+        let two_wireless = [("wlan0".to_owned(), wireless), ("wlan1".to_owned(), Ipv4Addr::new(10, 0, 0, 3))];
+        assert_eq!(rank_lan_addresses(&two_wireless, Some("wlan1")), [Ipv4Addr::new(10, 0, 0, 3), wireless], "no wired one: the default route's");
     }
 
     #[test]
