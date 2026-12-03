@@ -125,6 +125,8 @@ pub enum Layer {
     Weather,
     /// One smart-home tile's controls ([`super::onhome::Sheet`]): a held OK on the tile.
     OnHome,
+    /// The dashboards sheets ([`super::dashboard_sheet`]): the profile's list, New dashboard and the question before a removal.
+    Dashboards,
 }
 
 /// What a pop-up is made from, owned so that the pop-up can be called while the model is borrowed.
@@ -291,6 +293,7 @@ pub struct Home {
     dashboard_open: Option<dashboard::Open>,
     dashboard_edit: Option<dashboard::Edit>,
     dashboard_tag: u64,
+    dash_sheet: Option<super::dashboard_sheet::Sheet>,
     pub picker: Picker,
     pub layer: Layer,
     /// A layer under the open one (search over the library).
@@ -456,6 +459,7 @@ impl Home {
             dashboard_open: None,
             dashboard_edit: None,
             dashboard_tag: DASHBOARD_TAG_START,
+            dash_sheet: None,
             picker: Picker::default(),
             layer: Layer::None,
             stack: Vec::new(),
@@ -1612,6 +1616,10 @@ impl Home {
     }
 
     fn fetched(&mut self, tag: u64, status: u16, data: &Value, out: &mut Vec<Effect>) {
+        if self.dash_sheet.as_ref().is_some_and(|s| s.sent.as_ref().is_some_and(|(t, _)| *t == tag)) {
+            self.dash_answered(status, data, out);
+            return;
+        }
         if self.dashboard_open.as_ref().is_some_and(|open| matches!(open.load, dashboard::Load::Fetching(t) if t == tag)) {
             self.dashboard_loaded(status, data, out);
             return;
@@ -1870,6 +1878,7 @@ impl Home {
             Layer::Edit => self.edit_key(name, dir, out),
             Layer::Picker => self.picker_key(name, dir, out),
             Layer::Menu => self.menu_key(name, out),
+            Layer::Dashboards => self.dash_key(name, out),
             Layer::Confirm => self.confirm_key(name, dir, out),
             Layer::Popover => self.popover_key(name, dir),
             Layer::Weather => self.weather_key(name, dir, out),
@@ -2783,6 +2792,7 @@ impl Home {
         self.wallpaper_return_settings = false;
         self.dashboard_open = None;
         self.dashboard_edit = None;
+        self.dash_sheet = None;
         while self.layer != Layer::None {
             if self.layer == Layer::Edit {
                 if let Some(ed) = self.editor.take() {
@@ -2956,6 +2966,142 @@ impl Home {
         }
     }
 
+    /// The dashboards list over Home (the profile button's "Dashboards"; Settings' rows).
+    pub fn open_dashboards(&mut self, out: &mut Vec<Effect>) {
+        self.open_dash_sheet(false, out);
+    }
+
+    /// The New dashboard sheet, for the editor's "+" menu and Settings.
+    pub fn open_new_dashboard(&mut self, out: &mut Vec<Effect>) {
+        self.open_dash_sheet(true, out);
+    }
+
+    fn open_dash_sheet(&mut self, new: bool, out: &mut Vec<Effect>) {
+        if self.dash_sheet.is_some() {
+            return;
+        }
+        if self.dashboard_identity().is_none() {
+            Self::dashboard_notice("Sign in to use dashboards.", out);
+            return;
+        }
+        let mut sheet = super::dashboard_sheet::Sheet::new(super::dashboard_sheet::blank(&self.layout), new);
+        let tag = self.dashboard_tag();
+        sheet.sent = Some((tag, super::dashboard_sheet::Sent::Read));
+        out.push(Effect::Request { tag, method: "GET".into(), path: dashboard::PATH.into(), body: None });
+        self.dash_sheet = Some(sheet);
+        if new && let Some(ed) = &mut self.editor {
+            ed.open(super::editor::Popup::NewDashboard);
+        }
+        self.open_layer(Layer::Dashboards, SCOPE_MENU);
+        self.redraw(out);
+    }
+
+    /// The open dashboards sheet and the cursor in it.
+    pub fn dash_view(&self) -> Option<(super::popup::Spec, &super::popup::State)> {
+        self.dash_sheet.as_ref().map(|s| (s.spec(), &s.state))
+    }
+
+    fn dash_close(&mut self) {
+        self.dash_sheet = None;
+        self.close_layer();
+        if let Some(ed) = self.editor.as_mut().filter(|ed| ed.popup() == Some(super::editor::Popup::NewDashboard)) {
+            ed.close_popup();
+        }
+    }
+
+    fn dash_key(&mut self, name: &str, out: &mut Vec<Effect>) {
+        let Some(s) = &mut self.dash_sheet else { return self.close_layer() };
+        let o = s.key(&self.onhome_metrics, name);
+        self.dash_out(o, out);
+    }
+
+    fn dash_pressed(&mut self, x: f32, y: f32, out: &mut Vec<Effect>) {
+        let Some(s) = &mut self.dash_sheet else { return };
+        let o = s.press(&self.onhome_metrics, x, y);
+        self.dash_out(o, out);
+    }
+
+    fn dash_moved(&mut self, x: f32, y: f32, out: &mut Vec<Effect>) {
+        let Some(s) = &mut self.dash_sheet else { return };
+        if s.hover(&self.onhome_metrics, x, y) {
+            self.redraw(out);
+        }
+    }
+
+    fn dash_named(&mut self, text: &str, out: &mut Vec<Effect>) {
+        let Some(s) = &mut self.dash_sheet else { return };
+        let o = s.named(text);
+        self.dash_out(o, out);
+    }
+
+    fn dash_out(&mut self, o: super::dashboard_sheet::Out, out: &mut Vec<Effect>) {
+        use super::dashboard_sheet::Out;
+        match o {
+            Out::Nothing => {}
+            Out::Close => self.dash_close(),
+            Out::Name { prompt, text } => {
+                self.search.configure(&self.theme, self.text_scale);
+                self.search.open_entry(&prompt, &text, self.now);
+                self.open_layer(Layer::Search, SCOPE_SEARCH);
+                self.search.register(&mut self.focus);
+            }
+            Out::Send(body, sent) => {
+                let tag = self.dashboard_tag();
+                if let Some(s) = &mut self.dash_sheet {
+                    s.sent = Some((tag, sent));
+                }
+                out.push(Effect::Request { tag, method: "POST".into(), path: dashboard::PATH.into(), body: Some(body) });
+            }
+        }
+        self.redraw(out);
+    }
+
+    /// The helper answered the sheet. A switch or a creation makes another dashboard the one in use: Home reads its layout, and an editor that
+    /// was open starts over on it.
+    fn dash_answered(&mut self, status: u16, data: &Value, out: &mut Vec<Effect>) {
+        use super::dashboard_sheet::{After, Sent};
+        let who = self.dashboard_identity().map(|(id, stamp)| (id.to_owned(), stamp));
+        let after = {
+            let Some(s) = &mut self.dash_sheet else { return };
+            let Some((_, sent)) = s.sent.take() else { return };
+            match &who {
+                Some((id, stamp)) => s.answered(sent, status, data, (id, *stamp)),
+                None => After::Failed("The signed-in profile changed."),
+            }
+        };
+        match after {
+            After::Stay => {}
+            After::Reread => {
+                let tag = self.dashboard_tag();
+                if let Some(s) = &mut self.dash_sheet {
+                    s.sent = Some((tag, Sent::Read));
+                }
+                out.push(Effect::Request { tag, method: "GET".into(), path: dashboard::PATH.into(), body: None });
+            }
+            After::Failed(said) => {
+                Self::dashboard_notice(said, out);
+                self.dash_close();
+            }
+            After::Done { toast, made } => {
+                self.dash_close();
+                Self::dashboard_notice(&toast, out);
+                if self.editor.is_some()
+                    && let Some(edit) = &mut self.dashboard_edit
+                {
+                    edit.guard = made.guard;
+                    edit.id = made.active;
+                    let ed = Editor::new(&made.layout, "", self.now, self.text_scale).resting(made.layout.clone());
+                    self.preview_layout(ed.work.clone());
+                    self.editor = Some(ed);
+                    self.restage_cards();
+                } else {
+                    out.push(Effect::Read { tag: LAYOUT_TAG, path: "theme/layout.json".into() });
+                }
+            }
+        }
+        self.redraw(out);
+    }
+
     fn edit_end(&mut self, out: &mut Vec<Effect>) {
         let Some(ed) = self.editor.take() else { return };
         self.dashboard_edit = None;
@@ -3014,6 +3160,9 @@ impl Home {
             SearchOut::Close => {
                 self.search.unregister(&mut self.focus);
                 self.close_layer();
+                if let Some(s) = &mut self.dash_sheet {
+                    s.naming = None;
+                }
                 if self.layer == Layer::Apps {
                     self.apps.register(&mut self.focus);
                 }
@@ -3036,6 +3185,10 @@ impl Home {
             SearchOut::Entered(text) => {
                 self.search.unregister(&mut self.focus);
                 self.close_layer();
+                if self.dash_sheet.as_ref().is_some_and(|s| s.naming.is_some()) {
+                    self.dash_named(&text, out);
+                    return;
+                }
                 if let Some(app) = self.menu_app.take()
                     && let Some(id) = app.get("id").and_then(Value::as_str)
                 {
@@ -3051,7 +3204,7 @@ impl Home {
             PickerOut::Close => self.close_layer(),
             PickerOut::Dashboards => {
                 self.close_layer();
-                self.requests.push(Request::SettingsPage("dashboards".into()));
+                self.open_dashboards(out);
             }
             PickerOut::Switch { id, pin } => {
                 let mut body = json!({"id": id});
@@ -3478,6 +3631,10 @@ impl Home {
                 self.redraw(out);
                 return;
             }
+            if self.layer == Layer::Dashboards && self.dash_sheet.is_some() {
+                self.dash_pressed(x, y, out);
+                return;
+            }
             if self.layer == Layer::Menu && self.menu_app.is_some() {
                 self.menu_pressed(x, y, out);
                 return;
@@ -3663,6 +3820,10 @@ impl Home {
                 self.redraw(out);
             }
         }
+        if self.layer == Layer::Dashboards && self.dash_sheet.is_some() {
+            self.dash_moved(x, y, out);
+            return;
+        }
         if self.layer == Layer::Menu && self.menu_app.is_some() {
             self.menu_moved(x, y, out);
             return;
@@ -3791,7 +3952,7 @@ impl Home {
     pub fn state(&self) -> Value {
         json!({
             "home": self.active,
-            "layer": match self.layer { Layer::None => "", Layer::Apps => "apps", Layer::Search => "search", Layer::Edit => "edit", Layer::Picker => "picker", Layer::Menu => "menu", Layer::Confirm => "confirm", Layer::Popover => "popover", Layer::Weather => "weather", Layer::OnHome => "onhome" },
+            "layer": match self.layer { Layer::None => "", Layer::Apps => "apps", Layer::Search => "search", Layer::Edit => "edit", Layer::Picker => "picker", Layer::Menu => "menu", Layer::Confirm => "confirm", Layer::Popover => "popover", Layer::Weather => "weather", Layer::OnHome => "onhome", Layer::Dashboards => "dashboards" },
             "focus": self.focus.current().map(|i| i.0),
             "focusLayer": self.focus.current().map(|id| if Self::dock_index_of(id).is_some() { "dock" } else if self.widget_of(id).is_some() { if self.inner.is_some() { "widget" } else { "widgets" } } else { "statusbar" }),
             "widgetFocusId": self.focus.current().and_then(|id| self.widget_of(id)),
@@ -3938,6 +4099,59 @@ mod tests {
         assert!(h.editor.is_none() && out.iter().any(|e| matches!(e, Effect::Read { tag, .. } if *tag == LAYOUT_TAG)));
     }
 
+
+    fn two_dashboards(active: &str, revision: &str, layout: &Value) -> Value {
+        json!({"ok": true, "data": {"profile": "ana", "profileCreated": 7, "active": active, "revision": revision, "dashboards": [
+            {"id": "home", "name": "Home", "layout": layout}, {"id": "dashboard-2", "name": "Movies", "layout": layout}]}})
+    }
+
+    fn requests(out: &[Effect], method: &str) -> Vec<(u64, Option<Value>)> {
+        out.iter().filter_map(|e| match e {
+            Effect::Request { tag, method: m, path, body } if m == method && path == dashboard::PATH => Some((*tag, body.clone())),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn the_dashboards_sheet_switches_and_home_reads_the_layout_of_the_one_it_made_active() {
+        let mut h = home();
+        say_profiles(&mut h, "ana", 7, 1300);
+        let mut out = Vec::new();
+        h.open_dashboards(&mut out);
+        assert_eq!(h.layer, Layer::Dashboards);
+        let read = requests(&out, "GET");
+        assert_eq!(read.len(), 1);
+        h.update(&Input::Fetched { tag: read[0].0, status: 200, data: two_dashboards("home", "r1", &h.layout.clone()) }, 1600);
+        press(&mut h, "down", 1700);
+        let sent = requests(&press(&mut h, "ok", 1800), "POST");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1.as_ref().unwrap()["action"], "activate");
+        let out = h.update(&Input::Fetched { tag: sent[0].0, status: 200, data: two_dashboards("dashboard-2", "r2", &h.layout.clone()) }, 1900);
+        assert_eq!(h.layer, Layer::None, "the sheet is put away");
+        assert!(out.iter().any(|e| matches!(e, Effect::Read { tag, .. } if *tag == LAYOUT_TAG)));
+    }
+
+    #[test]
+    fn a_dashboard_made_from_the_editors_menu_restarts_the_editor_on_the_new_one() {
+        let mut h = home();
+        let original = h.layout.clone();
+        say_profiles(&mut h, "ana", 7, 1300);
+        assert!(h.queue_dashboard("ana", Some(7), ""));
+        open_dashboard_fixture(&mut h, dashboard_reply("ana", 7, &original), 1600);
+        let mut out = Vec::new();
+        h.open_new_dashboard(&mut out);
+        assert_eq!(h.editor.as_ref().unwrap().popup(), Some(super::super::editor::Popup::NewDashboard));
+        let read = requests(&out, "GET");
+        h.update(&Input::Fetched { tag: read[0].0, status: 200, data: two_dashboards("home", "r1", &original) }, 1700);
+        press(&mut h, "down", 1800);
+        press(&mut h, "down", 1900);
+        let sent = requests(&press(&mut h, "ok", 2000), "POST");
+        let body = sent[0].1.clone().unwrap();
+        assert_eq!((body["action"].as_str(), body["id"].as_str(), body["activate"].as_bool()), (Some("save"), Some(""), Some(true)));
+        h.update(&Input::Fetched { tag: sent[0].0, status: 200, data: two_dashboards("dashboard-2", "r2", &original) }, 2100);
+        assert_eq!((h.layer, h.editor.as_ref().and_then(|e| e.popup())), (Layer::Edit, None), "editing goes on, the menu is gone");
+        assert_eq!(h.dashboard_edit.as_ref().unwrap().id, "dashboard-2");
+    }
 
     impl Home {
         /// The arrows from where Home opens (the status bar's first button, over the weather card) to the card `widget`: down onto the weather

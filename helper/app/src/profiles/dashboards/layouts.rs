@@ -184,6 +184,12 @@ pub(super) fn validate_activation(raw: &Value) -> Result<(), Problem> {
     geometry(&native, grid::widgets(&native))
 }
 
+/// A clock's style, the one widget setting the editor writes.
+fn clock_style<'a>(kind: &str, change: &'a Value) -> Option<&'a str> {
+    let settings = change.get("settings")?.as_object().filter(|s| s.len() == 1)?;
+    settings.get("style")?.as_str().filter(|s| kind == "clock" && matches!(*s, "analog" | "digital"))
+}
+
 pub(super) fn edit(raw: &Value, draft: &Map<String, Value>) -> Result<Value, Problem> {
     let base = normalized(raw)?;
     let shown = public_layout(&base);
@@ -223,18 +229,13 @@ pub(super) fn edit(raw: &Value, draft: &Map<String, Value>) -> Result<Value, Pro
             if let Some(title) = spec.default_title {
                 fresh["title"] = json!(title);
             }
-            if kind == "clock"
-                && let Some(settings) = change.get("settings").and_then(Value::as_object)
-                && settings.len() == 1
-                && settings.get("style").and_then(Value::as_str).is_some_and(|s| matches!(s, "analog" | "digital"))
-            {
-                fresh["settings"] = change["settings"].clone();
-            }
             fresh
         };
+        let style = clock_style(kind, change);
         let visible = public_widget(old.unwrap_or(&widget));
         for (k, v) in fields {
             if !matches!(k.as_str(), "hidden" | "id" | "type") && !PLACEMENT.contains(&k.as_str())
+                && !(k == "settings" && style.is_some())
                 && visible.get(k) != Some(v)
             {
                 return Err(Problem::Invalid("widget settings cannot be changed here"));
@@ -247,6 +248,13 @@ pub(super) fn edit(raw: &Value, draft: &Map<String, Value>) -> Result<Value, Pro
         for k in PLACEMENT {
             widget[k] = change[k].clone();
         }
+        if let Some(style) = style {
+            // The token and the rest of the card's settings stay as the file has them.
+            if !widget["settings"].is_object() {
+                widget["settings"] = json!({});
+            }
+            widget["settings"]["style"] = json!(style);
+        }
         let hidden = match fields.get("hidden") {
             None | Some(Value::Bool(false)) => false,
             Some(Value::Bool(true)) => true,
@@ -254,6 +262,7 @@ pub(super) fn edit(raw: &Value, draft: &Map<String, Value>) -> Result<Value, Pro
         };
         unchanged &= index == Some(row) && old.is_some_and(|old| {
             (old["hidden"] == true) == hidden && PLACEMENT.iter().all(|k| old[*k] == change[*k])
+                && style.is_none_or(|s| old.pointer("/settings/style").and_then(Value::as_str) == Some(s))
         });
         if kind == "dock" && hidden {
             return Err(Problem::Invalid("the dock cannot be hidden"));

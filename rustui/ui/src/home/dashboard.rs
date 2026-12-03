@@ -91,13 +91,17 @@ pub(super) struct Edit {
     pub queued: bool,
 }
 
-/// Submit geometry and membership only. The helper keeps the actual widget
-/// settings from this profile's guarded working layout.
+/// Submit geometry and membership, and a clock's style. The helper keeps every other widget
+/// setting from this profile's guarded working layout.
 pub(super) fn changed_widgets(layout: &Value) -> Value {
     let widgets: Vec<_> = super::grid::entries(layout).into_iter().map(|e| {
         let mut w = json!({"id": e.id, "type": e.kind, "col": e.col, "row": e.row, "span": e.span, "rows": e.rows});
         if e.hidden {
             w["hidden"] = json!(true);
+        }
+        let style = (e.kind == "clock").then(|| super::grid::index_of(layout, &e.id)).flatten().and_then(|i| super::grid::widgets(layout)[i].pointer("/settings/style")).and_then(Value::as_str);
+        if let Some(style @ ("analog" | "digital")) = style {
+            w["settings"] = json!({"style": style});
         }
         w
     }).collect();

@@ -73,7 +73,6 @@ pub fn all() -> Vec<Page> {
         profiles::person(),
         profiles::avatars(),
         dashboards::page(),
-        dashboards::detail(),
         home::popups(),
         themes::page(),
         widgets::page(),

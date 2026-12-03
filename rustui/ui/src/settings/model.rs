@@ -2208,16 +2208,6 @@ mod tests {
         focus(&m, "d:home");
         press(&mut m, "down", 380);
         focus(&m, "d:news");
-
-        let tag = read(press(&mut m, "ok", 410));
-        assert_eq!(m.current(), "dashboard");
-        failed(&mut m, tag, 440);
-        focus(&m, "retry");
-        let tag = read(press(&mut m, "ok", 470));
-        loaded(&mut m, tag, 500);
-        focus(&m, "use");
-        press(&mut m, "down", 530);
-        focus(&m, "rename");
     }
 
     #[test]

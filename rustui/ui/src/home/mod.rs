@@ -7,6 +7,7 @@ pub mod apps;
 pub mod bar_date;
 pub mod clock;
 pub(crate) mod dashboard;
+mod dashboard_sheet;
 mod dashboard_sizes;
 pub mod dock;
 pub mod editor;

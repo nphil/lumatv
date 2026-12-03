@@ -223,8 +223,8 @@ pub enum ShellRequest {
     HomeLayout { layout: Value, based_on: Rc<Value>, profile: Option<(String, Option<u64>)> },
     /// Closes Settings and opens Home's layout editor.
     EditHome,
-    ReloadHome,
-    CancelEntry,
+    /// Closes Settings and opens Home's dashboards list, or its New dashboard sheet.
+    Dashboards { new: bool },
     /// Opens Home's wallpaper editor.
     Wallpaper,
     /// Opens the display lab (kind `displaylab`) over Settings, which stays where it was for the way back.

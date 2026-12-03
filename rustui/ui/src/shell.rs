@@ -2168,16 +2168,18 @@ impl Shell {
                         self.carry(e, now, acts);
                     }
                 }
-                ShellRequest::ReloadHome => {
-                    if self.kinds.home {
-                        self.carry(Effect::Read { tag: crate::home::model::LAYOUT_TAG, path: "theme/layout.json".into() }, now, acts);
+                ShellRequest::Dashboards { new } => {
+                    for e in self.settings.close(now) {
+                        self.carry(e, now, acts);
                     }
-                }
-                ShellRequest::CancelEntry => {
-                    self.settings.entry_cancelled();
                     let mut out = Vec::new();
-                    self.panels.cancel_entry(&self.kinds, now, &mut out);
-                    for e in out { self.carry(e, now, acts); }
+                    if new { self.home.open_new_dashboard(&mut out) } else { self.home.open_dashboards(&mut out) }
+                    if self.kinds.home && !self.home.active {
+                        out.push(Effect::Luna { tag: crate::system::layer::LAUNCH_TAG, uri: "luna://com.webos.applicationManager/launchDefaultApp".into(), payload: json!({"category": "home"}), subscribe: false });
+                    }
+                    for e in out {
+                        self.carry(e, now, acts);
+                    }
                 }
                 ShellRequest::Wallpaper => {
                     if self.kinds.home {

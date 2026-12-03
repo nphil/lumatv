@@ -187,6 +187,37 @@ fn saves_and_activates_named_layouts_without_replacing_native_settings() {
 }
 
 #[test]
+fn a_clock_style_is_written_on_the_existing_card_and_its_other_settings_stay() {
+    let rig = Rig::new();
+    let start = rig.get();
+    let mut widgets = grid::widgets(&active(&start)["layout"]).to_vec();
+    assert_eq!(widgets[0]["type"], "clock");
+    widgets[0]["settings"] = json!({"style": "analog"});
+    let (status, saved) = rig.post(&start, "save", "home", json!({"layout": {"widgets": widgets.clone()}}));
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(rig.working()["widgets"][0]["settings"], json!({"style": "analog", "token": "widget-secret"}));
+    assert_eq!(active(&saved["data"])["layout"]["widgets"][0]["settings"], json!({"style": "analog"}));
+    widgets[0]["settings"] = json!({"style": "analog", "token": "other"});
+    let (status, _) = rig.post(&saved["data"], "save", "home", json!({"layout": {"widgets": widgets}}));
+    assert_eq!(status, 400, "no other widget setting is written here");
+    assert_eq!(rig.working()["widgets"][0]["settings"]["token"], "widget-secret");
+}
+
+#[test]
+fn a_copy_of_the_dashboard_carries_the_widget_settings_and_becomes_the_active_one() {
+    let rig = Rig::new();
+    let start = rig.get();
+    let (status, copy) = rig.post(&start, "save", "", json!({"name": "Copy", "activate": true}));
+    assert_eq!(status, 200, "{copy}");
+    assert_eq!(copy["data"]["dashboards"].as_array().unwrap().len(), 2);
+    assert_eq!(copy["data"]["active"], copy["data"]["dashboards"][1]["id"]);
+    assert_eq!(rig.working()["widgets"][0]["settings"], json!({"style": "digital", "token": "widget-secret"}));
+    let (status, back) = rig.post(&copy["data"], "activate", "home", json!({}));
+    assert_eq!(status, 200, "{back}");
+    assert_eq!(rig.working()["widgets"][0]["settings"], json!({"style": "digital", "token": "widget-secret"}), "the copy kept the settings");
+}
+
+#[test]
 fn a_dock_only_home_can_add_every_kind_of_native_widget() {
     let rig = Rig::new();
     let start = rig.get();

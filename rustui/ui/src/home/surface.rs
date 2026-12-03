@@ -1532,6 +1532,7 @@ impl HomeSurface {
         let sheet = match home.layer {
             Layer::OnHome => home.popup_view(),
             Layer::Menu => home.menu_view(),
+            Layer::Dashboards => home.dash_view(),
             _ => None,
         };
         match sheet {
