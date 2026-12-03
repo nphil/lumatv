@@ -73,6 +73,8 @@ pub const ALLOWED_SERVICES: &[&str] = &[
     "com.webos.service.usercontextmanager",
     "com.webos.service.admanager",
     "com.webos.service.miracast",
+    "airplay.service",
+    "com.webos.service.airplayadaptor",
     "com.webos.service.ics",
     "com.webos.service.ftms",
     "com.webos.service.asc",
@@ -725,6 +727,7 @@ mod tests {
         assert!(allowed("luna://com.webos.service.sm/deviceid/getIDs"));
         assert!(allowed("luna://com.palm.systemservice/time/getEffectiveBroadcastTime"));
         assert!(!allowed("luna://com.webos.service.secret/anything"));
+        assert!(allowed("luna://airplay.service/getStatus") && allowed("luna://com.webos.service.airplayadaptor/airplayStatus") && !allowed("luna://airplay/getStatus"));
         assert!(allowed("luna://com.webos.service.factorymanager/getFactoryOpt") && allowed("luna://com.webos.service.videooutput/reset/resetVideoSettings"));
         assert!(!allowed("luna://com.webos.service.videooutput/setDisplayWindow") && !allowed("luna://com.webos.service.factorymanager/setFactoryOpt"));
         assert!(!allowed("com.webos.applicationManager/launch"));
