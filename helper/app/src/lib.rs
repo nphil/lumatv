@@ -66,6 +66,8 @@ pub mod ble_proxy;
 pub mod ble_scan;
 pub mod ble_store;
 pub mod capture;
+pub mod clock_ring;
+pub mod clock_store;
 pub mod cli;
 pub mod config;
 pub mod control;
@@ -124,6 +126,8 @@ pub mod receiver_volume;
 pub mod refreshguard;
 pub mod screen;
 pub mod saver;
+#[path = "../../../rustui/ui/src/schedule.rs"]
+pub mod schedule;
 pub mod scrypted;
 pub mod service;
 pub mod settings;

@@ -345,6 +345,8 @@ impl Service {
         crate::saver::open(&ctx);
         // Do Not Disturb and the snoozes: read before any camera or plugin can deliver an alert.
         crate::dnd::open(&ctx);
+        // The house's alarms and timers: read before the clock thread looks for what is due.
+        crate::clock_store::open(&ctx);
         // What an app that decodes its own sound says it plays, for the format badge.
         crate::media_audio::open(&ctx);
         // Cameras through Scrypted's LumaShow bridge, a plugin of the helper's own: nothing runs until it is switched on, nothing connects

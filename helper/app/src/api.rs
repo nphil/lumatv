@@ -500,6 +500,7 @@ impl Api {
             .chain(crate::displaylab::ROUTES.iter())
             .chain(crate::saver::ROUTES.iter())
             .chain(crate::dnd::ROUTES.iter())
+            .chain(crate::clock_store::ROUTES.iter())
             .chain(crate::media_audio::ROUTES.iter())
             .chain(crate::audio_passthrough::ROUTES.iter())
             .chain(crate::voice_assistant::ROUTES.iter())
@@ -882,6 +883,7 @@ impl Handler for Api {
                 crate::saver::handle(&self.hub, request, rest)
             }
             ["v1", "dnd", rest @ ..] => crate::dnd::handle(&self.hub, request, rest),
+            ["v1", "clock", rest @ ..] => crate::clock_store::handle(&self.hub, request, rest),
             ["v1", "media", "audio"] => crate::media_audio::handle(&self.hub, request),
             ["v1", "audio-passthrough", op] => crate::audio_passthrough::handle(request, op),
             ["v1", "voice-assistant", op] => crate::voice_assistant::handle(request, op),
@@ -1105,6 +1107,7 @@ mod tests {
                 + crate::displaylab::ROUTES.len()
                 + crate::saver::ROUTES.len()
                 + crate::dnd::ROUTES.len()
+                + crate::clock_store::ROUTES.len()
                 + crate::media_audio::ROUTES.len()
                 + crate::audio_passthrough::ROUTES.len()
                 + crate::voice_assistant::ROUTES.len()
