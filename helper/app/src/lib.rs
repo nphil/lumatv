@@ -19,6 +19,8 @@
 //! | [`ambient_z2m`], [`ambient_z2m_frame`], [`ambient_z2m_mqtt`], [`ambient_z2m_store`] | ambient light's Zigbee2MQTT output: Hue entertainment frames over MQTT, no bridge |
 //! | [`ha_store`] | the saved address and token of a Home Assistant link, one private file (voice search's and the plugin lease's) |
 //! | [`ha_weather`] | weather from a Home Assistant weather entity: the reading and forecasts from the LumaShow integration's `weather` module, else through the saved link, mapped once into the card's and the view's documents |
+//! | [`calendar`] | the calendar events Home Assistant shares with the TV (the integration's `calendar` module), kept with a size cap and published as the `calendar` topic in the shape of [`schedule`]; nothing while the plugin is off |
+//! | [`schedule`] | the records the clock and calendar surfaces share (events, alarms, timers), one file with the UI (`rustui/ui/src/schedule.rs`) |
 //! | [`scrypted`], [`live`] | cameras through Scrypted's LumaShow bridge: the link (`scrypted-link`), pinned HTTPS, stills, push events and pop-ups, the Cameras page, the timeline routes; the full view's RTSP stream on the video plane through the GFN feeder |
 //! | [`onhome`] | On Home: what Home Assistant's LumaShow integration shares with the TV (it dials the TV, which holds no token) as tiles on Home, and the controls of those tiles, narrowed to what the TV may do |
 //! | [`voice`] | voice search: the mic key's words as text for the search box, through Home Assistant's Assist pipeline |
@@ -72,6 +74,9 @@ pub mod ctx;
 pub mod device;
 pub mod displaylab;
 pub mod dnd;
+pub mod calendar;
+#[path = "../../../rustui/ui/src/schedule.rs"]
+pub mod schedule;
 pub mod dvroom;
 pub mod fetcher;
 pub mod gamesir;

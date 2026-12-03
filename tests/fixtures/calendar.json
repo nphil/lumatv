@@ -1,0 +1,123 @@
+{
+  "at": 1796040000000,
+  "calendars": [
+    {
+      "available": true,
+      "events": 6,
+      "id": "calendar.family",
+      "name": "Family",
+      "updated": 1796040000000
+    },
+    {
+      "available": true,
+      "events": 4,
+      "id": "calendar.work",
+      "name": "Work",
+      "updated": 1796040000000
+    }
+  ],
+  "connected": true,
+  "events": [
+    {
+      "allDay": true,
+      "calendar": "calendar.family",
+      "end": 1796342400000,
+      "id": "91d9c166dfa35f85",
+      "note": "",
+      "place": "",
+      "start": 1796256000000,
+      "title": "Trash day"
+    },
+    {
+      "allDay": false,
+      "calendar": "calendar.family",
+      "end": 1796488200000,
+      "id": "2fdf358a443305dd",
+      "note": "Bring the forms.\nSecond floor.",
+      "place": "12 Oak St",
+      "start": 1796484600000,
+      "title": "Dentist"
+    },
+    {
+      "allDay": false,
+      "calendar": "calendar.work",
+      "end": 1796662800000,
+      "id": "2146999ea2738c46",
+      "note": "Agenda: roadmap, hiring, budget.\nBring last quarter's numbers.\nLunch is provided.",
+      "place": "Room 4B, second floor, the old building",
+      "start": 1796652000000,
+      "title": "Quarterly planning with the whole team, both offices and the people joining from the road"
+    },
+    {
+      "allDay": false,
+      "calendar": "calendar.work",
+      "end": 1796652900000,
+      "id": "f9466d7e45f001e7",
+      "note": "",
+      "place": "",
+      "start": 1796652000000,
+      "title": "Standup"
+    },
+    {
+      "allDay": false,
+      "calendar": "calendar.family",
+      "end": 1796688000000,
+      "id": "6a1c5f7b681b6bb4",
+      "note": "",
+      "place": "",
+      "start": 1796684400000,
+      "title": "Piano"
+    },
+    {
+      "allDay": false,
+      "calendar": "calendar.family",
+      "end": 1796787000000,
+      "id": "31800ac830546930",
+      "note": "",
+      "place": "Jo's place",
+      "start": 1796778000000,
+      "title": "Book club at Jo's"
+    },
+    {
+      "allDay": false,
+      "calendar": "calendar.work",
+      "end": 1797026400000,
+      "id": "e53637061586f69b",
+      "note": "",
+      "place": "",
+      "start": 1797026400000,
+      "title": "Release"
+    },
+    {
+      "allDay": false,
+      "calendar": "calendar.family",
+      "end": 1797292800000,
+      "id": "bb88a7f04c744484",
+      "note": "",
+      "place": "",
+      "start": 1797289200000,
+      "title": "Piano"
+    },
+    {
+      "allDay": true,
+      "calendar": "calendar.work",
+      "end": 1798848000000,
+      "id": "28c340c5e61d3cab",
+      "note": "",
+      "place": "",
+      "start": 1797811200000,
+      "title": "Office closed"
+    },
+    {
+      "allDay": true,
+      "calendar": "calendar.family",
+      "end": 1798329600000,
+      "id": "60f6a9a7744c67f8",
+      "note": "Flight lands 6 pm",
+      "place": "",
+      "start": 1798070400000,
+      "title": "Grandma visits"
+    }
+  ],
+  "on": true
+}

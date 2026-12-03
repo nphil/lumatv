@@ -111,6 +111,8 @@ pub struct Deps {
     pub history: history::Source,
     /// Module `weather`, which the weather source reads (`ha_weather`).
     pub weather: Arc<crate::ha_weather::Relay>,
+    /// Module `calendar`, which the `calendar` topic is made of (`calendar`).
+    pub calendar: Arc<crate::calendar::Relay>,
 }
 
 impl Deps {
@@ -125,6 +127,7 @@ impl Deps {
             device: device_info("LumaTV", "LG TV", env!("CARGO_PKG_VERSION")),
             history: history::Source::real(ctx),
             weather: Arc::default(),
+            calendar: Arc::default(),
         }
     }
 }
@@ -152,7 +155,7 @@ fn service_of(device: &DeviceInfo, mac: &str, port: u16) -> mdns::Service {
         ("friendly_name", device.friendly_name.clone()),
         ("project_name", format!("LumaShow.{}", device.model)),
         ("project_version", device.sw_version.clone()),
-        ("modules", [ha_bridge::wire::module::STATES, ha_bridge::wire::module::ACTIONS, crate::ha_weather::MODULE].join(",")),
+        ("modules", [ha_bridge::wire::module::STATES, ha_bridge::wire::module::ACTIONS, crate::ha_weather::MODULE, crate::calendar::MODULE].join(",")),
         ("api_encryption", "Noise_NNpsk0_25519_ChaChaPoly_SHA256".to_owned()),
     ];
     mdns::Service {
@@ -461,6 +464,7 @@ impl OnHome {
             log: Arc::new(|line: String| crate::log_info!("onhome: {line}")),
             changed: Arc::new(move || me.publish()),
             weather: inner.deps.weather.clone(),
+            calendar: inner.deps.calendar.clone(),
         };
         let bridge = Bridge::start(config).map(Arc::new).map_err(|e| e.to_string())?;
         let weak = Arc::downgrade(&bridge);
@@ -543,6 +547,7 @@ impl OnHome {
     fn publish(&self) {
         let doc = self.status();
         self.inner.hub.set_ignoring(TOPIC, doc, &["at"]);
+        self.inner.deps.calendar.publish(&self.inner.hub, self.on(), now_ms());
         self.publish_arrange();
     }
 
@@ -1238,6 +1243,7 @@ pub mod testing {
             device: device_info("LumaTV", "LG TV", "test"),
             history: history::Source { links: Vec::new(), policy: ha_link::endpoint::AddressPolicy::TESTING, tls: None },
             weather: Arc::default(),
+            calendar: Arc::default(),
         }
     }
 }

@@ -702,7 +702,7 @@ fn sun_day(day: i64, home: (f64, f64), offset: &dyn Fn(i64) -> i64) -> (Option<i
 }
 
 /// The day number of a `YYYY-MM-DD` date.
-fn day_number(date: &str) -> Option<i64> {
+pub(crate) fn day_number(date: &str) -> Option<i64> {
     let n = |from: usize, to: usize| date.get(from..to)?.parse::<i64>().ok();
     Some(days_from_civil(n(0, 4)?, n(5, 7)?, n(8, 10)?))
 }

@@ -53,6 +53,8 @@ pub struct Config {
     pub changed: Changed,
     /// Module `weather`: what the integration sends of it, and the way to ask.
     pub weather: Arc<crate::ha_weather::Relay>,
+    /// Module `calendar`: the events the integration shares.
+    pub calendar: Arc<crate::calendar::Relay>,
 }
 
 /// An action: services of one domain on named entities, as the protocol's `actions.call` carries them.
@@ -272,13 +274,13 @@ fn urandom(buf: &mut [u8]) {
     }
 }
 
-/// The modules the TV speaks: `states`, `actions` and `weather`.
+/// The modules the TV speaks: `states`, `actions`, `weather` and `calendar`.
 fn offered() -> BTreeMap<String, u32> {
     wire::module::BUILT_IN
         .iter()
         .filter(|(name, _)| matches!(*name, wire::module::STATES | wire::module::ACTIONS))
         .map(|(n, v)| ((*n).to_owned(), *v))
-        .chain([(crate::ha_weather::MODULE.to_owned(), crate::ha_weather::MODULE_VERSION)])
+        .chain([(crate::ha_weather::MODULE.to_owned(), crate::ha_weather::MODULE_VERSION), (crate::calendar::MODULE.to_owned(), crate::calendar::MODULE_VERSION)])
         .collect()
 }
 
@@ -321,6 +323,7 @@ impl Machine {
             (call.done)(Err(GONE.into()));
         }
         self.cfg.weather.session(false);
+        self.cfg.calendar.session(false);
         {
             let mut shared = self.shared.lock();
             shared.client = None;
@@ -575,6 +578,8 @@ impl Machine {
         self.active = Some(id);
         let weather = self.conns.get(&id).is_some_and(|c| c.session.carries(crate::ha_weather::MODULE));
         self.cfg.weather.session(weather);
+        let calendar = self.conns.get(&id).is_some_and(|c| c.session.carries(crate::calendar::MODULE));
+        self.cfg.calendar.session(calendar);
         {
             let mut shared = self.shared.lock();
             shared.client = Some(client.clone());
@@ -591,6 +596,7 @@ impl Machine {
         }
         {
             self.cfg.weather.session(false);
+            self.cfg.calendar.session(false);
             let mut shared = self.shared.lock();
             shared.client = None;
             shared.mirror.clear();
@@ -627,6 +633,8 @@ impl Machine {
             }
             Message::Error { code, message } => self.log(format!("the integration reported an error: {code}: {message}")),
             Message::Other { module, kind, body } if module == crate::ha_weather::MODULE => self.cfg.weather.heard(&kind, body),
+            // a message that changes nothing the topic says ends here, as the arms below do
+            Message::Other { module, kind, body } if module == crate::calendar::MODULE && self.cfg.calendar.heard(&kind, &body, now, crate::timeutil::now_ms()) => self.tell(now),
             // the rest is either the TV's to send or a module the TV did not offer: nothing
             _ => {}
         }
