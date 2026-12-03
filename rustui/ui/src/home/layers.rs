@@ -536,13 +536,11 @@ impl SearchSurface {
 }
 
 // ---- the layout editor
-/// How far the widgets shake while editing starts, how far the chosen one sways afterwards and how far a refused step nudges it, in px.
+/// How far the widgets shake while editing starts and how far a refused step nudges the chosen one, in px.
 const WIGGLE_PX: f32 = 3.0;
-const SWAY_PX: f32 = 1.5;
 const BUMP_PX: f32 = 6.0;
-/// The spring's natural period of each: a wiggle is quick, a sway slow, a bump springs out and back.
+/// The spring's natural period of each: a wiggle is quick, a bump springs out and back.
 const WIGGLE_RESPONSE_MS: f32 = 70.0;
-const SWAY_RESPONSE_MS: f32 = 500.0;
 const BUMP_RESPONSE_MS: f32 = 60.0;
 const BUMP_BACK_MS: f32 = 110.0;
 /// How long the cue takes to arrive and to leave.
@@ -554,7 +552,7 @@ const GRIP_REST: f32 = 0.7;
 /// The round handle of a corner, drawn inside the editor's `HANDLE` box.
 const CORNER_DOT: f32 = 34.0;
 
-/// A card the sway track moves: which group, where its box is (the track moves it from there), and along what by how much.
+/// A card the shared track moves: which group, where its box is (the track moves it from there), and along what by how much.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Drive {
     id: Id,
@@ -579,6 +577,75 @@ struct Cue {
     _glass: GlassLayer,
     _pencil: Option<ImageLayer>,
     _words: Text,
+}
+
+/// How far under the editor's layers the page's own are drawn: a pop-up's scrim (40 above the sheet depth, the editor's 60) covers the "+" tile
+/// and the chosen bar's pill with the page, so they step back with it and return when the pop-up goes.
+const PAGE_BELOW: i32 = 30;
+
+/// The grid of Home's cells behind the widgets while editing, so a widget can be lined up: one faint layer (ink at a few percent) that fades in as
+/// editing begins and out as it ends, then is dropped. Never bright: it is the only thing on Home that stays while the owner decides.
+pub struct CellGrid {
+    _group: Group,
+    fade: Motion,
+    art: ImageLayer,
+    cells: Vec<Frame>,
+    on: bool,
+    gone_at: u64,
+}
+
+/// The ink a cell is painted in, out of 255.
+const CELL_ALPHA: u8 = 16;
+const CELL_FADE_MS: u32 = 300;
+
+impl CellGrid {
+    pub fn new(kit: &mut Kit, z: i32) -> std::io::Result<Self> {
+        let group = kit.ui.scene.group(None, GroupPose { opacity: 0.0, ..GroupPose::IDENTITY }).map_err(other)?;
+        let fade = kit.ui.scene.motion(0.0, MotionBounds::range(0.0, 1.0, Units::Progress)).map_err(other)?;
+        group.bind(&fade, PoseBinding { values: [0.0, 1.0], from: GroupPose { opacity: 0.0, ..GroupPose::IDENTITY }, to: GroupPose::IDENTITY, properties: PoseProperties::OPACITY }).map_err(other)?;
+        let scene = kit.ui.scene.clone();
+        let art = scene.adopting(&group, || super::widgets::art(kit, Frame::new(0.0, 0.0, 1920.0, 1080.0), z))?;
+        art.set(Props::at(0.0, 0.0));
+        Ok(Self { _group: group, fade, art, cells: Vec::new(), on: false, gone_at: 0 })
+    }
+
+    /// Fades toward `on` and paints the cells of `home`'s layout when they changed; false once it has faded out and may be dropped.
+    pub fn update(&mut self, kit: &Kit, home: &Home, on: bool, now: u64) -> bool {
+        if on != self.on {
+            self.on = on;
+            self.gone_at = if on { 0 } else { now + 2 * u64::from(CELL_FADE_MS) };
+            let ms = if kit.ui.look.reduced_motion { 120 } else { CELL_FADE_MS };
+            let _ = self.fade.settle(Some(if on { 1.0 } else { 0.0 }), None, Settle::Timed(MotionToken { duration_ms: ms, ease: Ease::Out }));
+        }
+        if on {
+            self.paint(kit, home);
+        }
+        on || now < self.gone_at
+    }
+
+    fn paint(&mut self, kit: &Kit, home: &Home) {
+        let (cols, _) = grid::grid(&home.layout);
+        let rows = grid::row_count(&home.layout);
+        let mut cells = Vec::with_capacity((cols * rows) as usize);
+        for row in 0..rows {
+            for col in 0..cols {
+                let probe = grid::Entry { id: String::new(), kind: String::new(), col, row, span: 1, rows: 1, hidden: false, title: None };
+                cells.push(frame_of(home.rect(&probe)));
+            }
+        }
+        if cells == self.cells {
+            return;
+        }
+        let ink = kit.ui.look.ink();
+        let radius = kit.tokens.radius(Radius::Control).min(18.0);
+        self.art.clear();
+        let mut canvas = super::widgets::Canvas { px: self.art.pixels_mut(), w: 1920, h: 1080 };
+        for f in &cells {
+            canvas.rounded(*f, radius, Rgba(ink.0, ink.1, ink.2, CELL_ALPHA));
+        }
+        self.art.damage(None);
+        self.cells = cells;
+    }
 }
 
 /// The "+" tile at the first free spot.
@@ -685,11 +752,11 @@ impl EditorSurface {
         }
     }
 
-    /// The widgets: they shake as editing starts, the chosen one sways while it rests and nudges where a step was refused, and the one being moved
-    /// is lifted on Home's own lift (the glass rises and lights) and dips when a step is refused.
+    /// The widgets: they shake as editing starts, the chosen one nudges where a step was refused, and it stands lifted on Home's own lift
+    /// (the glass rises and lights, which is what marks it) except while it is resized and dips when a step is refused.
     fn cards(&mut self, kit: &Kit, engine: &mut Engine, home: &Home, ed: &Editor, now: u64, now_ns: u64) {
         let reduced = kit.ui.look.reduced_motion;
-        let moving = ed.state() == State::Moving;
+        let resizing = ed.state() == State::Resizing;
         let selected = match ed.target() {
             Target::Widget(id) => Some(id.as_str()),
             Target::StatusBar | Target::Plus => None,
@@ -702,7 +769,7 @@ impl EditorSurface {
             let id = if e.is_dock() { Id(DOCK_CARD) } else if let Some(id) = home.widget_id(&e.id) { id } else { continue };
             let Some(group) = engine.flow.group(id).map(Group::id) else { continue };
             let chosen = selected == Some(e.id.as_str());
-            if moving && chosen {
+            if chosen && !wiggle && !resizing {
                 lift = Some((id, group));
                 continue;
             }
@@ -715,8 +782,6 @@ impl EditorSurface {
                 ((s, -0.5 * s), WIGGLE_PX)
             } else if chosen && let Some(b) = bump && !reduced {
                 ((b.dir.0 as f32, b.dir.1 as f32), BUMP_PX)
-            } else if chosen && ed.state() == State::On && !reduced {
-                ((1.0, 0.0), SWAY_PX)
             } else {
                 continue;
             };
@@ -730,7 +795,7 @@ impl EditorSurface {
         }
         let nudged = self.drives.iter().any(|d| d.amp == BUMP_PX);
         if nudged && !want.iter().any(|d| d.amp == BUMP_PX) && self.track.value_at(now_ns).abs() > 0.05 {
-            // the nudge springs back before the sway takes the track over: a new binding would put the card at once where the sway has it
+            // the nudge springs back before the track is rebound: a new binding would put the card at once where the nudge has it
             self.aim((2, 0), 0.0, BUMP_BACK_MS);
         } else {
             if want != self.drives {
@@ -758,9 +823,6 @@ impl EditorSurface {
             } else if self.drives.iter().any(|d| d.amp == WIGGLE_PX) {
                 let step = now / editor::WIGGLE_STEP_MS;
                 self.aim((1, step), if step % 2 == 0 { 1.0 } else { -1.0 }, WIGGLE_RESPONSE_MS);
-            } else if !self.drives.is_empty() {
-                let step = now / editor::SWAY_STEP_MS;
-                self.aim((3, step), if step % 2 == 0 { 1.0 } else { -1.0 }, SWAY_RESPONSE_MS);
             }
         }
         match (lift, self.lifted) {
@@ -847,13 +909,13 @@ impl EditorSurface {
             let ink2 = kit.ui.look.ink2();
             let big = place.span >= 6;
             let g = glass_of(kit, PaneKind::Card, r.h, chosen, false);
-            let glass = kit.ui.scene.glass(r.w as u32, r.h as u32, self.z + 1, g, Props { opacity: if chosen { 1.0 } else { 0.55 }, ..Props::at(r.x, r.y) });
+            let glass = kit.ui.scene.glass(r.w as u32, r.h as u32, self.z - PAGE_BELOW + 1, g, Props { opacity: if chosen { 1.0 } else { 0.55 }, ..Props::at(r.x, r.y) });
             let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
             let style = role_style(kit, TypeRole::Label, Some(Weight::SemiBold), ink2, Align::Centre);
             let line = kit.line(TypeRole::Label);
             let lift = if big { line / 2.0 + kit.space(2) } else { 0.0 };
-            let glyph = crate::kit::icon::crisp_layer(kit, "plus", ink2, self.z + 2, (cx, cy - lift))?;
-            let label = if big { Some(Text::line_at(kit, r.x, cy + lift + line / 2.0, r.w, self.z + 2, style, "Add widget")?) } else { None };
+            let glyph = crate::kit::icon::crisp_layer(kit, "plus", ink2, self.z - PAGE_BELOW + 2, (cx, cy - lift))?;
+            let label = if big { Some(Text::line_at(kit, r.x, cy + lift + line / 2.0, r.w, self.z - PAGE_BELOW + 2, style, "Add widget")?) } else { None };
             self.plus = Some(PlusTile { key, glass, glyph, label });
         }
         if let Some(p) = &self.plus {
@@ -872,7 +934,7 @@ impl EditorSurface {
         let f = home.status_pill();
         if self.bar.is_none() {
             let g = glass_of(kit, PaneKind::Pill, f.h, true, false);
-            self.bar = Some(kit.ui.scene.glass(f.w as u32, f.h as u32, self.z, g, Props { opacity: 0.35, ..Props::at(f.x, f.y) }));
+            self.bar = Some(kit.ui.scene.glass(f.w as u32, f.h as u32, self.z - PAGE_BELOW, g, Props { opacity: 0.35, ..Props::at(f.x, f.y) }));
         }
         if let Some(b) = &self.bar {
             b.set(Props { opacity: 0.35, ..Props::at(f.x, f.y) });

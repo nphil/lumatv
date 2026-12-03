@@ -644,7 +644,7 @@ def walk_of(surface):
             w.press('ok')
             w.wait(500)
             w.mark(lab('choose Resize'))
-            w.press('down')
+            w.press('right')
             w.wait(300)
             w.press('ok')
             w.wait(600)

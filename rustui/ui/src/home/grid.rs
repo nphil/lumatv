@@ -454,8 +454,8 @@ pub(super) fn clamp_move(e: &Entry, (cols, rows): (i64, i64), col: i64, row: i64
     (clamp(col, 0, cols - e.span), clamp(row, 0, rows - e.rows))
 }
 
-/// Puts a widget at `to`. What was in its way moves aside the way the change pushes ([`push_for`]), and what that moves into another moves that on,
-/// so one change can glide several widgets. Nothing changes when a widget would have to leave the grid (`Full`), when `to` is outside the grid or
+/// Puts a widget at `to`. A move (the size kept) always finds room for what it lands on ([`relocate`]); for a change of size what was in the way
+/// moves aside the way the change pushes ([`push_for`]), and what that moves into another moves that on, so one change can glide several widgets. Nothing changes when a widget would have to leave the grid (`Full`), when `to` is outside the grid or
 /// where the widget is now (`Edge`), or when it is below the type's smallest and smaller than now (`Small`). A hidden widget takes no room.
 pub fn place(layout: &Value, id: &str, to: Place) -> Result<Value, Refusal> {
     let before = entries(layout);
@@ -471,6 +471,9 @@ pub fn place(layout: &Value, id: &str, to: Place) -> Result<Value, Refusal> {
     }
     if !fits(layout, &mover) {
         return Err(Refusal::Edge);
+    }
+    if (to.span, to.rows) == (e.span, e.rows) {
+        return relocate(layout, &before, at, mover);
     }
     let push = push_for(e.place(), to);
     let mut now = before.clone();
@@ -493,6 +496,42 @@ pub fn place(layout: &Value, id: &str, to: Place) -> Result<Value, Refusal> {
             }
             queue.push(k);
         }
+    }
+    let mut list = widgets(layout).to_vec();
+    for (was, is) in before.iter().zip(&now) {
+        if was.place() != is.place() {
+            let i = index_of(layout, &is.id).ok_or(Refusal::Missing)?;
+            list[i] = to_json(is, &list[i]);
+        }
+    }
+    Ok(with_widgets(layout, list))
+}
+
+/// A widget moved onto others, as on a phone's home screen: a lone widget of its own size swaps places with it, otherwise what it lands on goes to
+/// the first free cells that hold it, in reading order and at its own size. `Full` when some widget finds none.
+fn relocate(layout: &Value, before: &[Entry], at: usize, mover: Entry) -> Result<Value, Refusal> {
+    let mut now = before.to_vec();
+    let old = now[at].clone();
+    now[at] = mover.clone();
+    let mut displaced: Vec<usize> = (0..now.len()).filter(|&k| k != at && !now[k].hidden && now[k].overlaps(&mover)).collect();
+    if let [k] = displaced[..]
+        && (now[k].span, now[k].rows) == (old.span, old.rows)
+        && !now[k].with(old.col, old.row, old.span, old.rows).overlaps(&mover)
+    {
+        now[k] = now[k].with(old.col, old.row, old.span, old.rows);
+        displaced.clear();
+    }
+    displaced.sort_by_key(|&k| (before[k].row, before[k].col));
+    let (cols, _) = grid(layout);
+    let rows = row_count(layout);
+    for &k in &displaced {
+        let (span, tall) = (now[k].span, now[k].rows);
+        let spot = (0..=rows - tall).flat_map(|row| (0..=cols - span).map(move |col| (col, row))).find(|&(col, row)| {
+            let o = now[k].with(col, row, span, tall);
+            !now.iter().enumerate().any(|(j, other)| j != k && !other.hidden && !(displaced.contains(&j) && other.overlaps(&mover)) && other.overlaps(&o))
+        });
+        let Some((col, row)) = spot else { return Err(Refusal::Full) };
+        now[k] = now[k].with(col, row, now[k].span, now[k].rows);
     }
     let mut list = widgets(layout).to_vec();
     for (was, is) in before.iter().zip(&now) {
@@ -931,6 +970,22 @@ mod tests {
     }
 
     #[test]
+    fn a_move_onto_others_swaps_a_same_sized_one_and_otherwise_sends_them_to_the_first_free_cells() {
+        let full = shipped();
+        let at = |l: &Value, id: &str| find(l, id).map(|e| e.place()).unwrap();
+        let (clock, home) = (at(&full, "clock"), at(&full, "home"));
+        let swapped = place(&full, "clock", home).unwrap();
+        assert_eq!((at(&swapped, "clock"), at(&swapped, "home")), (home, clock), "the clock and the Smart home card trade places on a full grid");
+        let free = hide(&full, "news").unwrap();
+        let moved = place(&free, "weather", Place { col: 0, row: 0, span: 3, rows: 2 }).unwrap();
+        assert_eq!(at(&moved, "clock"), Place { col: 3, row: 0, span: 4, rows: 1 }, "the first of them goes to the first free cells, at its own size");
+        assert_eq!(at(&moved, "home"), Place { col: 7, row: 0, span: 4, rows: 1 });
+        let over = place(&full, "weather", Place { col: 4, row: 0, span: 3, rows: 2 }).unwrap();
+        assert_eq!((at(&over, "weather"), at(&over, "news")), (Place { col: 4, row: 0, span: 3, rows: 2 }, Place { col: 7, row: 0, span: 5, rows: 2 }), "News goes where the weather left room");
+        assert_eq!(place(&over, "clock", Place { col: 4, row: 0, span: 4, rows: 1 }), Err(Refusal::Full), "no free cells hold the weather's three columns and two rows");
+    }
+
+    #[test]
     fn up_leaves_the_grid_from_a_card_with_nothing_over_it() {
         let u = to_uniform(&shipped());
         assert!(!has_beside(&u, "clock", -1));
@@ -975,9 +1030,11 @@ mod tests {
             {"id": "d", "type": "news", "col": 3, "row": 4, "span": 4, "rows": 4}]});
         let one = shift(&l, "a", 1, 0).unwrap();
         assert_eq!((at(&one, "a"), at(&one, "b"), at(&one, "c")), ((1, 0, 3, 4), (4, 0, 4, 4), (8, 0, 4, 4)));
-        assert_eq!(shift(&one, "a", 1, 0), Err(Refusal::Full));
+        let two = shift(&one, "a", 1, 0).unwrap();
+        let all = entries(&two);
+        assert!(all.iter().enumerate().all(|(i, x)| all[i + 1..].iter().all(|y| !x.overlaps(y))), "what a move lands on finds room somewhere else: {all:?}");
         let down = shift(&l, "b", 0, 1).unwrap();
-        assert_eq!((at(&down, "b"), at(&down, "d")), ((3, 1, 4, 4), (3, 5, 4, 4)));
+        assert_eq!((at(&down, "b"), at(&down, "d")), ((3, 1, 4, 4), (7, 4, 4, 4)));
         assert_eq!(shift(&l, "a", -1, 0), Err(Refusal::Edge));
         assert_eq!(shift(&l, "nope", 1, 0), Err(Refusal::Missing));
         let hidden = hide(&l, "b").unwrap();

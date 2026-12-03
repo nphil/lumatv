@@ -10,7 +10,7 @@ use super::bar_date::Place as DatePlace;
 use super::calendar_card::Design;
 use super::editor::{Popup, Target};
 use super::grid;
-use super::popup::{Ask, Head, Layout, Row, Spec, State};
+use super::popup::{Ask, Btn, Head, Layout, Row, Spec, State};
 use crate::kit::segmented::Label;
 use ui::geometry::Frame;
 
@@ -68,6 +68,11 @@ fn act_row(id: &str, label: &str, danger: bool) -> Row {
     Row::Action { id: id.into(), label: label.into(), danger }
 }
 
+/// A widget's own actions: quiet icon buttons with a short word, as the scaffold's other pop-ups have them.
+fn actions(buttons: &[(&'static str, &str)]) -> Row {
+    Row::Bar { id: "acts".into(), buttons: buttons.iter().map(|(glyph, label)| Btn { label: (*label).into(), glyph, on: false }).collect(), choice: None, rule: false }
+}
+
 fn words(w: &[&str]) -> Vec<Label> {
     w.iter().map(|w| Label::Word((*w).into())).collect()
 }
@@ -114,11 +119,11 @@ impl Menu {
         let (glyph, name, line, rows) = match &f.target {
             Target::StatusBar => {
                 let date = DatePlace::CHOICES.iter().position(|p| *p == f.date).unwrap_or(0);
-                let rows = vec![segments("date", "Date", &DATE_WORDS, date), segments("profile", "Profile button", &["Left", "Right"], usize::from(!f.profile_left)), act_row("wallpaper", "Wallpaper", false)];
+                let rows = vec![segments("date", "Date", &DATE_WORDS, date), segments("profile", "Profile button", &["Left", "Right"], usize::from(!f.profile_left)), actions(&[("image", "Wallpaper")])];
                 ("layers", "Top bar".to_owned(), "Date, profile and wallpaper", rows)
             }
             Target::Plus => unreachable!("the + tile opens its own menu"),
-            Target::Widget(_) if f.kind == "dock" => ("layout-grid", "Dock".to_owned(), "Your apps", vec![act_row("move", "Move", false), act_row("resize", "Resize", false), act_row("apps", "Apps", false)]),
+            Target::Widget(_) if f.kind == "dock" => ("layout-grid", "Dock".to_owned(), "Your apps", vec![actions(&[("move", "Move"), ("maximize-2", "Resize"), ("layout-grid", "Apps")])]),
             Target::Widget(_) => {
                 let ty = grid::type_of(&f.kind);
                 let name = if f.title.is_empty() { ty.map_or("Widget", |t| t.title).to_owned() } else { f.title.clone() };
@@ -129,8 +134,8 @@ impl Menu {
                 if f.kind == "calendar" {
                     rows.push(segments("design", "Design", &CALENDAR_LABELS, f.calendar));
                 }
-                rows.extend([act_row("move", "Move", false), act_row("resize", "Resize", false), act_row("remove", "Remove", true)]);
-                (ty.map_or("layout-grid", |t| t.icon), name, "Widget", rows)
+                rows.push(actions(&[("move", "Move"), ("maximize-2", "Resize"), ("trash-2", "Remove")]));
+                (ty.map_or("layout-grid", |t| t.icon), name, "", rows)
             }
         };
         Spec { head: Head { glyph: glyph.into(), tint: None, name, line: line.into(), picture: None }, rows, notice: None }
@@ -195,15 +200,21 @@ impl Menu {
         Act::None
     }
 
+    /// The act of button `index` of the element's actions row.
+    fn action(&self, index: usize, f: &Facts) -> Act {
+        let names = match (&f.target, f.kind.as_str()) {
+            (Target::StatusBar, _) => &[Act::Wallpaper][..],
+            (_, "dock") => &[Act::Move, Act::Resize, Act::Apps],
+            _ => &[Act::Move, Act::Resize, Act::Remove],
+        };
+        names.get(index).cloned().unwrap_or(Act::None)
+    }
+
     fn asked(&mut self, ask: Option<Ask>, f: &Facts) -> Act {
         match ask {
             Some(Ask::Close) => Act::Close,
             Some(Ask::Pick { id, index }) => match id.as_str() {
-                "move" => Act::Move,
-                "resize" => Act::Resize,
-                "remove" => Act::Remove,
-                "apps" => Act::Apps,
-                "wallpaper" => Act::Wallpaper,
+                "acts" => self.action(index, f),
                 "style" => CLOCK_STYLES.get(index).map_or(Act::None, |s| Act::ClockStyle(s)),
                 "design" => Design::ALL.get(index).map_or(Act::None, |d| Act::CalendarDesign(d.id())),
                 "date" => DatePlace::CHOICES.get(index).map_or(Act::None, |p| Act::Date(*p)),
@@ -242,7 +253,14 @@ mod tests {
     }
 
     fn ids(m: &Menu, f: &Facts) -> Vec<String> {
-        m.spec(f).rows.iter().filter_map(|r| r.id().map(str::to_owned)).collect()
+        m.spec(f)
+            .rows
+            .iter()
+            .flat_map(|r| match r {
+                Row::Bar { buttons, .. } => buttons.iter().map(|b| b.label.to_lowercase()).collect(),
+                r => r.id().map(str::to_owned).into_iter().collect::<Vec<_>>(),
+            })
+            .collect()
     }
 
     #[test]
@@ -259,13 +277,13 @@ mod tests {
     }
 
     #[test]
-    fn the_clock_style_applies_as_the_slider_moves_and_remove_is_one_ok_away() {
+    fn the_clock_style_applies_as_the_slider_moves_() {
         let f = facts(Target::Widget("clock".into()), "clock");
         let mut m = Menu::new(Popup::Element, &f).unwrap();
         assert_eq!(m.key(&f, "left"), Act::ClockStyle("analog"), "the slider opens on the style, which is digital");
         assert_eq!(m.key(&f, "down"), Act::None);
-        assert_eq!(m.key(&f, "down"), Act::None);
-        assert_eq!(m.key(&f, "down"), Act::None);
+        assert_eq!(m.key(&f, "right"), Act::None);
+        assert_eq!(m.key(&f, "right"), Act::None);
         assert_eq!(m.key(&f, "ok"), Act::Remove);
         assert_eq!(m.key(&f, "back"), Act::Close);
     }

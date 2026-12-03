@@ -466,7 +466,7 @@ impl View {
             Slot::Summary => {
                 let (_, m, _) = date_of(self.today);
                 let count = match (self.live, self.today_count) {
-                    (false, _) => "No calendars".to_owned(),
+                    (false, _) => "No events".to_owned(),
                     (true, 0) => "No events today".to_owned(),
                     (true, 1) => "1 event today".to_owned(),
                     (true, n) => format!("{n} events today"),
@@ -487,7 +487,7 @@ impl View {
             Slot::Time(i) | Slot::Sub(i) => one(event(i).map(|it| self.when(it)).unwrap_or_default()),
             Slot::Name(i) => match event(i) {
                 Some(it) => one(if it.ev.title.is_empty() { "Untitled".to_owned() } else { it.ev.title.clone() }),
-                None if i == 0 => one(if self.live { "Nothing coming up" } else { "No calendars" }.to_owned()),
+                None if i == 0 => one("No events".to_owned()),
                 None => one(String::new()),
             },
             Slot::More => match event(0) {
@@ -680,7 +680,7 @@ mod tests {
         assert_eq!(view.when(p.item(view.up[0].0)), "All day");
         assert_eq!(view.rest_today, 3, "three of today's four events are not over");
         let quiet = View::of(&Page::default(), Cells::None, 3, NOW, true, WeekStart::Monday);
-        assert_eq!(quiet.say(&Page::default(), Slot::Name(0)), ["No calendars"], "no link, no calendars");
+        assert_eq!(quiet.say(&Page::default(), Slot::Name(0)), ["No events"], "no link, no events");
     }
 
     #[test]

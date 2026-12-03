@@ -18,9 +18,8 @@ pub const CUE_AFTER_MS: u64 = 5_000;
 pub const CUE_MS: u64 = 2_500;
 /// How long the bump of a refused step lasts.
 pub const BUMP_MS: u64 = 220;
-/// How often the sway of the chosen widget turns, and the wiggle of editing's start: the surface aims the spring at the other side each time, so
-/// the compositor does the moving and a step is the only frame this costs.
-pub const SWAY_STEP_MS: u64 = 700;
+/// How often the wiggle of editing's start turns: the surface aims the spring at the other side each time, so the compositor does the moving and a
+/// step is the only frame this costs.
 pub const WIGGLE_STEP_MS: u64 = 90;
 /// The size of a corner handle, centred on the corner.
 pub const HANDLE: f32 = 44.0;
@@ -115,7 +114,7 @@ pub struct Editor {
     wiggle_until: u64,
     cue_until: u64,
     last_key: u64,
-    /// The time of the last tick and the sway step it was in.
+    /// The time of the last tick and the wiggle step it was in.
     seen: u64,
     stepped: u64,
     scale: f32,
@@ -319,14 +318,9 @@ impl Editor {
         [Some(self.last_key + IDLE_LEAVE_MS), self.bump.map(|b| b.until), Some(self.cue_until).filter(|&t| t > 0), Some(self.wiggle_until).filter(|&t| t > 0), step].into_iter().flatten().min()
     }
 
-    /// The length of a sway step now: the wiggle's while it lasts, then the sway's while the chosen widget rests. None while a step is under way or a
-    /// pop-up is open.
+    /// The length of a wiggle step: only while the wiggle of editing's start lasts.
     pub fn step_ms(&self) -> Option<u64> {
-        if self.wiggle_until > 0 {
-            Some(WIGGLE_STEP_MS)
-        } else {
-            (self.state == State::On).then_some(SWAY_STEP_MS)
-        }
+        (self.wiggle_until > 0).then_some(WIGGLE_STEP_MS)
     }
 
     /// Time passed: whether to draw again, and the end of editing after [`IDLE_LEAVE_MS`] with no key (a step in flight is undone first).
@@ -753,17 +747,15 @@ mod tests {
     }
 
     #[test]
-    fn a_step_with_no_room_bumps_and_changes_nothing() {
+    fn a_step_off_the_grid_bumps_and_one_onto_a_same_sized_widget_swaps_them() {
         let mut ed = Editor::new(&roomy(), "clock", 0, 1.0);
         open_move(&mut ed, 10);
         assert!(press(&mut ed, &["left"], 20).is_empty());
         assert_eq!(ed.bump(), Some(Bump { dir: (-1, 0), until: 20 + BUMP_MS }));
         assert!(ed.tick(20 + BUMP_MS).0 && ed.bump().is_none());
         press(&mut ed, &["right", "right", "right"], 30);
-        assert_eq!((cells(&ed, "clock"), cells(&ed, "weather")), ((3, 0, 3, 4), (6, 0, 3, 4)));
-        let before = ed.layout().clone();
-        assert!(press(&mut ed, &["right"], 40).is_empty(), "the chain would push the last widget off the grid");
-        assert_eq!((*ed.layout() == before, ed.bump().map(|b| b.dir)), (true, Some((1, 0))));
+        assert_eq!((cells(&ed, "clock"), cells(&ed, "weather")), ((3, 0, 3, 4), (0, 0, 3, 4)), "a widget of the same size swaps places with the one it lands on");
+        assert!(ed.bump().is_none());
     }
 
     #[test]
@@ -841,7 +833,7 @@ mod tests {
         assert!(ed.tick(WIGGLE_MS).0 && !ed.wiggling());
         press(&mut ed, &["right"], 10_000);
         assert!(ed.cue());
-        assert_eq!(ed.due_at(), Some((WIGGLE_MS / SWAY_STEP_MS + 1) * SWAY_STEP_MS), "the sway's next step comes before the cue ends");
+        assert_eq!(ed.due_at(), Some(10_000 + CUE_MS), "nothing moves while the widget rests: the cue's end is the next change");
         assert!(ed.tick(10_000 + CUE_MS).0 && !ed.cue());
         press(&mut ed, &["right"], 10_500);
         assert!(!ed.cue(), "a key soon after another is not a return from idle");

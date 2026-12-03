@@ -524,8 +524,11 @@ impl PopupSurface {
                 continue;
             }
             if let Row::Bar { buttons, .. } = row {
+                let caption = card::metrics_of(kit).caption;
                 for (b, f) in buttons.iter().zip(&at.parts) {
-                    let side = (f.h * 0.42).round() as u32;
+                    // at a large text size the word is tall: the glyph takes what is left above it
+                    let room = f.h - (f.h * 0.14).round() * 2.0 - caption;
+                    let side = ((f.h * 0.42).min(room).max(12.0)).round() as u32;
                     let f = rel(*f);
                     icon(kit, b.glyph, side, Frame::new(f.x, f.y + (f.h * 0.14).round(), f.w, side as f32), if b.on { pal.accent } else { pal.ink }, &mut icons);
                 }

@@ -441,6 +441,8 @@ pub struct HomeSurface {
     /// The live pictures of the Add widget grid, over the pop-up's Preview row.
     add_tiles: Option<super::edit_menus_surface::AddTiles>,
     veil: Option<ShapeLayer>,
+    /// The faint grid of cells behind the widgets while editing.
+    cell_grid: Option<super::layers::CellGrid>,
     generation: u64,
     text_scale: f32,
     /// The wallpaper's prepared backdrop the glass was made with.
@@ -505,6 +507,7 @@ impl HomeSurface {
             popup: None,
             add_tiles: None,
             veil: None,
+            cell_grid: None,
             generation: 0,
             text_scale: 0.0,
             backdrop: None,
@@ -783,6 +786,7 @@ impl HomeSurface {
         self.popup = None;
         self.hover = None;
         self.veil = None;
+        self.cell_grid = None;
         self.last_focus = None;
         self.last_hover = None;
         // the wallpaper's picture is the same in every look: its scrim is restyled, the picture is not decoded again
@@ -1647,6 +1651,14 @@ impl HomeSurface {
         }
         if let Some(e) = &mut self.editor {
             e.update(kit, engine, home, now)?;
+        }
+        if edit_up && self.cell_grid.is_none() {
+            self.cell_grid = Some(super::layers::CellGrid::new(kit, Z_CARDS - 5)?);
+        }
+        if let Some(g) = &mut self.cell_grid
+            && !g.update(kit, home, edit_up, now)
+        {
+            self.cell_grid = None;
         }
         let picker_up = home.layer == Layer::Picker;
         match (picker_up, &mut self.picker) {

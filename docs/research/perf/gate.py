@@ -426,7 +426,7 @@ SURFACES = [
     # only OKs are the long one that enters editing and the two that open the pop-up and choose Resize; nothing is kept, so the layout is left as it was.
     {'name': 'edit-move', 'default': False, 'transition': False,
      'prep': HOME_TOP,
-     'open': '@edit-move-open DOWN s0.15 RIGHT s0.15 RIGHT s0.15 OK:800 s1.3 OK s0.5 DOWN s0.3 OK s0.6 '
+     'open': '@edit-move-open DOWN s0.15 RIGHT s0.15 RIGHT s0.15 OK:800 s1.3 OK s0.5 RIGHT s0.3 OK s0.6 '
              'RIGHT s0.4 LEFT s0.4 RIGHTx2@0.12 s0.4 LEFT:700 s0.4 RIGHT s0.3 LEFT s0.3 BACK s0.6 BACK s0.8',
      'close': '@edit-move-close', 'settle_s': 0.6, 'close_settle_s': 0.5,
      'thresholds': {'burst_end_ms': None}},
