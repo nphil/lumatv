@@ -356,4 +356,41 @@ mod tests {
         assert!(engine.flow.has(second) && !engine.flow.has(first), "the lift of the old row is at rest: its plate is given back");
         assert!(plates(&engine) <= 3, "{} plates", plates(&engine));
     }
+
+    /// A run of focus moves down a page that scrolls and back up leaves one plate, the focused row's: a row the focus passed gives its plate
+    /// back, however fast the focus went and whether or not the list moved under it.
+    #[test]
+    fn after_any_run_of_moves_exactly_one_row_has_a_plate() {
+        for (scale, page) in [(1.0, "inputs"), (2.0, "inputs"), (1.0, "look")] {
+            let (h, mut kit) = testkit::kit(scale);
+            let h = std::cell::RefCell::new(h);
+            let t = std::rc::Rc::new(std::cell::Cell::new(1_000_000_000u64));
+            kit.ui.scene.set_clock({ let t = t.clone(); move || t.get() }, 0);
+            let mut engine = Engine::new(&kit).unwrap();
+            let mut host = SettingsHost::new(1000, &lumatv_tokens::Tokens::shipped().json().clone(), &json!({}));
+            host.open(Some(page), 1000);
+            press(&mut host, "right", 1200);
+            let at = |host: &mut SettingsHost, kit: &mut Kit, engine: &mut Engine, ms: u64| {
+                t.set(ms * 1_000_000);
+                host.apply(kit, engine, false, ms, ms * 1_000_000).expect("Settings is drawn");
+                // the compositor reads what was asked, as it does between frames
+                let _ = h.borrow_mut().all();
+            };
+            let plates = |engine: &Engine| (0..64).map(|i| Id(10_000 + 128 * i)).filter(|id| engine.flow.has(*id)).count();
+            let mut ms = 2000;
+            at(&mut host, &mut kit, &mut engine, ms);
+            for (name, n, gap) in [("down", 12, 120), ("up", 12, 120), ("down", 14, 25), ("up", 14, 25), ("down", 3, 25), ("up", 2, 25)] {
+                for _ in 0..n {
+                    ms += gap;
+                    press(&mut host, name, ms);
+                    at(&mut host, &mut kit, &mut engine, ms + 10);
+                }
+                ms += 2000;
+                at(&mut host, &mut kit, &mut engine, ms);
+                // the focus can be off the rows (on the tabs), and then no row has one
+                let on_a_row = engine.focus.current().is_some_and(|f| (10_000..10_000 + 128 * 64).contains(&f.0) && engine.flow.has(f));
+                assert_eq!(plates(&engine), usize::from(on_a_row), "{} plates on {page} after {n} {name} at {scale}", plates(&engine));
+            }
+        }
+    }
 }

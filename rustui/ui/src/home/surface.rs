@@ -76,8 +76,38 @@ struct BarDate {
     /// Where the pane is, for fading it with the bar.
     at: (f32, f32),
     text: Text,
-    hidden: Option<bool>,
+    shown: Option<f32>,
 }
+
+/// How present Home's cards, dock and bar are: 1 in front, 0 while a full kind covers Home (its wallpaper alone stays behind the glass). A change eases
+/// over a layer's beat (the leave curve going, the arrival curve coming back), and under reduced motion is at once.
+#[derive(Clone, Copy)]
+struct Presence {
+    from: f32,
+    to: f32,
+    start: u64,
+    ms: u64,
+}
+
+impl Presence {
+    const SHOWN: Presence = Presence { from: 1.0, to: 1.0, start: 0, ms: 0 };
+
+    fn level(&self, now: u64) -> f32 {
+        if now >= self.start + self.ms {
+            return self.to;
+        }
+        let t = (now.saturating_sub(self.start)) as f32 / self.ms as f32;
+        let curve = if self.to < self.from { Ease::In } else { Ease::Out };
+        self.from + (self.to - self.from) * compositor_protocol::motion::ease(curve, t)
+    }
+
+    fn running(&self, now: u64) -> bool {
+        now < self.start + self.ms
+    }
+}
+
+/// How often Home is drawn again while its cards fade (ms).
+const FADE_STEP_MS: u64 = 33;
 
 /// How far a focused dock tile rises as it zooms (px); the name pill is placed against the tile's lifted bounds.
 const DOCK_RISE: f32 = 6.0;
@@ -199,7 +229,8 @@ struct StatusBar {
     mark: Option<Mark>,
     /// The tuner's glyphs, each with where it is.
     tuner: Vec<(ImageLayer, Props)>,
-    tuner_hidden: Option<bool>,
+    /// How present the tuner glyphs were last put (`update_layers`): they are put again only when that changes.
+    tuner_shown: Option<f32>,
     /// Where the pane was last put (`update_layers`): it is put again only when that changes.
     at: Option<Props>,
     /// Whether the bar came through whole: it is made again when not, since nothing else would (the chip is made last).
@@ -211,8 +242,8 @@ struct Mark {
     icon: Option<ImageLayer>,
     icon_at: Props,
     words: Option<Text>,
-    /// Whether the bar was hidden when the layers were last put (`update_layers`).
-    hidden: Option<bool>,
+    /// How present the bar was when the layers were last put (`update_layers`).
+    shown: Option<f32>,
 }
 
 /// How much of the ink the tuner's glyphs have: they are marks, not controls, and one stays on the bar for as long as a stream runs.
@@ -414,6 +445,10 @@ pub struct HomeSurface {
     /// Whether the dock's tiles are let go: Home is hidden under a full kind, or a panel over it needs their groups ([`HomeSurface::set_shed`]).
     shed: bool,
     page_hidden: bool,
+    presence: Presence,
+    /// The presence the cards, the dock and the bar were last posed at, and when the fade next draws.
+    level: f32,
+    fade_at: Option<u64>,
     pub glyph_runs: bool,
 }
 
@@ -463,6 +498,9 @@ impl HomeSurface {
             covered: false,
             shed: false,
             page_hidden: false,
+            presence: Presence::SHOWN,
+            level: 1.0,
+            fade_at: None,
             glyph_runs: true,
         }
     }
@@ -510,6 +548,7 @@ impl HomeSurface {
             || (self.news_at > 0 && now >= self.news_at)
             || (self.art_due(now) && !self.sky_steady())
             || self.view_art_at.is_some_and(|t| now >= t)
+            || self.fade_at.is_some_and(|t| now >= t)
     }
 
     /// The weather card's sky is due to restate its paths (`Live::step`, every 0.4 s): the compositor moves its sprites along them.
@@ -533,7 +572,7 @@ impl HomeSurface {
 
     pub fn due_at(&self) -> Option<u64> {
         let news = if self.cards.iter().any(|c| c.kind == "news") && self.news_at > 0 { Some(self.news_at) } else { None };
-        [news, self.art_at, self.view_art_at].into_iter().flatten().min()
+        [news, self.art_at, self.view_art_at, self.fade_at].into_iter().flatten().min()
     }
 
     /// Whether the cards' contents are to be brought up to date now: at every apply while Home is seen, and under a full-screen sheet (Settings, the
@@ -1066,7 +1105,7 @@ impl HomeSurface {
         }
         let mark = Self::build_mark(kit, home)?;
         let tuner = Self::build_tuner(kit, home)?;
-        self.status = Some(StatusBar { pane, frame, group, items, profile_key, mark, tuner, tuner_hidden: None, at: None, mend });
+        self.status = Some(StatusBar { pane, frame, group, items, profile_key, mark, tuner, tuner_shown: None, at: None, mend });
         Ok(())
     }
 
@@ -1134,7 +1173,7 @@ impl HomeSurface {
             let tx = home.mark_text_x();
             Some(Text::line_at(kit, x + tx, y + h / 2.0, w - tx, Z_STATUS + 3, style, words)?)
         };
-        Ok(Some(Mark { icon, icon_at, words, hidden: None }))
+        Ok(Some(Mark { icon, icon_at, words, shown: None }))
     }
 
     /// The tuner's glyphs, each centred in its slot of the box `tuner_frame` gives, on whole pixels.
@@ -1608,37 +1647,47 @@ impl HomeSurface {
         }
         // while a layer that hides the page is up, the cards and the dock step back
         let page_hidden = matches!(home.layer, Layer::Apps | Layer::Picker | Layer::Popover | Layer::OnHome | Layer::Clock) || (home.layer == Layer::Menu && self.apps.is_none()) || (home.layer == Layer::Search && home.search_over_apps());
-        if page_hidden != self.page_hidden {
+        // a full kind over Home (Settings) leaves only the wallpaper behind its glass: the cards, the dock and the bar fade out and back
+        let want = !home.covered();
+        if (self.presence.to > 0.5) != want {
+            let from = self.presence.level(now);
+            self.presence = Presence { from, to: if want { 1.0 } else { 0.0 }, start: now, ms: if kit.ui.look.reduced_motion { 0 } else { u64::from(kit.beat_ms(crate::kit::motion::Beat::Layer)) } };
+        }
+        let level = self.presence.level(now);
+        self.fade_at = self.presence.running(now).then_some(now + FADE_STEP_MS);
+        if page_hidden != self.page_hidden || level != self.level {
             self.page_hidden = page_hidden;
+            self.level = level;
             for c in &self.cards {
-                c.lift.pose(engine, 1.0, !page_hidden);
+                c.lift.pose(engine, level, !page_hidden && level > 0.0);
             }
             if let Some(d) = &self.dock {
-                d.lift.pose(engine, 1.0, !page_hidden);
+                d.lift.pose(engine, level, !page_hidden && level > 0.0);
             }
         }
         if let Some(s) = &mut self.status {
             // the popover hangs under the bar, which stays
             let hidden = (page_hidden && home.layer != Layer::Popover) || home.layer == Layer::Edit || home.layer == Layer::Search;
-            let at = Props { opacity: if hidden { 0.0 } else { 1.0 }, visible: !hidden, ..Props::at(s.frame.x, s.frame.y) };
+            let shown = if hidden { 0.0 } else { level };
+            let at = Props { opacity: shown, visible: shown > 0.0, ..Props::at(s.frame.x, s.frame.y) };
             if s.at != Some(at) {
                 s.at = Some(at);
                 s.pane.set(at);
             }
             for it in &s.items {
-                it.lift.pose(engine, 1.0, !hidden);
+                it.lift.pose(engine, shown, shown > 0.0);
             }
-            if s.tuner_hidden != Some(hidden) {
-                s.tuner_hidden = Some(hidden);
+            if s.tuner_shown != Some(shown) {
+                s.tuner_shown = Some(shown);
                 for (layer, at) in &s.tuner {
-                    layer.set(Props { opacity: if hidden { 0.0 } else { TUNER_OPACITY }, visible: !hidden, ..*at });
+                    layer.set(Props { opacity: TUNER_OPACITY * shown, visible: shown > 0.0, ..*at });
                 }
             }
             if let Some(m) = &mut s.mark
-                && m.hidden != Some(hidden)
+                && m.shown != Some(shown)
             {
-                m.hidden = Some(hidden);
-                let shown = |at: Props| Props { opacity: if hidden { 0.0 } else { 1.0 }, visible: !hidden, ..at };
+                m.shown = Some(shown);
+                let shown = |at: Props| Props { opacity: shown, visible: shown > 0.0, ..at };
                 if let Some(icon) = &m.icon {
                     icon.set(shown(m.icon_at));
                 }
@@ -1648,12 +1697,12 @@ impl HomeSurface {
                 }
             }
         }
-        self.update_date(kit, home, now)?;
+        self.update_date(kit, home, level, now)?;
         Ok(())
     }
 
     /// The date in the top bar: made again when its words, its place along the bar or the ink change, and faded out with the bar.
-    fn update_date(&mut self, kit: &mut Kit, home: &Home, now: u64) -> std::io::Result<()> {
+    fn update_date(&mut self, kit: &mut Kit, home: &Home, level: f32, now: u64) -> std::io::Result<()> {
         let words = super::bar_date::words(&super::clock::civil(now));
         let ink = kit.ui.look.ink2();
         let style = role_style(kit, TypeRole::Label, Some(Weight::Medium), ink, Align::Left);
@@ -1666,15 +1715,16 @@ impl HomeSurface {
                 let pane = own.then(|| kit.ui.scene.glass(f.w as u32, f.h as u32, Z_STATUS, status_glass(glass_of(kit, PaneKind::Pill, f.h, false, false), true), Props::at(f.x, f.y)));
                 let x = if own { f.x + ((f.w - width) / 2.0).round() } else { f.x };
                 let text = Text::line_at(kit, x, f.y + f.h / 2.0, width, Z_STATUS + 3, style, &words)?;
-                self.bar_date = Some(BarDate { key, pane, at: (f.x, f.y), text, hidden: None });
+                self.bar_date = Some(BarDate { key, pane, at: (f.x, f.y), text, shown: None });
             }
         }
         let hidden = (self.page_hidden && home.layer != Layer::Popover) || home.layer == Layer::Edit || home.layer == Layer::Search;
+        let level = if hidden { 0.0 } else { level };
         if let Some(d) = &mut self.bar_date
-            && d.hidden != Some(hidden)
+            && d.shown != Some(level)
         {
-            d.hidden = Some(hidden);
-            let shown = |at: Props| Props { opacity: if hidden { 0.0 } else { 1.0 }, visible: !hidden, ..at };
+            d.shown = Some(level);
+            let shown = |at: Props| Props { opacity: level, visible: level > 0.0, ..at };
             if let Some(p) = &d.pane {
                 p.set(shown(Props::at(d.at.0, d.at.1)));
             }
@@ -2122,6 +2172,45 @@ mod tests {
         (findings, words)
     }
 
+    /// Over a full kind (Settings) Home keeps only its wallpaper: the cards, the dock and the bar fade out, none of them is drawn once it is
+    /// open, and all of them are back when it closes. Reduced motion does it at once.
+    #[test]
+    fn a_full_kind_over_home_fades_the_cards_the_dock_and_the_bar_out_and_they_come_back_when_it_closes() {
+        use ui::reference::flatten;
+        const FAR: u64 = 5_000_000_000;
+        for reduced in [false, true] {
+            let (mut h, mut kit) = testkit::kit_in(Mode::Dark, 1.0);
+            kit.ui.look.reduced_motion = reduced;
+            let mut engine = Engine::new(&kit).expect("an engine");
+            let mut home = Home::new(lumatv_tokens::Tokens::shipped().json().clone(), super::super::grid::shipped(), json!({}));
+            fixtures(&mut home);
+            let mut s = HomeSurface::new(1000);
+            s.dirs(&testkit::module_dir(), std::path::Path::new("/nonexistent"));
+            let mut drawn = |s: &mut HomeSurface, home: &mut Home, at: u64| {
+                s.apply(&mut kit, &mut engine, home, at).expect("Home drawn");
+                h.commit();
+                flatten(&h.all(), 0, FAR).iter().filter(|l| l.shown() && l.z > Z_WALL).count()
+            };
+            let before = drawn(&mut s, &mut home, 2300);
+            assert!(before > 20, "Home has its cards, dock and bar up ({before} layers)");
+            home.set_covered(true);
+            drawn(&mut s, &mut home, 2320);
+            let mid = drawn(&mut s, &mut home, 2420);
+            if reduced {
+                assert_eq!(s.level, 0.0, "reduced motion: no fade");
+            } else {
+                assert!(s.level > 0.0 && s.level < 1.0 && mid > 0, "the leave is under way ({} at 2420)", s.level);
+                assert!(s.due_at().is_some(), "and asks to be drawn again");
+            }
+            assert_eq!(drawn(&mut s, &mut home, 2600), 0, "no layer above the wallpaper is drawn while the kit is fully open");
+            assert!(s.due_at().is_none_or(|t| t > 2600) || s.art_at.is_some() || s.view_art_at.is_some());
+            home.set_covered(false);
+            drawn(&mut s, &mut home, 2700);
+            assert_eq!(drawn(&mut s, &mut home, 3000), before, "everything is back when it closes");
+            std::mem::forget(h);
+        }
+    }
+
     #[test]
     fn under_a_full_screen_sheet_the_contents_are_brought_up_to_date_once_a_second_and_at_once_when_the_cards_are_made_again_or_the_sheet_goes() {
         let (h, mut kit) = testkit::kit_in(Mode::Dark, 1.0);
@@ -2136,6 +2225,7 @@ mod tests {
         assert_eq!(s.contents_at, 2310, "seen: at every apply");
         home.set_covered(true);
         apply(&mut s, &mut home, 2320);
+        apply(&mut s, &mut home, 2600);
         assert_eq!(s.contents_at, 2310, "covered: not at every apply");
         // (the sky's own timer asks for frames of its own: what is under test is the clock's second)
         s.art_at = None;
