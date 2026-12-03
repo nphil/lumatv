@@ -3886,10 +3886,10 @@ mod tests {
         out
     }
 
-    fn say_profiles(h: &mut Home, active: &str, created: u64, ana_is_new: bool, at: u64) {
+    fn say_profiles(h: &mut Home, active: &str, created: u64, at: u64) {
         h.update(&Input::Helper { topic: "profiles".into(), data: json!({"ready": true, "active": active, "profiles": [
             {"id": "owner", "name": "Owner", "active": active == "owner", "profileCreated": 1},
-            {"id": "ana", "name": "Ana", "active": active == "ana", "profileCreated": created, "dashboardFirstRun": ana_is_new}
+            {"id": "ana", "name": "Ana", "active": active == "ana", "profileCreated": created}
         ]}) }, at);
         h.update(&Input::Tick, at + 250);
     }
@@ -3914,7 +3914,7 @@ mod tests {
     fn a_kept_step_is_saved_at_once_one_save_at_a_time_and_leaving_reads_the_file_back() {
         let mut h = home();
         let original = h.layout.clone();
-        say_profiles(&mut h, "ana", 7, true, 1300);
+        say_profiles(&mut h, "ana", 7, 1300);
         assert!(h.queue_dashboard("ana", Some(7), ""));
         open_dashboard_fixture(&mut h, dashboard_reply("ana", 7, &original), 1600);
         let saves = |out: &[Effect]| out.iter().filter_map(|e| match e {
@@ -4858,13 +4858,13 @@ mod tests {
         h.dock.focus(2);
         h.focus.focus(Id(DOCK_ID + 2));
         assert!(h.focus.focus(h.widget_id("onhome").unwrap()));
-        say_profiles(&mut h, "owner", 1, false, 1200);
+        say_profiles(&mut h, "owner", 1, 1200);
         h.open_picker(&mut Vec::new());
         press(&mut h, "right", 1600);
         let picker = Id(super::super::picker::TILE_ID + 1);
         assert_eq!(h.focus.current(), Some(picker));
 
-        say_profiles(&mut h, "ana", 1, false, 1700);
+        say_profiles(&mut h, "ana", 1, 1700);
         assert_eq!(h.layer, Layer::None);
         assert!(!h.focus.is_live(picker), "the closed picker cannot take focus");
         assert_eq!(h.state()["picker"]["up"], false);

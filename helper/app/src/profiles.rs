@@ -43,7 +43,7 @@
 //! # API
 //!
 //! Topic `profiles`: the public view (`active`, `owner`, `canAdmin`, `pickerOnWake`, `startWith`, the profiles with name, initial, colour,
-//! `avatar`, `avatarFile`, `locked`, `owner`, `firstRun`, `dashboardFirstRun`). Never a hash. The routes are in [`ROUTES`].
+//! `avatar`, `avatarFile`, `locked`, `owner`, `firstRun`). Never a hash. The routes are in [`ROUTES`].
 
 use crate::ctx::Ctx;
 use crate::http::{Request, Response, error_response};
@@ -100,7 +100,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     (
         "POST",
         "/v1/profiles/{id}",
-        "a profile's name, colour, picture or first-run flags; dashboardFirstRun may only be cleared by the active profile",
+        "a profile's name, colour, picture or first-run flag",
     ),
     (
         "DELETE",
@@ -481,8 +481,6 @@ struct Record {
     created: u64,
     #[serde(default)]
     first_run: bool,
-    #[serde(default)]
-    dashboard_first_run: bool,
 }
 
 fn one() -> u32 {
@@ -925,7 +923,6 @@ impl Store {
                 pin: None,
                 created,
                 first_run: false,
-                dashboard_first_run: false,
             },
             theme: own.clone(),
             layout: layout.clone(),
@@ -942,7 +939,6 @@ impl Store {
                 pin: None,
                 created,
                 first_run: true,
-                dashboard_first_run: false,
             };
             makes.push(Seed {
                 id,
@@ -1351,7 +1347,6 @@ impl Store {
             pin: None,
             created,
             first_run: true,
-            dashboard_first_run: true,
         };
         // Reserving the stamp before creating the profile also prevents reusing it after deletion or a restart.
         self.write_creation_clock(created)?;
@@ -1380,17 +1375,6 @@ impl Store {
             return Err(Error::NoProfile);
         }
         self.own_or_owner(id)?;
-        let guide_done = patch.get("dashboardFirstRun");
-        if let Some(done) = guide_done {
-            if self.index.active != id || self.index.switching.is_some()
-                || patch.get("profileCreated").is_some_and(|stamp| stamp.as_u64() != Some(self.records[id].created))
-            {
-                return Err(Error::ProfileChanged);
-            }
-            if done.as_bool() != Some(false) {
-                return Err(invalid("dashboardFirstRun can only be cleared"));
-            }
-        }
         let mut rec = self.records[id].clone();
         if let Some(n) = patch.get("name") {
             let name = clean_name(n.as_str().ok_or_else(|| invalid("name is text"))?);
@@ -1413,9 +1397,6 @@ impl Store {
             rec.first_run = f
                 .as_bool()
                 .ok_or_else(|| invalid("firstRun is true or false"))?;
-        }
-        if guide_done.is_some() {
-            rec.dashboard_first_run = false;
         }
         self.write_record_value(id, &rec)?;
         self.records.insert(id.to_owned(), rec);
@@ -1621,8 +1602,7 @@ impl Store {
                 };
                 Some(json!({
                     "id": id, "name": r.name, "initial": initial_of(&r.name), "color": r.color, "avatar": avatar, "avatarFile": file,
-                    "owner": *id == self.index.owner, "active": *id == self.index.active, "locked": r.pin.is_some(), "firstRun": r.first_run,
-                    "dashboardFirstRun": r.dashboard_first_run, "profileCreated": r.created,
+                    "owner": *id == self.index.owner, "active": *id == self.index.active, "locked": r.pin.is_some(), "firstRun": r.first_run, "profileCreated": r.created,
                 }))
             })
             .collect();

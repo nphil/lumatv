@@ -352,28 +352,16 @@ fn a_prepared_activation_yields_to_an_edit_before_its_rename() {
 }
 
 #[test]
-fn dashboard_guide_is_only_for_new_profiles_and_can_only_be_cleared_while_active() {
+fn a_new_profile_starts_with_a_dock_only_home() {
     let rig = Rig::new();
     let mut store = rig.profiles.store.lock();
-    assert!(!store.records["isabel"].dashboard_first_run);
     let new = store.create("Dana", None, None).unwrap();
-    assert!(store.records[&new].dashboard_first_run);
-    let done = json!({"dashboardFirstRun":false});
-    assert!(store.update(&new, &done).is_err());
     store.switch(&new, None).unwrap();
     let layout = store.dashboard_snapshot().unwrap().working;
     assert_eq!(grid::widgets(&layout).len(), 1);
     assert_eq!(grid::widgets(&layout)[0]["type"], "dock");
     assert!(layout.get("settings").is_none());
-    let created = store.records[&new].created;
-    let wrong_stamp = json!({"dashboardFirstRun":false, "profileCreated": created - 1});
-    assert_eq!(store.update(&new, &wrong_stamp), Err(super::Error::ProfileChanged));
-    assert!(store.records[&new].dashboard_first_run);
-    store.update(&new, &json!({"dashboardFirstRun":false, "profileCreated": created})).unwrap();
     assert!(store.records[&new].first_run);
-    let saved = Store::open(rig.dir.path());
-    assert!(!saved.records[&new].dashboard_first_run);
-    assert!(saved.records[&new].first_run);
 }
 
 #[test]
