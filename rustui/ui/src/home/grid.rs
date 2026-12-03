@@ -122,7 +122,7 @@ impl Entry {
     pub fn is_dock(&self) -> bool {
         self.kind == "dock"
     }
-    fn min(&self) -> (i64, i64) {
+    pub(super) fn min(&self) -> (i64, i64) {
         self.kind_of().map_or((1, 1), |t| t.min)
     }
     fn with(&self, col: i64, row: i64, span: i64, rows: i64) -> Entry {
@@ -473,11 +473,11 @@ pub fn place(layout: &Value, id: &str, to: Place) -> Result<Value, Refusal> {
         return Err(Refusal::Edge);
     }
     if (to.span, to.rows) == (e.span, e.rows) {
-        return relocate(layout, &before, at, mover);
+        return relocate(layout, &before, at, mover, true);
     }
     let push = push_for(e.place(), to);
     let mut now = before.clone();
-    now[at] = mover;
+    now[at] = mover.clone();
     let mut queue = vec![at];
     while let Some(p) = queue.pop() {
         let pusher = now[p].clone();
@@ -491,8 +491,9 @@ pub fn place(layout: &Value, id: &str, to: Place) -> Result<Value, Refusal> {
                 (0, 1) => n.row = pusher.row + pusher.rows,
                 _ => n.row = pusher.row - n.rows,
             }
+            // a push that runs out of grid is not the end: what is in the way goes to free cells instead
             if !fits(layout, n) {
-                return Err(Refusal::Full);
+                return relocate(layout, &before, at, mover, false);
             }
             queue.push(k);
         }
@@ -507,14 +508,15 @@ pub fn place(layout: &Value, id: &str, to: Place) -> Result<Value, Refusal> {
     Ok(with_widgets(layout, list))
 }
 
-/// A widget moved onto others, as on a phone's home screen: a lone widget of its own size swaps places with it, otherwise what it lands on goes to
+/// A widget moved onto others, as on a phone's home screen: a lone widget of its own size swaps places with it (`swap`, a move), otherwise what it lands on goes to
 /// the first free cells that hold it, in reading order and at its own size. `Full` when some widget finds none.
-fn relocate(layout: &Value, before: &[Entry], at: usize, mover: Entry) -> Result<Value, Refusal> {
+fn relocate(layout: &Value, before: &[Entry], at: usize, mover: Entry, swap: bool) -> Result<Value, Refusal> {
     let mut now = before.to_vec();
     let old = now[at].clone();
     now[at] = mover.clone();
     let mut displaced: Vec<usize> = (0..now.len()).filter(|&k| k != at && !now[k].hidden && now[k].overlaps(&mover)).collect();
     if let [k] = displaced[..]
+        && swap
         && (now[k].span, now[k].rows) == (old.span, old.rows)
         && !now[k].with(old.col, old.row, old.span, old.rows).overlaps(&mover)
     {

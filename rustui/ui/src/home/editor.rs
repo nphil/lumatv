@@ -425,16 +425,22 @@ impl Editor {
         }
     }
 
-    /// An arrow while resizing: the side it points at grows or shrinks. A widget at the right (bottom) edge of the grid has no side to grow there, so
-    /// Left (Up) grows its left (top) side and Right (Down) shrinks it.
+    /// An arrow while resizing: Right (Down) grows the right (bottom) side and Left (Up) shrinks it. A side that cannot do that moves the other way: at
+    /// the grid's right (bottom) edge Left (Up) grows the left (top) side and Right (Down) shrinks it, and a widget already at its smallest has no side
+    /// to shrink, so Left (Up) grows its left (top) side; without this the left and top sides could never be reached.
     fn resized(&self, p: Place, dir: Dir) -> Place {
         let cols = grid::grid(&self.work).0;
         let rows = grid::row_count(&self.work);
+        let least = self.entry().map_or((1, 1), |e| e.min());
         let (side, grow) = match dir {
             Dir::Right | Dir::Left if p.col + p.span >= cols => (Side::Left, dir == Dir::Left),
-            Dir::Right | Dir::Left => (Side::Right, dir == Dir::Right),
+            Dir::Right => (Side::Right, true),
+            Dir::Left if p.span <= least.0 => (Side::Left, true),
+            Dir::Left => (Side::Right, false),
             Dir::Down | Dir::Up if p.row + p.rows >= rows => (Side::Up, dir == Dir::Up),
-            Dir::Down | Dir::Up => (Side::Down, dir == Dir::Down),
+            Dir::Down => (Side::Down, true),
+            Dir::Up if p.rows <= least.1 => (Side::Up, true),
+            Dir::Up => (Side::Down, false),
         };
         side.moved(p, grow)
     }
@@ -665,7 +671,8 @@ impl Editor {
             _ => grid::snap_move(&step.base, self.area, id, dx, dy).map(|(col, row)| Place { col, row, ..start.place() }),
         };
         if let Some(goal) = goal {
-            self.aim(goal, None, now, &mut outs);
+            let way = if dx.abs() >= dy.abs() { (dx.signum() as i64, 0) } else { (0, dy.signum() as i64) };
+            self.aim(goal, Some(way), now, &mut outs);
         }
         outs
     }
@@ -724,6 +731,97 @@ mod tests {
         press(ed, &["ok"], now);
         assert_eq!(ed.popup(), Some(Popup::Element));
         assert!(ed.begin_move());
+    }
+
+    /// Nitin's layout: the clock above the weather card and the dock, free rows under them and above the clock.
+    fn nitins() -> Value {
+        json!({"safe": {"x": 64, "y": 54}, "grid": {"cols": 12, "gutter": 20, "rows": 16}, "statusBar": {"height": 60, "gap": 20, "left": [], "right": []},
+            "widgets": [{"id": "clock", "type": "clock", "col": 5, "row": 2, "span": 2, "rows": 3}, {"id": "weather", "type": "weather", "col": 2, "row": 5, "span": 5, "rows": 9},
+                        {"id": "dock", "type": "dock", "col": 7, "row": 5, "span": 3, "rows": 9, "tile": 120, "gap": 16, "padY": 40, "fade": 110}]})
+    }
+
+    fn resizing(l: &Value, id: &str) -> Editor {
+        let mut ed = Editor::new(l, id, 0, 1.0);
+        press(&mut ed, &["ok"], 1);
+        assert!(ed.begin_resize());
+        ed
+    }
+
+    /// Every card inside the grid, none overlapping another.
+    fn sound(l: &Value) -> bool {
+        let all = grid::entries(l);
+        all.iter().all(|e| grid::fits(l, e) && !grid::overlaps(l, e))
+    }
+
+    #[test]
+    fn a_resize_grows_every_side_of_the_clock_in_nitins_layout() {
+        // (keys, clock, weather) after the keys; the rows below the weather card are what a push has to spare
+        type Cells = (i64, i64, i64, i64);
+        let table: &[(&[&str], Cells, Cells)] = &[
+            (&["down"], (5, 2, 2, 4), (2, 6, 5, 9)),
+            (&["down", "down"], (5, 2, 2, 5), (2, 7, 5, 9)),
+            (&["right"], (5, 2, 3, 3), (2, 5, 5, 9)),
+            (&["up"], (5, 1, 2, 4), (2, 5, 5, 9)),
+            (&["left"], (4, 2, 3, 3), (2, 5, 5, 9)),
+            (&["up", "up"], (5, 1, 2, 3), (2, 5, 5, 9)),
+        ];
+        for (keys, clock, weather) in table {
+            let mut ed = resizing(&nitins(), "clock");
+            for (i, k) in keys.iter().enumerate() {
+                press(&mut ed, &[k], 10 + i as u64);
+            }
+            assert_eq!((cells(&ed, "clock"), cells(&ed, "weather")), (*clock, *weather), "{keys:?}");
+            assert!(sound(&ed.work));
+        }
+    }
+
+    #[test]
+    fn a_resize_whose_push_runs_out_of_grid_sends_the_neighbour_to_free_cells() {
+        let mut ed = resizing(&nitins(), "clock");
+        press(&mut ed, &["down", "down", "down"], 10);
+        assert!(ed.bump.is_none());
+        assert_eq!(cells(&ed, "clock"), (5, 2, 2, 6));
+        assert!(sound(&ed.work));
+        assert_eq!(cells(&ed, "weather").2..=cells(&ed, "weather").3, 5..=9, "at its own size");
+    }
+
+    #[test]
+    fn a_resize_that_nothing_can_make_room_for_bumps() {
+        let full = json!({"safe": {"x": 64, "y": 54}, "grid": {"cols": 12, "gutter": 20, "rows": 16}, "statusBar": {"height": 60, "gap": 20, "left": [], "right": []},
+            "widgets": [{"id": "clock", "type": "clock", "col": 0, "row": 0, "span": 2, "rows": 3}, {"id": "fill", "type": "weather", "col": 0, "row": 3, "span": 12, "rows": 13}]});
+        let mut ed = resizing(&full, "clock");
+        press(&mut ed, &["down"], 10);
+        assert_eq!(cells(&ed, "clock"), (0, 0, 2, 3));
+        assert_eq!(ed.bump.map(|b| b.dir), Some((0, 1)));
+    }
+
+    #[test]
+    fn a_resize_never_goes_quiet_nor_breaks_the_grid() {
+        // every card of a crowded layout, every walk of up to three arrows: the layout stays sound and a key that changed nothing bumped
+        let crowded = json!({"safe": {"x": 64, "y": 54}, "grid": {"cols": 12, "gutter": 20, "rows": 16}, "statusBar": {"height": 60, "gap": 20, "left": [], "right": []},
+            "widgets": [{"id": "clock", "type": "clock", "col": 0, "row": 0, "span": 3, "rows": 3}, {"id": "cal", "type": "calendar", "col": 3, "row": 0, "span": 3, "rows": 4},
+                        {"id": "news", "type": "news", "col": 9, "row": 0, "span": 3, "rows": 4}, {"id": "home", "type": "onhome", "col": 0, "row": 5, "span": 4, "rows": 4},
+                        {"id": "weather", "type": "weather", "col": 10, "row": 6, "span": 2, "rows": 3},
+                        {"id": "dock", "type": "dock", "col": 0, "row": 12, "span": 12, "rows": 4, "tile": 120, "gap": 16, "padY": 40, "fade": 110}]});
+        let dirs = ["up", "down", "left", "right"];
+        for l in [crowded, nitins(), roomy()] {
+            for w in grid::entries(&l) {
+                for a in dirs {
+                    for b in dirs {
+                        for c in dirs {
+                            let mut ed = resizing(&l, &w.id);
+                            for (i, k) in [a, b, c].into_iter().enumerate() {
+                                let (before, now) = (ed.work.clone(), 100 * (i as u64 + 1));
+                                ed.bump = None;
+                                press(&mut ed, &[k], now);
+                                assert!(sound(&ed.work), "{} {a} {b} {c}", w.id);
+                                assert!(ed.work != before || ed.bump.is_some(), "silent: {} {a} {b} {c}", w.id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
