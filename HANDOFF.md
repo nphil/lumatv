@@ -1,4 +1,8 @@
 
+## 2026-12-02 polish round 2 (main 57b4bb0a; installed helper f6e3da92, lumatv-ui abc4504b; compositor 9b9691e8 + x1heapshim 08c8c220 staged for the next boot)
+
+Smart home widget, glass slider, dock glide and sheet (wave 1, main 750325f4, TV check `/data/home/lgtv/polish2-w1-tv-report.md`); Smart home fixes (f5177164, UI 2419eb24); Home editing, Settings in nine sections, channel scan and Channel Manager, locks on the profile PIN, AirPlay rows, clock faces, alarms and timers, calendar card and page, room editing (57b4bb0a). Previous binaries: `$CODY_DATA_SCRATCH/r2w1/rollback/`. Untested on the TV: everything after wave 1 (pending one check pass), channel scans beyond the confirm sheet, alarms' sound and mute, AirPlay from an iPhone, the 120 Hz gate for smart-move and edit-move. Wave 1 gate: dock-move dropped 5 frames over 2276 flips before the dock-sheet fix.
+
 ## 2026-11-24 helper luna subscriptions through one bus bridge (installed, helper a43633e2)
 
 
