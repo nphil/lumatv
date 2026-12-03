@@ -16,7 +16,7 @@ const SWITCH: &str = "voice-assistant.switch";
 const ICON: &str = "mic";
 
 pub fn page() -> Page {
-    Page::new(ID, "Voice assistant", ICON).parent("sound").back("Sound").reads(|_| vec![Read::owner(ID)]).rows(rows).summary(summary).answered(answered)
+    Page::new(ID, "Voice assistant", ICON).parent("plugins").reads(|_| vec![Read::owner(ID)]).rows(rows).summary(summary).answered(answered)
 }
 
 /// The plugin's entry in the `plugins` topic: none from a helper that is not there, or older than the plugin.

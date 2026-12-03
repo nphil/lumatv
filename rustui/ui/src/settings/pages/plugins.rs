@@ -54,3 +54,17 @@ fn summary(c: &Ctx) -> String {
         n => format!("{n} on"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// Every plugin the list names is a page under Plugins, and the pages that hang below a plugin (On the TV, a camera) lead back to it.
+    #[test]
+    fn every_listed_plugin_hangs_under_plugins_and_its_children_under_it() {
+        let pages = crate::settings::pages::all();
+        let parent = |id: &str| pages.iter().find(|p| p.id == id).unwrap_or_else(|| panic!("no page {id}")).parent;
+        for e in super::ENTRIES.iter() {
+            assert_eq!(parent(e.page), Some("plugins"), "{}", e.page);
+        }
+        assert_eq!((parent("onhome"), parent("camnotify")), (Some("homeassistant"), Some("cameras")));
+    }
+}

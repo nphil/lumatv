@@ -284,7 +284,8 @@ HA_TOPICS = {'plugins': {'plugins': [{'id': HA, 'name': 'Home Assistant', 'state
              'plugin.home-assistant.facts': {'facts': {'link': 'Connected', 'summary': 'Living room: 3 lights on'}}}
 SCENES += [
     Scene('homeassistant', 'homeassistant', routes=HA_ROUTES, topics=HA_TOPICS, keys=['right', 'down']),
-    Scene('homeassistant-room', 'homeassistant', routes=HA_ROUTES, topics=HA_TOPICS, keys=['right', 'up', 'right', 'down', 'down']),
+    Scene('homeassistant-doorbell', 'homeassistant', routes=HA_ROUTES, topics=HA_TOPICS, keys=['right', 'up', 'right', 'down', 'down']),
+    Scene('on-the-tv', 'onhome', routes={}, topics={'onhome': {'state': 'connected', 'words': '3 things', 'detail': '', 'shared': 5, 'picked': None, 'tiles': [{'id': 'light.a', 'group': 'lights', 'name': 'Lamp', 'words': 'On', 'icon': 'lightbulb', 'area': 'Kitchen', 'available': True}, {'id': 'light.b', 'group': 'lights', 'name': 'Desk', 'words': 'Off', 'icon': 'lightbulb', 'area': 'Kitchen', 'available': True}, {'id': 'sensor.t', 'group': 'sensors', 'name': 'Temperature', 'words': '21 C', 'icon': 'lightbulb', 'area': 'Kitchen', 'available': True}]}}, keys=[]),
     Scene('homeassistant-unlinked', 'homeassistant', routes={}, topics=dict(HA_TOPICS, **{'ha.link': {'state': 'off'}}), keys=['right', 'down']),
     Scene('homeassistant-off', 'homeassistant', routes={}, topics={'plugins': {'plugins': [], 'firstParty': [ha_switch('off')]}, 'ha.link': HA_TOPICS['ha.link']},
           keys=['right']),

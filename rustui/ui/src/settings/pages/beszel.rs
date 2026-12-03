@@ -17,8 +17,7 @@ const SWITCH: &str = "beszel.switch";
 
 pub fn page() -> Page {
     Page::new("beszel", "Beszel", "gauge")
-        .parent("system")
-        .back("System")
+        .parent("plugins")
         .reads(reads)
         .rows(rows)
         .summary(summary)

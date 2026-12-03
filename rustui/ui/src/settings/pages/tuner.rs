@@ -43,8 +43,7 @@ const WHEN: &str = "Players reach the tuner while the TV is on, or off in Always
 
 pub fn page() -> Page {
     Page::new("tuner", "Live TV Tuner", "antenna")
-        .parent("inputs")
-        .back("Inputs & devices")
+        .parent("plugins")
         .reads(reads)
         .rows(rows)
         .summary(summary)

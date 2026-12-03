@@ -16,8 +16,7 @@ const TOPIC: &str = "plex.account";
 
 pub fn page() -> Page {
     Page::new("plex", "Plex", "tv-minimal-play")
-        .parent("inputs")
-        .back("Inputs & devices")
+        .parent("plugins")
         .rows(rows)
         .summary(summary)
         .chip(chip)

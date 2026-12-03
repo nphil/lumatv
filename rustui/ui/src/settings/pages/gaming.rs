@@ -15,7 +15,7 @@ const SWITCH: &str = "gaming.switch";
 const ICON: &str = "gamepad-2";
 
 pub fn page() -> Page {
-    Page::new("gaming", "Gaming", ICON).parent("system").back("System").rows(rows).summary(summary).chip(chip).answered(answered)
+    Page::new("gaming", "Gaming", ICON).parent("plugins").rows(rows).summary(summary).chip(chip).answered(answered)
 }
 
 /// The plugin's entry in the `plugins` topic: none from a helper that is not there, or older than the plugin.

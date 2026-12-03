@@ -11,7 +11,7 @@ const PLUGIN: Plugin = Plugin { id: ID, sections: &["links"] };
 const SWITCH: &str = "multi-link.switch";
 
 pub fn page() -> Page {
-    Page::new(ID, "Multi Link", "ethernet-port").parent("network").back("Network")
+    Page::new(ID, "Multi Link", "ethernet-port").parent("plugins")
         .reads(|_| vec![Read::owner(ID)]).rows(rows).summary(summary).answered(answered)
 }
 fn entry<'a>(c: &'a Ctx) -> Option<&'a Value> { hub::plugin_of(c.helper("plugins")?, ID) }

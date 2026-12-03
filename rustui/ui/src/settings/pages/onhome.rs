@@ -1,11 +1,11 @@
-//! On Home, a page under Home Assistant (Settings › Home & look › Home Assistant › On Home): what Home Assistant shares with this TV, and which
-//! of it Home shows on its Smart home card.
+//! On the TV, a page under Home Assistant (Settings › Plugins › Home Assistant › On the TV): what Home Assistant shares with this TV, and which
+//! of it Home shows on its Smart home card. The order is not set here: it is set on Home, in the Home editor.
 //!
 //! **What is shared is decided in Home Assistant**, not here: the LumaShow integration's *LumaTV* entry › *Configure* picks entities by area,
 //! device, type or name, and marks which the TV may control. The TV holds no address or token and cannot widen the list; it only chooses
 //! among what was shared, and a chosen thing that is no longer shared is said so on its tile. Until the owner chooses, Home shows all of it.
 //!
-//! Two tabs. *On Home*: where the link stands, the tiles by kind, a row to show everything shared again, and the way to put the card on Home. *Add*: the shared things (from the helper's
+//! Two tabs. *Shown*: where the link stands, the tiles by kind, a row to show everything shared again, and the way to put the card on Home. *Add*: the shared things (from the helper's
 //! `GET /v1/onhome/shared`), searched by name and narrowed by room or kind, grouped by kind, each a switch for whether Home shows it.
 
 use crate::home::grid;
@@ -15,13 +15,13 @@ use crate::settings::row::{Arg, ChoiceSpec, Op, PageArg, Pick, Row};
 use serde_json::{Value, json};
 use std::rc::Rc;
 
-const TABS: [&str; 2] = ["On Home", "Add"];
+const TABS: [&str; 2] = ["Shown", "Add"];
 /// Rows of the Add tab's list at a time.
 const LIMIT: usize = 30;
 const DOC: &str = "onhome:shared";
 
 pub fn page() -> Page {
-    Page::new("onhome", "On Home", "house-wifi").parent("look").back("Home Assistant").tabs(&TABS).rows(rows).summary(summary).chip(chip).opened(opened).answered(answered)
+    Page::new("onhome", "On the TV", "house-wifi").parent("homeassistant").tabs(&TABS).rows(rows).summary(summary).chip(chip).opened(opened).answered(answered)
 }
 
 fn topic<'a>(c: &'a Ctx) -> &'a Value {

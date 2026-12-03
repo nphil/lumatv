@@ -1,4 +1,4 @@
-//! The Denon receiver, a page of Sound: the Denon receiver plugin's switch and address, then the receiver's own settings, shown from its
+//! The Denon receiver, a page of Plugins: the Denon receiver plugin's switch and address, then the receiver's own settings, shown from its
 //! readbacks. While it does not answer, the last values it gave stay on screen, unchangeable.
 //!
 //! The plugin asks first, as the cameras do: off, the page is its switch in the words of its entry in the `plugins` topic, nothing is
@@ -60,8 +60,7 @@ const CHANNELS: [(&str, &str); 20] = [
 
 pub fn page() -> Page {
     Page::new("receiver", "Receiver", "boom-box")
-        .parent("sound")
-        .back("Sound")
+        .parent("plugins")
         .tabs(&TABS)
         .reads(reads)
         .rows(rows)

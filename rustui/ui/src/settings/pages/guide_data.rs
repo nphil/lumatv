@@ -1,4 +1,4 @@
-//! Guide data, a page of Inputs & devices: the helper's plugin that fills the Live TV guide and the channel banner with online listings
+//! Guide data, a page of Plugins: the helper's plugin that fills the Live TV guide and the channel banner with online listings
 //! for a zip code, laid over the broadcast's own (`helper/app/src/guidedata.rs`). It asks first, in the words of its entry in the `plugins`
 //! topic, as the tuner's page does; off is one press. While it is on, the page draws what the plugin names (`plugin_rows`): the zip code,
 //! the sources in the order they are trusted, the Plex server (the TV's Plex sign-in's, a row away on the Plex page), the Schedules Direct
@@ -20,8 +20,7 @@ const REFRESH: &str = "guide.refresh";
 
 pub fn page() -> Page {
     Page::new("guidedata", "Guide data", "tv-minimal")
-        .parent("inputs")
-        .back("Inputs & devices")
+        .parent("plugins")
         .reads(reads)
         .rows(rows)
         .summary(summary)

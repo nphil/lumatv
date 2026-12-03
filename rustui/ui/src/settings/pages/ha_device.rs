@@ -17,8 +17,7 @@ const SWITCH: &str = "hadevice.switch";
 
 pub fn page() -> Page {
     Page::new("hadevice", "Home Assistant device", "radio")
-        .parent("inputs")
-        .back("Inputs & devices")
+        .parent("plugins")
         .rows(rows)
         .summary(summary)
         .answered(answered)

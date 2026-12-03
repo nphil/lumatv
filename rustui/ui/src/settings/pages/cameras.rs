@@ -1,4 +1,4 @@
-//! Cameras, a page of Home & look (`docs/research/cameras-ui-spec.md` "The Settings page"): the settings page of the helper's Scrypted
+//! Cameras, a page of Plugins (`docs/research/cameras-ui-spec.md` "The Settings page"): the settings page of the helper's Scrypted
 //! cameras plugin (`scrypted-cameras`), drawn from the schema it serves (`GET /v1/settings/scrypted-cameras`, `plugin_rows`) and written
 //! through the same route. Tabs: the link to Scrypted, which cameras show, the pop-ups, what each camera pops up for, and the video's
 //! quality. The Cameras app's Settings button opens it; the page of one camera's kinds hangs under it and is the same list the app's
@@ -28,8 +28,7 @@ const SWITCH: &str = "cameras.switch";
 
 pub fn page() -> Page {
     Page::new("cameras", "Cameras", "video")
-        .parent("look")
-        .back("Home & look")
+        .parent("plugins")
         .tabs(&TABS)
         .reads(reads)
         .rows(rows)
@@ -41,7 +40,7 @@ pub fn page() -> Page {
 
 /// One camera's kinds (`options`'s page): hangs under Cameras.
 pub fn notify() -> Page {
-    Page::new("camnotify", "Camera", "video").parent("look").back("Cameras").hidden_from_search().reads(reads).rows(notify_rows).title_of(notify_title)
+    Page::new("camnotify", "Camera", "video").parent("cameras").hidden_from_search().reads(reads).rows(notify_rows).title_of(notify_title)
 }
 
 fn reads(_: &Ctx) -> Vec<Read> {
@@ -85,7 +84,7 @@ fn state_words(c: &Ctx) -> (String, &'static str) {
     }
 }
 
-/// The value of the row of Home & look that opens the page.
+/// The value of the row of Plugins that opens the page.
 pub fn summary(c: &Ctx) -> String {
     let t = cameras(c);
     match t.state {

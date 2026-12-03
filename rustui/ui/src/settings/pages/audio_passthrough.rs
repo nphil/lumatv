@@ -13,7 +13,7 @@ const SWITCH: &str = "audio-passthrough.switch";
 const ICON: &str = "audio-lines";
 
 pub fn page() -> Page {
-    Page::new(ID, "Dolby TrueHD & Atmos passthrough", ICON).parent("sound").back("Sound")
+    Page::new(ID, "Dolby TrueHD & Atmos passthrough", ICON).parent("plugins")
         .reads(|_| vec![Read::owner(ID)]).rows(rows).summary(summary).answered(answered)
 }
 fn entry<'a>(c: &'a Ctx) -> Option<&'a Value> { hub::plugin_of(c.helper("plugins")?, ID) }

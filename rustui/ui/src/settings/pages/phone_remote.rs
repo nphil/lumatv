@@ -19,7 +19,7 @@ const SWITCH: &str = "phoneremote.switch";
 const CHANGE: &str = "phoneremote.change";
 
 pub fn page() -> Page {
-    Page::new("phoneremote", "Phone remote", "smartphone").parent("remote").back("Remote & pointer").rows(rows).summary(summary).answered(answered)
+    Page::new("phoneremote", "Phone remote", "smartphone").parent("plugins").rows(rows).summary(summary).answered(answered)
 }
 
 /// The plugin's entry in the `plugins` topic: none from a helper that is not there, or older than the plugin.

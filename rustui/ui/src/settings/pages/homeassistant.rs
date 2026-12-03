@@ -1,7 +1,6 @@
-//! Home Assistant, a page of Home & look (`settings/PageHomeAssistant.qml`, `PluginRows.js`): the settings page of LumaShow's Home Assistant
+//! Home Assistant, a page of Plugins (`settings/PageHomeAssistant.qml`, `PluginRows.js`): the settings page of LumaShow's Home Assistant
 //! plugin, drawn from the schema the helper serves for it (`GET /v1/settings/home-assistant`) and written through the same route, so a choice
-//! made here is the plugin's setting, as it is on the Show. The pickers (the room, its lights and scenes, the doorbell, the presence
-//! sensors) are lists the plugin makes from Home Assistant (`plugin_rows`).
+//! made here is the plugin's setting, as it is on the Show. The pickers (the doorbell's events) are lists the plugin makes from Home Assistant (`plugin_rows`).
 //!
 //! What is not here, on purpose: the address and the access token. They are the owner's alone, given from a shell on the TV
 //! (`lumatv-helper ha-link`, the token on standard input) so that no key press, no route of the helper and no plugin can set either. This
@@ -19,16 +18,16 @@ use crate::settings::row::{Arg, Op, Row};
 use serde_json::{Value, json};
 
 const ID: &str = "home-assistant";
-/// The sections the plugin declares, in the order the tabs are (a section it does not declare leaves its tab with a line saying so).
-const PLUGIN: Plugin = Plugin { id: ID, sections: &["connection", "room", "doorbell", "presence", "notifications"] };
+/// The sections the plugin declares that are still drawn, in the order the tabs are (a section it does not declare leaves its tab with a
+/// line saying so). Its room, lights-and-scenes and presence sections set the At home card, which Smart home replaced, and are left out.
+const PLUGIN: Plugin = Plugin { id: ID, sections: &["connection", "doorbell", "notifications"] };
 /// The name the switch's answer comes back under.
 const SWITCH: &str = "homeassistant.switch";
 
 pub fn page() -> Page {
     Page::new("homeassistant", "Home Assistant", "house-wifi")
-        .parent("look")
-        .back("Home & look")
-        .tabs(&["Connection", "Room", "Doorbell", "Presence", "Alerts"])
+        .parent("plugins")
+        .tabs(&["Connection", "Doorbell", "Alerts"])
         .reads(reads)
         .rows(rows)
         .summary(words)
@@ -83,12 +82,10 @@ fn answered(c: &Ctx, name: &str, data: &Value) -> Vec<Op> {
         SWITCH if data.get("ok").and_then(Value::as_bool) != Some(true) => {
             vec![toast(&format!("Not changed: {}", data.pointer("/error/message").and_then(Value::as_str).unwrap_or("the TV did not answer")))]
         }
-        // The lists are asked again when the page is opened, when the link comes up and when the room changes (the lights and the
-        // sensors are the room's); the last answer stays until the next.
+        // The lists are asked again when the page is opened and when the link comes up or goes; the last answer stays until the next.
         "owner:home-assistant" => {
             let Some(o) = c.owner(ID).filter(|o| o.known) else { return Vec::new() };
-            let room = o.text("room").unwrap_or_default();
-            let key = format!("{room}|{}", state(c));
+            let key = state(c);
             if c.local.text("asked") == key {
                 return Vec::new();
             }
@@ -121,7 +118,7 @@ fn rows(c: &Ctx) -> Vec<Row> {
     }
     let token = link(c, "token").is_some_and(|t| t.as_bool() != Some(false));
     let mut own = vec![
-        Row::link("onhome").tab(0).icon("house-wifi").label("On Home").help("The lights, sensors and devices Home Assistant shares with this TV, on Home's Smart home card. Shared and controlled from Home Assistant's LumaShow integration").value(&super::onhome::words(c)).does(vec![Op::Open { page: "onhome".into(), arg: crate::settings::row::PageArg::None }]),
+        Row::link("onhome").tab(0).icon("house-wifi").label("On the TV").help("The lights, sensors and devices Home Assistant shares with this TV, and which of them Home's Smart home card shows. Shared and controlled from Home Assistant's LumaShow integration").value(&super::onhome::words(c)).does(vec![Op::Open { page: "onhome".into(), arg: crate::settings::row::PageArg::None }]),
         {
             let mut r = Row::info("address").tab(0).icon("globe").label("Address").help("Set with lumatv-helper ha-link, in a shell on the TV");
             r.value = link(c, "address").map(crate::host::sio::js::string).filter(|a| !a.is_empty()).unwrap_or_else(|| "Not set".into());
@@ -144,7 +141,7 @@ fn rows(c: &Ctx) -> Vec<Row> {
     ];
     let Some(o) = c.owner(ID).filter(|o| o.known) else {
         // no page from the plugin yet: the first tab only, the others say why
-        own.extend((1..PLUGIN.sections.len()).map(|t| Row::empty("Not available yet", &format!("{} is set once Home Assistant is linked and the plugin is running.", ["", "The room", "The doorbell", "Presence", "Alerts"][t]), "house-wifi", t)));
+        own.extend((1..PLUGIN.sections.len()).map(|t| Row::empty("Not available yet", &format!("{} is set once Home Assistant is linked and the plugin is running.", ["", "The doorbell", "Alerts"][t]), "house-wifi", t)));
         rows.extend(own);
         return rows;
     };
@@ -169,9 +166,7 @@ fn rows(c: &Ctx) -> Vec<Row> {
 fn icon(key: &str) -> &'static str {
     match key {
         "state" => "plug",
-        "summary" => "eye",
         "notify_doorbell" | "notify_ha" => "bell",
-        "hold" => "timer",
         _ => "",
     }
 }
@@ -184,10 +179,10 @@ mod tests {
     fn schema() -> Value {
         json!({"sections": [
             {"id": "connection", "title": "Connection", "fields": [{"key": "state", "label": "Connection", "kind": {"type": "read-only", "value": {"capability": "plugin.home-assistant.link"}}}]},
-            {"id": "room", "title": "This room", "fields": [
-                {"key": "room", "label": "Room", "kind": {"type": "choice", "options": {"provider": "rooms"}}},
-                {"key": "controls", "label": "Lights and scenes", "kind": {"type": "ordered-set", "max_items": 2, "options": {"provider": "controls"}}},
-                {"key": "summary", "label": "Watching", "kind": {"type": "read-only", "value": {"capability": "plugin.home-assistant.summary"}}, "visible_when": {"type": "capability-present", "capability": "plugin.home-assistant.summary"}}]},
+            {"id": "room", "title": "This room", "fields": [{"key": "room", "label": "Room", "kind": {"type": "choice", "options": {"provider": "rooms"}}}]},
+            {"id": "doorbell", "title": "Doorbell", "fields": [
+                {"key": "doorbell", "label": "Doorbell", "kind": {"type": "ordered-set", "max_items": 2, "options": {"provider": "doorbells"}}},
+                {"key": "notify_doorbell", "label": "Tell me when it rings", "kind": {"type": "bool"}}]},
             {"id": "presence", "title": "Who is in the room", "fields": [{"key": "hold", "label": "Still here for", "kind": {"type": "integer", "min": 10, "max": 600, "step": 10, "unit": "s"}}]},
             {"id": "notifications", "title": "Notifications", "fields": [{"key": "notify_ha", "label": "Home Assistant's notifications", "kind": {"type": "bool"}}]}
         ]})
@@ -201,7 +196,7 @@ mod tests {
         w.topics.set_helper("ha.link", json!({"state": link, "address": "http://ha.local:8123", "token": true}));
         let mut o = crate::settings::src::Owner::new(ID);
         o.take(&json!({"ok": true, "version": 1, "schema": schema(), "effective": {
-            "room": {"value": "kitchen"}, "controls": {"value": ["light.lamp"]}, "hold": {"value": 60}, "notify_ha": {"value": true}}}));
+            "room": {"value": "kitchen"}, "doorbell": {"value": ["event.front"]}, "hold": {"value": 60}, "notify_ha": {"value": true}}}));
         w.owners.insert(ID.into(), o);
         w
     }
@@ -227,32 +222,28 @@ mod tests {
     #[test]
     fn a_picker_lists_what_the_plugin_answered_marks_the_choice_and_writes_it_to_the_plugins_page() {
         let mut w = world("connected");
-        w.docs.set("choices:home-assistant:rooms", json!({"ok": true, "page": {"state": "ready", "rows": [{"id": "kitchen", "label": "Kitchen"}, {"id": "living_room", "label": "Living room"}], "more": false}}));
-        w.docs.set("choices:home-assistant:controls", json!({"ok": true, "page": {"state": "ready", "rows": [{"id": "light.lamp", "label": "Lamp", "detail": "Living room"}, {"id": "scene.movie", "label": "Movie"}, {"id": "light.hall", "label": "Hall"}], "more": true}}));
+        w.docs.set("choices:home-assistant:doorbells", json!({"ok": true, "page": {"state": "ready", "rows": [{"id": "event.front", "label": "Front", "detail": "Hall"}, {"id": "event.back", "label": "Back"}, {"id": "event.side", "label": "Side"}], "more": true}}));
         let r = rows(&w.ctx());
-        assert!(row(&r, "room:kitchen").selected && !row(&r, "room:living_room").selected);
-        assert!(matches!(&(row(&r, "room:living_room").act.as_ref().unwrap())(Arg::Press)[..], [Op::Owner { owner, key, value }] if owner == ID && key == "room" && value == &json!("living_room")));
         // an ordered set: the order is shown, a pick is added after the others, a second pick removes, the limit holds
-        assert_eq!((row(&r, "controls:light.lamp").value.as_str(), row(&r, "controls:light.lamp").detail.as_str()), ("1", "Living room"));
-        let add = (row(&r, "controls:scene.movie").act.as_ref().unwrap())(Arg::Press);
-        assert!(matches!(&add[..], [Op::Owner { value, .. }] if value == &json!(["light.lamp", "scene.movie"])));
-        let drop = (row(&r, "controls:light.lamp").act.as_ref().unwrap())(Arg::Press);
+        assert_eq!((row(&r, "doorbell:event.front").value.as_str(), row(&r, "doorbell:event.front").detail.as_str()), ("1", "Hall"));
+        let add = (row(&r, "doorbell:event.back").act.as_ref().unwrap())(Arg::Press);
+        assert!(matches!(&add[..], [Op::Owner { owner, key, value }] if owner == ID && key == "doorbell" && value == &json!(["event.front", "event.back"])));
+        let drop = (row(&r, "doorbell:event.front").act.as_ref().unwrap())(Arg::Press);
         assert!(matches!(&drop[..], [Op::Owner { value, .. }] if value == &json!([])));
         assert!(rows(&w.ctx()).iter().any(|r| r.text == "First 3 shown"));
-        // the other kinds of field
-        assert_eq!(row(&r, "hold").value_text.as_deref(), Some("60 s"));
         assert!(row(&r, "notify_ha").on);
-        assert!(!row(&r, "summary").visible, "a read-only line the plugin has not published is left out");
-        w.topics.set_helper("plugin.home-assistant.facts", json!({"facts": {"summary": "3 lights", "link": "Connected"}}));
-        let r = rows(&w.ctx());
-        assert_eq!((row(&r, "summary").visible, row(&r, "summary").value.as_str(), row(&r, "state").value.as_str()), (true, "3 lights", "Connected"));
+        // the At home card's room and presence settings are not drawn
+        assert!(r.iter().all(|r| !r.id.starts_with("room") && r.id != "hold" && r.id != "presence"));
+        assert_eq!(r.iter().map(|r| r.tab).max(), Some(2));
+        w.topics.set_helper("plugin.home-assistant.facts", json!({"facts": {"link": "Connected"}}));
+        assert_eq!(row(&rows(&w.ctx()), "state").value, "Connected");
     }
 
     #[test]
     fn a_list_not_yet_asked_says_loading_and_one_the_plugin_cannot_make_says_why() {
         let mut w = world("offline");
         assert!(rows(&w.ctx()).iter().any(|r| r.text == "Loading\u{2026}"));
-        w.docs.set("choices:home-assistant:rooms", json!({"ok": true, "page": {"state": "offline", "rows": [], "more": false}}));
+        w.docs.set("choices:home-assistant:doorbells", json!({"ok": true, "page": {"state": "offline", "rows": [], "more": false}}));
         assert!(rows(&w.ctx()).iter().any(|r| r.text == "Offline"));
     }
 
@@ -276,19 +267,19 @@ mod tests {
         w.owners.clear();
         let r = rows(&w.ctx());
         assert!(r.iter().filter(|r| r.tab == 0).all(|r| matches!(r.id.as_str(), "use" | "address" | "token" | "forget" | "onhome")));
-        assert_eq!(r.iter().filter(|r| r.kind == crate::settings::row::Kind::Empty).count(), 4);
+        assert_eq!(r.iter().filter(|r| r.kind == crate::settings::row::Kind::Empty).count(), 2);
     }
 
     #[test]
-    fn the_lists_are_asked_once_per_room_and_link_state_and_again_when_either_changes() {
+    fn the_lists_are_asked_once_per_link_state_and_again_when_it_changes() {
         let mut w = world("connected");
         let first = answered(&w.ctx(), "owner:home-assistant", &Value::Null);
         let asked: Vec<&str> = first.iter().filter_map(|o| if let Op::Send { path, .. } = o { path.rsplit('/').next() } else { None }).collect();
-        assert_eq!(asked, ["rooms?limit=64", "controls?limit=64"]);
-        w.local.set("asked", json!("kitchen|connected"));
+        assert_eq!(asked, ["doorbells?limit=64"]);
+        w.local.set("asked", json!("connected"));
         assert!(answered(&w.ctx(), "owner:home-assistant", &Value::Null).is_empty());
         w.topics.set_helper("ha.link", json!({"state": "offline"}));
-        assert_eq!(answered(&w.ctx(), "owner:home-assistant", &Value::Null).len(), 3, "the key and two lists");
+        assert_eq!(answered(&w.ctx(), "owner:home-assistant", &Value::Null).len(), 2, "the key and the list");
         assert!(matches!(&answered(&w.ctx(), "topic:ha.link", &Value::Null)[..], [Op::Refresh]));
     }
 

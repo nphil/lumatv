@@ -19,8 +19,7 @@ const ICON: &str = "router";
 
 pub fn page() -> Page {
     Page::new("ssgw", "Home Assistant gateway", ICON)
-        .parent("system")
-        .back("System")
+        .parent("plugins")
         .reads(reads)
         .rows(rows)
         .summary(summary)
