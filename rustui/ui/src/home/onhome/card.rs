@@ -231,11 +231,10 @@ struct ItemView {
 }
 
 struct Built {
-    fader: Group,
     viewport: Group,
     scroller: Group,
     region: Region,
-    /// Drives `fader`'s opacity while a room switch fades the cards in.
+    /// Drives `viewport`'s opacity while a room switch fades the cards in.
     _fade: Option<Motion>,
     hover: Hover,
     views: Vec<ItemView>,
@@ -434,7 +433,7 @@ impl Card {
 
     // ---- the structure
 
-    /// The structure: the fader that cross-fades a room switch, the viewport that clips and feathers, the scroller that moves under it and the
+    /// The structure: the viewport that clips, feathers and cross-fades a room switch, the scroller that moves under it and the
     /// track that moves it. The views are made by [`Self::items`]. A room that was left fades out as the new one fades in.
     fn rebuild(&mut self, cx: &mut Cx, v: &View, frame_key: String) -> std::io::Result<()> {
         let fade_ms = cx.kit.beat_ms(Beat::Card);
@@ -448,7 +447,7 @@ impl Card {
                     lower(cx.engine, view);
                     cx.engine.flow.drop_lift(view.id);
                 }
-                let track = fade(cx.kit, &old.fader, 1.0, 0.0, fade_ms).map_err(other)?;
+                let track = fade(cx.kit, &old.viewport, 1.0, 0.0, fade_ms).map_err(other)?;
                 self.fading.push(Fading { built: old, _fade: track, until_ms: cx.now_ms + u64::from(fade_ms) + 100 });
             } else {
                 for view in old.views {
@@ -460,9 +459,8 @@ impl Card {
         let plan = v.smart.plan();
         let kept = cx.engine.flow.kept(cx.lift.id).ok_or_else(|| std::io::Error::other("the card's kept group"))?.id();
         let scene = cx.kit.ui.scene.clone();
-        let fader = scene.group(Some(kept), GroupPose::IDENTITY).map_err(other)?;
-        let track = if switched { Some(fade(cx.kit, &fader, 0.0, 1.0, fade_ms).map_err(other)?) } else { None };
-        let viewport = scene.group(Some(fader.id()), GroupPose::at(PAD_SIDE, PAD_TOP)).map_err(other)?;
+        let viewport = scene.group(Some(kept), GroupPose::at(PAD_SIDE, PAD_TOP)).map_err(other)?;
+        let track = if switched { Some(fade(cx.kit, &viewport, 0.0, 1.0, fade_ms).map_err(other)?) } else { None };
         let off = v.smart.offset();
         let feather = (off > 0, off < plan.max_offset());
         let (clip, edges) = viewport_clip(plan, off, feather, self.w);
@@ -473,7 +471,7 @@ impl Card {
         let extent = top_of(plan, plan.max_offset());
         cx.engine.flow.scroller(&scene, region, &scroller, GroupPose::IDENTITY, false, extent).map_err(other)?;
         let _ = cx.engine.flow.scroll_snap(region, top_of(plan, off));
-        self.built = Some(Built { fader, viewport, scroller, region, _fade: track, hover: Hover::new(Z_CUE), views: Vec::new(), frame_key, reflow: Reflow::new(&scene, cx.engine.flow.spec, GLIDES), next_key: 0, extent, view: v.smart.view().to_owned(), off, feather, moved_ms: 0, from: off, focus: None, pressed: None, hovered: (None, None) });
+        self.built = Some(Built { viewport, scroller, region, _fade: track, hover: Hover::new(Z_CUE), views: Vec::new(), frame_key, reflow: Reflow::new(&scene, cx.engine.flow.spec, GLIDES), next_key: 0, extent, view: v.smart.view().to_owned(), off, feather, moved_ms: 0, from: off, focus: None, pressed: None, hovered: (None, None) });
         Ok(())
     }
 
