@@ -25,6 +25,8 @@ pub mod radar_surface;
 pub mod radar_view;
 pub mod radar_zoom;
 pub mod popover;
+pub mod clock_page;
+pub mod clock_surface;
 pub mod popup;
 pub mod popup_surface;
 pub mod search;

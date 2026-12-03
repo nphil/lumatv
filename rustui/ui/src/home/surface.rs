@@ -381,6 +381,7 @@ pub struct HomeSurface {
     popover: Option<PopoverSurface>,
     weather_view: Option<super::weather_view::WeatherSurface>,
     calendar: Option<super::calendar_surface::CalendarSurface>,
+    clock_page: Option<super::clock_surface::ClockSurface>,
     bar_date: Option<BarDate>,
     popup: Option<super::popup_surface::PopupSurface>,
     /// The live pictures of the Add widget grid, over the pop-up's Preview row.
@@ -438,6 +439,7 @@ impl HomeSurface {
             popover: None,
             weather_view: None,
             calendar: None,
+            clock_page: None,
             bar_date: None,
             popup: None,
             add_tiles: None,
@@ -703,6 +705,9 @@ impl HomeSurface {
         self.popover = None;
         self.weather_view = None;
         self.calendar = None;
+        if let Some(c) = self.clock_page.take() {
+            c.destroy(engine);
+        }
         self.bar_date = None;
         self.popup = None;
         self.hover = None;
@@ -1542,6 +1547,20 @@ impl HomeSurface {
         if let Some(c) = &mut self.calendar {
             c.update(kit, home)?;
         }
+        // the clock page: alarms, timers and the stopwatch
+        match (home.layer == Layer::Clock, &mut self.clock_page) {
+            (true, None) => self.clock_page = Some(super::clock_surface::ClockSurface::new(kit, home, Z_LAYERS + 30)?),
+            (false, Some(_)) => {
+                if let Some(c) = self.clock_page.take() {
+                    c.destroy(engine);
+                }
+            }
+            _ => {}
+        }
+        if let Some(c) = &mut self.clock_page {
+            c.update(kit, engine, home, Z_LAYERS + 30)?;
+            self.view_art_at = c.due_at(home, now);
+        }
         // the pop-up of a smart-home card and the sheet of a tile: made when it opens and again when its rows change shape (a light that goes off
         // loses its level)
         let sheet = match home.layer {
@@ -1549,6 +1568,7 @@ impl HomeSurface {
             Layer::Menu => home.menu_view(),
             Layer::Dashboards => home.dash_view(),
             Layer::Edit => home.edit_menu_view(),
+            Layer::Clock => home.clock_sheet_view(),
             _ => None,
         };
         match sheet {
@@ -1587,7 +1607,7 @@ impl HomeSurface {
             p.update(kit, home)?;
         }
         // while a layer that hides the page is up, the cards and the dock step back
-        let page_hidden = matches!(home.layer, Layer::Apps | Layer::Picker | Layer::Popover | Layer::OnHome) || (home.layer == Layer::Menu && self.apps.is_none()) || (home.layer == Layer::Search && home.search_over_apps());
+        let page_hidden = matches!(home.layer, Layer::Apps | Layer::Picker | Layer::Popover | Layer::OnHome | Layer::Clock) || (home.layer == Layer::Menu && self.apps.is_none()) || (home.layer == Layer::Search && home.search_over_apps());
         if page_hidden != self.page_hidden {
             self.page_hidden = page_hidden;
             for c in &self.cards {

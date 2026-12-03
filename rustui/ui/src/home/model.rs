@@ -72,6 +72,8 @@ pub const SCOPE_CONFIRM: Scope = Scope(7);
 pub const SCOPE_WEATHER: Scope = Scope(8);
 pub const SCOPE_ONHOME: Scope = Scope(9);
 pub const SCOPE_CALENDAR: Scope = Scope(10);
+pub const SCOPE_CLOCK: Scope = Scope(12);
+pub const CLOCK_REGION: Region = Region(32);
 
 /// The luna tags Home calls with.
 pub const LP_TAG: u64 = 300;
@@ -126,6 +128,8 @@ pub enum Layer {
     Popover,
     /// The full weather view ([`super::weather_view`]): OK on the weather card.
     Weather,
+    /// The clock page ([`super::clock_page`]): alarms, timers and the stopwatch; OK on the clock card.
+    Clock,
     /// One smart-home tile's controls ([`super::onhome::Sheet`]): a held OK on the tile.
     OnHome,
     /// The dashboards sheets ([`super::dashboard_sheet`]): the profile's list, New dashboard and the question before a removal.
@@ -236,6 +240,9 @@ pub struct Home {
     /// The full calendar's page: the view, the day, the focus and the events of the helper's `calendar` topic.
     pub cal: super::calendar_page::Page,
     pub wview: super::weather_view::WeatherView,
+    /// The house's alarms and timers (the helper's `clock` topic) and the clock page's own state.
+    pub clock: crate::clock_topic::ClockData,
+    pub cpage: super::clock_page::ClockPage,
     /// The weather view's radar page: the helper's frames, the loop, the scrub.
     pub radar: super::radar_view::Radar,
     /// Whether motion is reduced (the surface says): the radar loop then does not play by itself.
@@ -417,6 +424,8 @@ impl Home {
             weather_more: Value::Null,
             cal: super::calendar_page::Page::default(),
             wview: super::weather_view::WeatherView::default(),
+            clock: crate::clock_topic::ClockData::default(),
+            cpage: super::clock_page::ClockPage::default(),
             radar: super::radar_view::Radar::default(),
             motion_reduced: false,
             deferred: Vec::new(),
@@ -1512,6 +1521,12 @@ impl Home {
     fn helper(&mut self, topic: &str, data: &Value, out: &mut Vec<Effect>) {
         match topic {
             "up" => self.helper_up = data.as_bool().unwrap_or(false),
+            crate::clock_topic::TOPIC => {
+                self.clock = crate::clock_topic::ClockData::from_topic(data);
+                if self.layer == Layer::Clock {
+                    self.redraw(out);
+                }
+            }
             "weather" => self.weather = data.clone(),
             "weather.more" => {
                 self.weather_more = data.clone();
@@ -1799,6 +1814,10 @@ impl Home {
                 if self.layer == Layer::Picker {
                     self.picker_key(name, None, out);
                     self.redraw(out);
+                } else if self.layer == Layer::Clock {
+                    if self.cpage.digit(d) {
+                        self.redraw(out);
+                    }
                 } else if self.layer != Layer::Weather {
                     self.digit(d, out);
                 }
@@ -1903,6 +1922,7 @@ impl Home {
             Layer::Popover => self.popover_key(name, dir),
             Layer::Weather => self.weather_key(name, dir, out),
             Layer::Calendar => self.calendar_key(name, dir, out),
+            Layer::Clock => self.clock_key(name, dir, out),
             Layer::OnHome => self.sheet_key(name, out),
             Layer::None => self.home_key(name, dir, out),
         }
@@ -2755,6 +2775,9 @@ impl Home {
         if kind == "weather" {
             self.open_weather(out);
         }
+        if kind == "clock" {
+            self.open_clock(out);
+        }
         out.push(Effect::Log(format!("card {wid} ({kind}) activated")));
     }
 
@@ -2794,6 +2817,72 @@ impl Home {
         self.redraw(out);
     }
 
+    /// The clock page: alarms, timers and the stopwatch. It opens on the alarms with the first item in front.
+    fn open_clock(&mut self, out: &mut Vec<Effect>) {
+        self.cpage = super::clock_page::ClockPage::default();
+        self.open_layer(Layer::Clock, SCOPE_CLOCK);
+        self.redraw(out);
+    }
+
+    pub fn twelve_hour(&self) -> bool {
+        self.theme.pointer("/clock/twelveHour").and_then(Value::as_bool) != Some(false)
+    }
+
+    /// What the clock page lets the focus reach now, in the order the surface draws it.
+    pub fn clock_items(&self) -> Vec<super::clock_page::Item> {
+        super::clock_page::items(self.cpage.tab, &self.clock, self.cpage.first)
+    }
+
+    /// Where the surface put the clock page's items: they are the layer's focusables, and the first has the focus when the page opens.
+    pub fn set_clock_frames(&mut self, frames: &[ui::geometry::Frame]) {
+        for i in 0..super::clock_page::MAX_ITEMS {
+            self.focus.unregister(Id(super::clock_page::ID + i));
+        }
+        for (i, f) in frames.iter().enumerate() {
+            self.focus.register(Id(super::clock_page::ID + i as u32), *f, CLOCK_REGION, SCOPE_CLOCK);
+        }
+        let kept = self.focus.current().is_some_and(|c| c.0 >= super::clock_page::ID && c.0 < super::clock_page::ID + frames.len() as u32);
+        if self.cpage.on_tabs {
+            self.focus.clear();
+        } else if !kept && !frames.is_empty() {
+            self.focus.focus(Id(super::clock_page::ID));
+        }
+    }
+
+    fn clock_key(&mut self, name: &str, dir: Option<Dir>, out: &mut Vec<Effect>) {
+        use super::clock_page::{ID, Out};
+        let twelve = self.twelve_hour();
+        let outs = if self.cpage.sheet.is_some() {
+            self.cpage.sheet_key(name, twelve)
+        } else if name == "ok" && !self.cpage.on_tabs {
+            let items = self.clock_items();
+            let item = self.focus.current().and_then(|id| id.0.checked_sub(ID)).and_then(|i| items.get(i as usize).copied());
+            let hour = super::clock::civil(self.now).hour;
+            item.map_or_else(Vec::new, |item| self.cpage.activate(item, &self.clock, self.now, hour))
+        } else {
+            let edge = match dir {
+                Some(d) if !self.cpage.on_tabs => matches!(self.focus.step(d), Moved::Stayed(_) | Moved::Nothing),
+                _ => false,
+            };
+            self.cpage.key(name, dir, edge, &self.clock)
+        };
+        for o in outs {
+            match o {
+                Out::Post(path, body) => out.push(Effect::Post { path, body }),
+                Out::Delete(path) => out.push(Effect::Request { tag: super::clock_page::TAG, method: "DELETE".into(), path, body: None }),
+                Out::Close => self.close_layer(),
+                Out::Down => {
+                    self.focus.focus(Id(ID));
+                }
+                Out::Redraw => {}
+            }
+        }
+    }
+
+    pub fn clock_sheet_view(&self) -> Option<(super::popup::Spec, &super::popup::State)> {
+        self.cpage.sheet_view(self.twelve_hour())
+    }
+
     pub fn news_items(&self) -> Vec<Value> {
         self.news.pointer("/doc/items").and_then(Value::as_array).cloned().unwrap_or_default()
     }
@@ -2829,6 +2918,12 @@ impl Home {
             for i in 0..popover::ROWS.len() as u32 {
                 self.focus.unregister(Id(popover::ROW_ID + i));
             }
+        }
+        if self.layer == Layer::Clock {
+            for i in 0..super::clock_page::MAX_ITEMS {
+                self.focus.unregister(Id(super::clock_page::ID + i));
+            }
+            self.cpage = super::clock_page::ClockPage::default();
         }
         if self.layer == Layer::Weather && self.radar.open {
             let fx = self.radar.close();
@@ -3706,6 +3801,41 @@ impl Home {
         self.menu_asked(ask, &spec, out);
     }
 
+    /// The pointer on a clock sheet: a click on a row picks it, a click beside the sheet puts it away.
+    fn clock_pressed(&mut self, x: f32, y: f32, out: &mut Vec<Effect>) {
+        let twelve = self.twelve_hour();
+        let Some((spec, state)) = self.clock_sheet_view() else { return };
+        let lay = super::popup::layout(&self.onhome_metrics, &spec, state.top);
+        let ask = match self.cpage.sheet.as_mut() {
+            Some(super::clock_page::Sheet::Alarm { state, .. } | super::clock_page::Sheet::Timer { state, .. }) => state.press(&spec, &lay, x, y),
+            None => None,
+        };
+        self.apply_clock(ask, twelve, out);
+    }
+
+    fn clock_moved(&mut self, x: f32, y: f32, out: &mut Vec<Effect>) {
+        let Some((spec, state)) = self.clock_sheet_view() else { return };
+        let lay = super::popup::layout(&self.onhome_metrics, &spec, state.top);
+        let moved = match self.cpage.sheet.as_mut() {
+            Some(super::clock_page::Sheet::Alarm { state, .. } | super::clock_page::Sheet::Timer { state, .. }) => state.hover(&spec, &lay, x, y),
+            None => false,
+        };
+        if moved {
+            self.redraw(out);
+        }
+    }
+
+    fn apply_clock(&mut self, ask: Option<super::popup::Ask>, twelve: bool, out: &mut Vec<Effect>) {
+        for o in self.cpage.sheet_ask(ask, twelve) {
+            match o {
+                super::clock_page::Out::Post(path, body) => out.push(Effect::Post { path, body }),
+                super::clock_page::Out::Delete(path) => out.push(Effect::Request { tag: super::clock_page::TAG, method: "DELETE".into(), path, body: None }),
+                _ => {}
+            }
+        }
+        self.redraw(out);
+    }
+
     fn menu_moved(&mut self, x: f32, y: f32, out: &mut Vec<Effect>) {
         let Some((spec, state)) = self.menu_view() else { return };
         let lay = super::popup::layout(&self.onhome_metrics, &spec, state.top);
@@ -3834,6 +3964,10 @@ impl Home {
             }
             if self.layer == Layer::Menu && self.menu_app.is_some() {
                 self.menu_pressed(x, y, out);
+                return;
+            }
+            if self.layer == Layer::Clock && self.cpage.sheet.is_some() {
+                self.clock_pressed(x, y, out);
                 return;
             }
             // a history or a colour sheet: a click is on a chip, the ring, a track or a swatch, and a click beside the sheet puts it away
@@ -3980,6 +4114,12 @@ impl Home {
                     self.redraw(out);
                     return;
                 }
+                if self.layer == Layer::Clock && self.cpage.sheet.is_none() && id.0 >= super::clock_page::ID && id.0 < super::clock_page::ID + super::clock_page::MAX_ITEMS {
+                    self.cpage.on_tabs = false;
+                    self.focus.focus(id);
+                    self.action("ok", out);
+                    return;
+                }
                 if let Some(i) = id.0.checked_sub(CONFIRM_ID).filter(|i| (*i as usize) < CONFIRM_ANSWERS.len()).filter(|_| self.layer == Layer::Confirm) {
                     if let Some(c) = &mut self.confirm {
                         c.index = i as usize;
@@ -4028,6 +4168,10 @@ impl Home {
         }
         if self.layer == Layer::Menu && self.menu_app.is_some() {
             self.menu_moved(x, y, out);
+            return;
+        }
+        if self.layer == Layer::Clock && self.cpage.sheet.is_some() {
+            self.clock_moved(x, y, out);
             return;
         }
         if self.layer == Layer::OnHome && self.popup.is_some() {
@@ -4154,7 +4298,7 @@ impl Home {
     pub fn state(&self) -> Value {
         json!({
             "home": self.active,
-            "layer": match self.layer { Layer::None => "", Layer::Apps => "apps", Layer::Search => "search", Layer::Edit => "edit", Layer::Picker => "picker", Layer::Menu => "menu", Layer::Confirm => "confirm", Layer::Popover => "popover", Layer::Weather => "weather", Layer::OnHome => "onhome", Layer::Dashboards => "dashboards", Layer::Calendar => "calendar" },
+            "layer": match self.layer { Layer::None => "", Layer::Clock => "clock", Layer::Apps => "apps", Layer::Search => "search", Layer::Edit => "edit", Layer::Picker => "picker", Layer::Menu => "menu", Layer::Confirm => "confirm", Layer::Popover => "popover", Layer::Weather => "weather", Layer::OnHome => "onhome", Layer::Dashboards => "dashboards", Layer::Calendar => "calendar" },
             "focus": self.focus.current().map(|i| i.0),
             "focusLayer": self.focus.current().map(|id| if Self::dock_index_of(id).is_some() { "dock" } else if self.widget_of(id).is_some() { if self.inner.is_some() { "widget" } else { "widgets" } } else { "statusbar" }),
             "widgetFocusId": self.focus.current().and_then(|id| self.widget_of(id)),

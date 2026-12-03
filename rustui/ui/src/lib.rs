@@ -16,6 +16,7 @@ pub mod kit;
 pub mod lab;
 pub mod lock_gate;
 pub mod panels;
+pub mod clock_topic;
 pub mod schedule;
 pub mod settings;
 pub mod shell;
