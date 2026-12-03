@@ -1057,17 +1057,19 @@ impl RowArt {
         }
     }
 
-    /// Gives the row back: it leaves the engine's registry and, unless it is about to be made again (`keep_lift`: the lift state of a
-    /// row that is rebuilt where it was carries on in the new layers), loses its lift; its layers go with it.
-    pub fn release(&self, engine: &mut Engine, keep_lift: bool) {
-        engine.focus.unregister(self.id);
-        if !keep_lift {
-            engine.flow.drop_lift(self.id);
-        }
-        for (id, _) in &self.cards {
-            engine.focus.unregister(*id);
-            if !keep_lift {
-                engine.flow.drop_lift(*id);
+    /// Gives the row back: its ids leave the engine's registry and lose their lifts, and its layers go. A row made again where it is (`next`)
+    /// keeps both for every id the new layers take over: an id taken out of the registry takes the focus with it, so the next move would start
+    /// from no focus and never settle the lift of the row it left (on the set, every rail row the focus passed stayed raised).
+    pub fn release(&self, engine: &mut Engine, next: Option<&Row>) {
+        let kept = |id: Id| {
+            next.is_some_and(|r| {
+                r.focusable() && if r.kind == Kind::Cards { (1..=r.cards.len() as u32).contains(&(id.0 - self.id.0)) } else { id == self.id }
+            })
+        };
+        for id in std::iter::once(self.id).chain(self.cards.iter().map(|(id, _)| *id)) {
+            if !kept(id) {
+                engine.focus.unregister(id);
+                engine.flow.drop_lift(id);
             }
         }
     }

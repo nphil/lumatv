@@ -394,51 +394,45 @@ mod tests {
         }
     }
 
-    /// The shell draws Settings again only when something asks (a key, `due_at`): the rows the focus left give their plates back by those
-    /// alone, with nothing else touching the page after the last key (a TV left idle showed every row the focus passed still raised).
+    /// The rail's choice follows its focus once the rail rests, so a slow step makes the row the focus left and the row it came to again (each
+    /// row's accent). The row made again still settles: on the set, with a key every 1.2 s, every rail row the focus passed stayed raised.
     #[test]
-    fn rows_the_focus_left_give_their_plates_back_without_another_key() {
-        for (scale, page, keys) in [
-            (1.0, "profiles", ["up", "up", "down", "down", "down", "down", "down", "down"]),
-            (2.0, "profiles", ["up", "up", "down", "down", "down", "down", "down", "down"]),
-            (1.0, "inputs", ["right", "down", "down", "down", "down", "down", "up", "up"]),
-        ] {
+    fn rail_rows_the_focus_left_settle_when_they_are_made_again() {
+        for scale in [1.0, 2.0] {
             let (h, mut kit) = testkit::kit(scale);
             let h = std::cell::RefCell::new(h);
             let t = std::rc::Rc::new(std::cell::Cell::new(1_000_000_000u64));
             kit.ui.scene.set_clock({ let t = t.clone(); move || t.get() }, 0);
             let mut engine = Engine::new(&kit).unwrap();
             let mut host = SettingsHost::new(1000, &lumatv_tokens::Tokens::shipped().json().clone(), &json!({}));
-            host.open(Some(page), 1000);
+            host.open(Some("remote"), 1000);
             let draw = |host: &mut SettingsHost, kit: &mut Kit, engine: &mut Engine, ms: u64| {
                 t.set(ms * 1_000_000);
                 host.apply(kit, engine, false, ms, ms * 1_000_000).expect("Settings is drawn");
                 let _ = h.borrow_mut().all();
             };
-                        let mut ms = 2000;
+            let mut ms = 2000;
             draw(&mut host, &mut kit, &mut engine, ms);
-            host.take_redraw();
-            // up the rail, then down it, a key every 150 ms
-            for name in keys {
-                ms += 150;
+            // over to the rail (the page has the focus), then a step at a time, slower than the rail rests
+            for name in ["left", "down", "down", "up", "up", "up"] {
+                ms += 20;
                 press(&mut host, name, ms);
-                draw(&mut host, &mut kit, &mut engine, ms + 5);
-                host.take_redraw();
-            }
-            // from here only what the host asks for: a tick at `due_at`, a draw when it says so
-            let end = ms + 3000;
-            for _ in 0..200 {
-                let Some(due) = host.surface.due_at().filter(|_| ms < end) else { break };
-                ms = due.max(ms + 1);
-                if host.tick(&mut engine, ms) | host.take_redraw() {
-                    draw(&mut host, &mut kit, &mut engine, ms);
+                draw(&mut host, &mut kit, &mut engine, ms + 25);
+                // what the host asks for until the next key: the page the rail chose, made once the rail rests
+                let next = ms + 600;
+                while let Some(due) = host.surface.due_at().filter(|due| *due < next) {
+                    ms = due.max(ms + 1);
+                    if host.tick(&mut engine, ms) | host.take_redraw() {
+                        draw(&mut host, &mut kit, &mut engine, ms);
+                    }
                 }
+                ms = next;
             }
-            // the rail's chosen row keeps its plate while the focus is in the page; every other row holds one only while it is lifted
-            let held: Vec<u32> = (0..9).map(|i| 1_000 + 128 * i).chain((0..30).map(|i| 10_000 + 128 * i)).filter(|i| engine.flow.has(Id(*i))).collect();
-            let focus = engine.focus.current().map(|id| id.0);
-            let (rail, rows): (Vec<u32>, Vec<u32>) = held.iter().partition(|i| **i < 10_000);
-            assert!(rail.len() <= 1 && rows.iter().all(|i| Some(*i) == focus), "plates {held:?} held on {page} at {scale}x with the focus on {focus:?}");
+            draw(&mut host, &mut kit, &mut engine, ms);
+            let focus = engine.focus.current();
+            assert_eq!(focus, Some(Id(1_000 + 128 * 3)), "the focus walked the rail to Network at {scale}x");
+            let raised: Vec<u32> = (0..9).map(|i| Id(1_000 + 128 * i)).filter(|id| Some(*id) != focus && engine.flow.lift_at(*id, ms * 1_000_000) > 0.01).map(|id| id.0).collect();
+            assert!(raised.is_empty(), "rail rows {raised:?} are still lifted at {scale}x with the focus on {focus:?}");
         }
     }
 }
