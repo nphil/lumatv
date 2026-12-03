@@ -1558,7 +1558,7 @@ impl HomeSurface {
             p.update(kit, home)?;
         }
         // while a layer that hides the page is up, the cards and the dock step back
-        let page_hidden = matches!(home.layer, Layer::Apps | Layer::Picker | Layer::Popover | Layer::OnHome) || (home.layer == Layer::Search && home.search_over_apps());
+        let page_hidden = matches!(home.layer, Layer::Apps | Layer::Picker | Layer::Popover | Layer::OnHome) || (home.layer == Layer::Menu && self.apps.is_none()) || (home.layer == Layer::Search && home.search_over_apps());
         if page_hidden != self.page_hidden {
             self.page_hidden = page_hidden;
             for c in &self.cards {

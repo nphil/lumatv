@@ -17,7 +17,7 @@ use crate::kit::pane::{PaneKind, glass_of};
 use crate::kit::picture::{Fit, Picture};
 use crate::kit::segmented::{self, Label, Segmented};
 use crate::kit::text::role_style;
-use compositor_protocol::{Ease, Props, Rgba};
+use compositor_protocol::{Ease, Props, Rect, Rgba};
 use lumatv_tokens::{Radius, TypeRole};
 use ui::components::{Align, Style, plate};
 use ui::geometry::Frame;
@@ -305,9 +305,36 @@ pub struct PopupSurface {
     /// The row the body was asked to scroll from.
     top: usize,
     drawn: Option<Look>,
+    /// The app picture of the header as it was cut for a path and a side: read from the disk once, not at every move of the focus.
+    head_art: Option<(String, u32, Option<Picture>)>,
     pal: Pal,
     z: i32,
     first: bool,
+}
+
+/// What of the pane's picture a move from `was` to `now` changes, when it is the rows that took or lost the focus or the pointer: the glass and
+/// the words are other layers, so the compositor takes only these rows again instead of the whole pane. `None`: all of it.
+fn dirty_of(was: &Look, now: &Look, lay: &Layout) -> Option<Rect> {
+    let (a, b) = (&was.spec, &now.spec);
+    if a.head != b.head || a.notice != b.notice || a.rows.len() != b.rows.len() || lay.view.is_some() || was.still != now.still {
+        return None;
+    }
+    let mut hull: Option<(f32, f32, f32, f32)> = None;
+    for (i, at) in lay.rows.iter().enumerate() {
+        let involved = |l: &Look| (l.focus == Some(i)).then_some((l.cursor, l.window));
+        let pointed = |l: &Look| l.hover.filter(|h| h.0 == i);
+        if a.rows[i] == b.rows[i] && involved(was) == involved(now) && pointed(was) == pointed(now) {
+            continue;
+        }
+        for f in std::iter::once(&at.frame).chain(&at.parts).chain(&at.extra) {
+            let (x0, y0, x1, y1) = (f.x - 12.0, f.y - 12.0, f.right() + 12.0, f.bottom() + 12.0);
+            hull = Some(hull.map_or((x0, y0, x1, y1), |h| (h.0.min(x0), h.1.min(y0), h.2.max(x1), h.3.max(y1))));
+        }
+    }
+    let (x0, y0, x1, y1) = hull?;
+    let pane = lay.pane;
+    let (x0, y0, x1, y1) = ((x0 - pane.x).max(0.0).floor(), (y0 - pane.y).max(0.0).floor(), (x1 - pane.x).min(pane.w).ceil(), (y1 - pane.y).min(pane.h).ceil());
+    Some(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
 }
 
 /// Where the lit pad goes: the control in front, a little over its edge so that it stands out of the row.
@@ -344,7 +371,7 @@ impl PopupSurface {
         let lines = Self::styled(kit, &lines_of(&m, spec, &lay));
         let mut words = Words::new(kit, Frame::new(0.0, 0.0, lay.pane.w, lay.pane.h), z + 30, lines)?;
         words.set_props(Props::at(lay.pane.x, lay.pane.y));
-        let mut me = Self { _scrim: scrim, _pane: pane, pad: None, art, words, segments: Vec::new(), picture: None, ring: None, layout: lay, shape: spec.shape(), top: state.top, drawn: None, pal: Pal::of(kit), z, first: true };
+        let mut me = Self { _scrim: scrim, _pane: pane, pad: None, art, words, segments: Vec::new(), picture: None, ring: None, layout: lay, shape: spec.shape(), top: state.top, drawn: None, head_art: None, pal: Pal::of(kit), z, first: true };
         me.build_segments(kit, spec)?;
         me.update(kit, spec, state, None)?;
         Ok(me)
@@ -409,7 +436,8 @@ impl PopupSurface {
         let said = lines_of(&m, spec, &lay);
         let changes: Vec<(usize, &str, Rgba)> = said.iter().enumerate().map(|(i, s)| (i, s.text.as_str(), Self::tinted(kit, s))).collect();
         self.words.set_many(kit, &changes);
-        self.paint(kit, spec, state, &look, still.map(|s| s.0))?;
+        let dirty = self.drawn.as_ref().and_then(|was| dirty_of(was, &look, &lay));
+        self.paint(kit, spec, state, &look, still.map(|s| s.0), dirty)?;
         self.glide(kit, spec, state)?;
         for (i, seg) in &mut self.segments {
             let (chosen, cells, row_cursor) = match &spec.rows[*i] {
@@ -454,7 +482,7 @@ impl PopupSurface {
         Ok(())
     }
 
-    fn paint(&mut self, kit: &mut Kit, spec: &Spec, state: &State, look: &Look, still: Option<&Picture>) -> std::io::Result<()> {
+    fn paint(&mut self, kit: &mut Kit, spec: &Spec, state: &State, look: &Look, still: Option<&Picture>, dirty: Option<Rect>) -> std::io::Result<()> {
         let pal = self.pal;
         let lay = self.layout.clone();
         let pane = lay.pane;
@@ -473,11 +501,20 @@ impl PopupSurface {
         let tint = spec.head.tint.map(|t| paint::mix(pal.ground, t, 0.30));
         // an app's own picture fills the tile; without one (or when it will not load) the glyph stands
         let side = head_icon.w.round() as u32;
-        let app = spec.head.picture.as_deref().and_then(|path| crate::kit::picture::load_icon(path, None)).map(|pic| {
-            let mut pic = pic.fitted_sharp(side, side);
-            pic.round_corners((head_icon.w * 0.28).round());
-            pic
-        });
+        let app = match spec.head.picture.as_deref() {
+            Some(path) => {
+                if self.head_art.as_ref().is_none_or(|(was, s, _)| was != path || *s != side) {
+                    let pic = crate::kit::picture::load_icon(path, None).map(|pic| {
+                        let mut pic = pic.fitted_sharp(side, side);
+                        pic.round_corners((head_icon.w * 0.28).round());
+                        pic
+                    });
+                    self.head_art = Some((path.to_string(), side, pic));
+                }
+                self.head_art.as_ref().and_then(|a| a.2.clone())
+            }
+            None => None,
+        };
         match app {
             Some(pic) => icons.push((pic, head_icon.x.round() as i32, head_icon.y.round() as i32)),
             None => icon(kit, &spec.head.glyph, (head_icon.w * 0.5).round() as u32, head_icon, spec.head.tint.map_or(pal.ink, |t| straight(paint::mix(t, [pal.ink.0, pal.ink.1, pal.ink.2], 0.45))), &mut icons),
@@ -693,7 +730,7 @@ impl PopupSurface {
                 canvas.picture(pic, *x, *y, pic.width, pic.height);
             }
         }
-        self.art.damage(None);
+        self.art.damage(dirty);
         self.paint_picture(kit, spec);
         Ok(())
     }
