@@ -573,44 +573,48 @@ def walk_of(surface):
         w.kb('up', 6, 120)
         w.wait(600)
     elif surface == 'dock-move':
-        # HOME_TOP, down to the dock (`home-widgets`' route), a dock tile picked up by a long OK and the menu's "Move on the dock" (the second row), moved
-        # right with taps and a held key, down a row, back up and left, then put back by Back: every tile glides to its new place at each step, and the
-        # last Back glides them all home. Nothing is launched and the dock's order is left as it was.
+        # The gate's cycle three times, each after HOME_TOP (`RIGHTx3@0.12 LEFTx3@0.12 DOWN s0.15 DOWN s0.15 RIGHT s0.15 RIGHT s0.15 DOWN s0.15 OK:800 s0.4
+        # DOWN s0.2 OK s0.6 RIGHTx3@0.12 s0.4 RIGHT:700 s0.4 DOWN s0.3 UP s0.3 LEFTx4@0.06 s0.4 BACK s0.6`): a dock tile picked up by a long OK and the
+        # options' "Move on the dock" (the second row), moved with taps, a held key and a row down and up, then put back by Back. Every tile glides to its
+        # new place at each step and the Back glides them home; nothing is launched and the order is left as it was.
         w.at = START_MS - 2000
-        w.kb('up', 8, 100)
-        w.kb('left', 6, 60)
-        w.at = START_MS
-        w.kb('right', 3, 120)
-        w.kb('left', 3, 120)
-        w.kb('down', 2, 150)
-        w.kb('right', 2, 150)
-        w.kb('down', 1, 300)
-        w.mark('pick up')
-        w.key('ok')
-        w.wait(800)
-        w.key('ok', 'up')
-        w.wait(400)
-        w.kb('down', 1, 200)
-        w.press('ok')
-        w.wait(600)
-        w.mark('taps right')
-        w.kb('right', 3, 120)
-        w.wait(500)
-        w.mark('held right')
-        w.hold('right', 900)
-        w.wait(500)
-        w.mark('down and up a row')
-        w.kb('down', 1, 120)
-        w.wait(400)
-        w.kb('up', 1, 120)
-        w.wait(400)
-        w.mark('left')
-        w.kb('left', 4, 60)
-        w.wait(500)
-        w.mark('back')
-        w.kb('back', 1, 100)
-        w.wait(1000)
-        w.mark('end')
+        for n in (1, 2, 3):
+            def lab(name):
+                return name if n == 1 else '%s %d' % (name, n)
+            w.kb('up', 8, 100)
+            w.kb('left', 6, 60)
+            w.at = max(w.at, START_MS) + (500 if n > 1 else 0)
+            w.mark(lab('to the dock'))
+            w.kb('right', 3, 120)
+            w.kb('left', 3, 120)
+            w.kb('down', 2, 150)
+            w.kb('right', 2, 150)
+            w.kb('down', 1, 150)
+            w.mark(lab('pick up'))
+            w.key('ok')
+            w.wait(800)
+            w.key('ok', 'up')
+            w.wait(400)
+            w.mark(lab('choose Move'))
+            w.kb('down', 1, 200)
+            w.press('ok')
+            w.wait(600)
+            w.mark(lab('taps right'))
+            w.kb('right', 3, 120)
+            w.wait(400)
+            w.mark(lab('held right'))
+            w.hold('right', 700)
+            w.wait(400)
+            w.mark(lab('down and up a row'))
+            w.kb('down', 1, 300)
+            w.kb('up', 1, 300)
+            w.mark(lab('left'))
+            w.kb('left', 4, 60)
+            w.wait(400)
+            w.mark(lab('back'))
+            w.kb('back', 1, 600)
+            w.mark(lab('end'))
+            w.at += 700 if n < 3 else 1000
     elif surface == 'dock-drag':
         # the pick-up of `dock-move`, then the held tile dragged by the pointer: across the row, up a row and back along it, let go
         w.at = START_MS - 2000
