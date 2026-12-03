@@ -1464,9 +1464,14 @@ impl Home {
                     self.redraw(out);
                 }
             }
-            // the Home key while Home is in front: with nothing open on Home and the task manager on offer (the compositor says so), the task manager
+            // the Home key while Home is in front: with a layer open, all of them close; with nothing open on Home and the task manager on offer (the compositor says so), the task manager
             "homekey" => {
-                if data.get("switcher").and_then(Value::as_bool) == Some(true) && self.at_rest() {
+                if self.active && self.layer != Layer::None {
+                    // whatever is open on Home closes at once, not a step at a time: Home's front, as it was before it
+                    self.close_all();
+                    self.focus.ensure();
+                    self.redraw(out);
+                } else if data.get("switcher").and_then(Value::as_bool) == Some(true) && self.at_rest() {
                     self.requests.push(Request::Switcher);
                 }
             }
@@ -4407,6 +4412,37 @@ mod tests {
         h.update(&Input::Luna { tag: LP_TAG, payload: json!({"launchPoints": lps}) }, 1001);
         h
     }
+    #[test]
+    fn the_home_key_closes_every_layer_at_once_and_leaves_the_front_alone() {
+        type Open = fn(&mut Home, &mut Vec<Effect>);
+        let opens: [(&str, Layer, Open); 10] = [
+            ("apps", Layer::Apps, Home::open_apps),
+            ("search", Layer::Search, Home::open_search),
+            ("picker", Layer::Picker, Home::open_picker),
+            ("weather", Layer::Weather, Home::open_weather),
+            ("clock", Layer::Clock, Home::open_clock),
+            ("calendar", Layer::Calendar, Home::open_calendar),
+            ("dashboards", Layer::Dashboards, Home::open_dashboards),
+            ("menu", Layer::Menu, |h, o| h.open_menu(json!({"id": "netflix", "title": "Netflix"}), "test", o)),
+            ("popover", Layer::Popover, |h, o| h.open_popover(0, o)),
+            ("edit", Layer::Edit, |h, o| { let ed = Editor::new(&h.layout, "", h.now, h.text_scale); h.open_editor(ed, o) }),
+        ];
+        for (name, layer, open) in opens {
+            let mut h = home();
+            h.profiles = json!({"ready": true, "active": "a", "profiles": [{"id": "a", "name": "A", "initial": "A", "color": "#A79BF5", "owner": true, "active": true}]});
+            let mut out = Vec::new();
+            open(&mut h, &mut out);
+            assert_eq!(h.layer, layer, "{name} is open");
+            h.update(&Input::Topic { topic: "homekey".into(), data: json!({"n": 1, "switcher": true}) }, 2000);
+            assert_eq!(h.layer, Layer::None, "{name}: the Home key closes it");
+            assert!(h.requests.is_empty(), "{name}: and does not ask for the task manager");
+            assert!(h.editor.is_none(), "{name}: and leaves no editor");
+        }
+        let mut h = home();
+        h.update(&Input::Topic { topic: "homekey".into(), data: json!({"n": 1, "switcher": true}) }, 2000);
+        assert_eq!(h.take_requests(), vec![Request::Switcher], "on Home's front it is still the task manager");
+    }
+
     #[test]
     fn theme_poll_keeps_preview_and_adopts_unrelated_disk_changes() {
         let mut h = home();
