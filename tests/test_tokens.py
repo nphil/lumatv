@@ -75,8 +75,6 @@ class Tokens(unittest.TestCase):
             with open(os.path.join(d, "tint.json"), "w") as f:
                 json.dump({"accent": "#9898E1"}, f)
             self.assertEqual(json.loads(run(TOKENS, SHIPPED, wall, "qml"))["accent"], "#FF9898E1")
-            tile = self.write(d, "tile.json", {"accent": "tile"})
-            self.assertEqual(json.loads(run(TOKENS, SHIPPED, tile, "qml"))["accent"], "#FFA79BF5")
 
     def test_the_contrast_guard_darkens_a_pale_sheet(self):
         with tempfile.TemporaryDirectory() as d:

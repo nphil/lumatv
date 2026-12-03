@@ -30,6 +30,7 @@
     "info": "#9CCFD8",
     "live": "#EB6F92"
   },
+  "accent": "tile",
   "light": {
     "canvas": "#FAF4ED",
     "sheet": "#F5FFFAF3",
@@ -55,7 +56,6 @@
     "info": "#56949F",
     "live": "#B4637A"
   },
-  "accent": "tile",
   "tint": {
     "mix": 0
   },
@@ -193,12 +193,9 @@
     "artLevel": 0.78,
     "dimTo": 0.4,
     "dimOverMin": 20,
-    "moveEverySec": 60,
-    "fadeMs": 2000,
     "crossfadeMs": 1400,
     "preloadMs": 6000,
     "graceMs": 300,
-    "shiftEverySec": 4,
     "standbyHours": 4
   },
   "oledcare": {
