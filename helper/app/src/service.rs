@@ -205,7 +205,7 @@ impl Service {
         }
         // AI access: loads its state (off and unpaired when there is none) and binds nothing; the LAN listener exists only while
         // the TV's owner has turned it on with the remote.
-        let ai_deps = ai_deps.unwrap_or_else(|| real_ai_deps(&config, &settings, &guard));
+        let ai_deps = ai_deps.unwrap_or_else(|| real_ai_deps(&config, &paths.data_dir, &settings, &guard));
         let nudge: Arc<dyn Fn() + Send + Sync> = {
             let tx = receiver_tx.clone();
             Arc::new(move || {
@@ -543,6 +543,7 @@ impl Service {
 /// TV), the input device that carries network keys (for the playback keys) and the Denon receiver. The TV's wakes go through `guard`.
 fn real_ai_deps(
     config: &Config,
+    data_dir: &std::path::Path,
     settings: &Arc<SettingsStore>,
     guard: &Arc<refreshguard::RefreshGuard>,
 ) -> crate::ai::Deps {
@@ -550,7 +551,7 @@ fn real_ai_deps(
     use crate::ai::luna::{LunaTv, MediaKeyCodes, RealTv};
     use crate::ai::receiver_ctl::DenonControl;
     let ai = &config.ai;
-    let mut luna = LunaTv::new(&config.luna.send);
+    let mut luna = LunaTv::new(&config.luna.send).with_locks(Arc::new(crate::profiles::locks::Gate::new(data_dir)));
     if let Some(id) = &config.brand_app_id {
         luna = luna.with_deny_prefixes(vec![id.clone()]);
     }

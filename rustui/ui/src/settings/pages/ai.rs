@@ -17,8 +17,13 @@ const LEVELS: [&str; 3] = ["always", "ask", "never"];
 const LEVEL_NAMES: [&str; 3] = ["Always", "Ask", "Never"];
 const VOLUME_CEILING: i64 = 98;
 
-pub fn page() -> Page {
-    Page::new("ai", "AI access", "bot").rail().tabs(&["Access", "Assistants", "Allowed"]).reads(reads).rows(rows).summary(summary).answered(answered)
+/// Who is paired and what each may do: two pages under the AI assistants tab of People & access.
+pub fn paired() -> Page {
+    Page::new("ai-assistants", "Assistants", "bot").parent("profiles").hidden_from_search().reads(reads).rows(assistants_page)
+}
+
+pub fn allowed_page() -> Page {
+    Page::new("ai-allowed", "What they may do", "shield-check").parent("profiles").hidden_from_search().rows(allowed_rows)
 }
 
 fn reads(_: &Ctx) -> Vec<Read> {
@@ -30,15 +35,7 @@ fn state<'a>(c: &'a Ctx) -> Option<&'a Value> {
     c.topics.helper_up.then(|| c.helper("ai")).flatten()
 }
 
-fn summary(c: &Ctx) -> String {
-    match state(c) {
-        None => "Not running".into(),
-        Some(s) if listener_on(s) => "Allowed".into(),
-        Some(_) => "Blocked".into(),
-    }
-}
-
-fn answered(_: &Ctx, name: &str, _: &Value) -> Vec<Op> {
+pub fn answered(_: &Ctx, name: &str, _: &Value) -> Vec<Op> {
     match name {
         // the limit shown while the change waited is now the helper's own
         "ailimit" => vec![Op::Set("ailimit".into(), Value::Null)],
@@ -127,12 +124,35 @@ fn not_running(tab: usize) -> Row {
     Row::empty("The helper is not running", "Try again in a moment.", "bot", tab)
 }
 
-fn rows(c: &Ctx) -> Vec<Row> {
-    let Some(s) = state(c) else { return (0..3).map(not_running).collect() };
-    let mut rows = access(c, s);
-    rows.extend(assistant_rows(c, s));
-    rows.extend(allowed(c, s));
+fn on_tab(rows: Vec<Row>, tab: usize) -> Vec<Row> {
+    rows.into_iter().map(|mut r| {
+        r.tab = tab;
+        r
+    }).collect()
+}
+
+/// The AI assistants tab: access, the volume limit, pairing and lock-out, and the way to the two pages.
+pub fn tab_rows(c: &Ctx, tab: usize) -> Vec<Row> {
+    let Some(s) = state(c) else { return vec![not_running(tab)] };
+    let mut rows = on_tab(access(c, s), tab);
+    let n = assistants(s).len();
+    rows.push(Row::link("ai:assistants").tab(tab).icon("bot").label("Assistants").value(&if n == 0 { "None paired".to_string() } else { format!("{n} paired") }).does(vec![Op::Open { page: "ai-assistants".into(), arg: Default::default() }]));
+    rows.push(Row::link("ai:allowed").tab(tab).icon("shield-check").label("What they may do").does(vec![Op::Open { page: "ai-allowed".into(), arg: Default::default() }]));
     rows
+}
+
+fn assistants_page(c: &Ctx) -> Vec<Row> {
+    match state(c) {
+        Some(s) => on_tab(assistant_rows(c, s), 0),
+        None => vec![not_running(0)],
+    }
+}
+
+fn allowed_rows(c: &Ctx) -> Vec<Row> {
+    match state(c) {
+        Some(s) => on_tab(allowed(c, s), 0),
+        None => vec![not_running(0)],
+    }
 }
 
 // ------------------------------------------------------------------------------------------------------------------------- Access
@@ -285,6 +305,18 @@ mod tests {
     use crate::settings::ctx::fixtures::World;
     use crate::settings::row::Kind;
 
+    fn rows(c: &Ctx) -> Vec<Row> {
+        match state(c) {
+            Some(s) => {
+                let mut r = access(c, s);
+                r.extend(assistant_rows(c, s));
+                r.extend(allowed(c, s));
+                r
+            }
+            None => (0..3).map(not_running).collect(),
+        }
+    }
+
     fn world(ai: Value) -> World {
         let mut w = World::new(crate::host::sio::Sio::new(0));
         w.topics.helper_up = true;
@@ -392,10 +424,9 @@ mod tests {
         let r = rows(&w.ctx());
         assert_eq!(row(&r, "who").index, Some(1));
         assert_eq!(row(&r, "level:state").index, Some(1), "Voice's levels, not Claude's");
-        assert_eq!(summary(&w.ctx()), "Allowed");
         w.topics.helper_up = false;
         let r = rows(&w.ctx());
         assert!(r.iter().all(|r| r.kind == Kind::Empty) && r.len() == 3);
-        assert_eq!(summary(&w.ctx()), "Not running");
+        assert!(matches!(&tab_rows(&w.ctx(), 1)[..], [r] if r.kind == Kind::Empty));
     }
 }

@@ -19,17 +19,16 @@ const STALE_REREAD_MS: u64 = 2000;
 /// The switches that block something (what the rail counts).
 const BLOCKERS: [&str; 6] = ["ads", "settings", "uploaders", "push", "hosts", "amazoff"];
 
-pub fn page() -> Page {
-    Page::new("privacy", "Privacy", "shield-check").rail().tabs(&["Blocking", "LG may collect", "Ads & data"]).reads(reads).rows(rows).summary(summary).answered(answered)
-}
-
 /// The settings LG keeps and the first blocker holds off, as the helper observed them.
 pub fn held() -> Page {
-    Page::new("privacy-held", "LG privacy settings kept off", "list-checks").parent("privacy").back("Privacy").hidden_from_search().rows(held_rows)
+    Page::new("privacy-held", "LG privacy settings kept off", "list-checks").parent("profiles").hidden_from_search().rows(held_rows)
 }
 
-fn reads(_: &Ctx) -> Vec<Read> {
+pub fn reads(_: &Ctx) -> Vec<Read> {
     vec![
+        Read::lg("general", &["aiNudge", "aiSettingsNudge", "homePromotion", "screenSaverAd"]),
+        Read::lg("option", &["broadcastInfoNoti"]),
+        Read::lg("other", &["contentRecommendation"]),
         Read::Get { name: "privacy", path: "/v1/privacy/menu" },
         Read::lg("general", &["doNotSellMyPersonalInformation", "lmt"]),
         Read::lg("option", &["livePlus", "livePromotion"]),
@@ -55,6 +54,7 @@ fn text<'a>(it: &'a Value, key: &str) -> &'a str {
     it.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
+/// What the Blocking group's heading says: how many of the blockers are on and working.
 fn summary(c: &Ctx) -> String {
     if menu(c).is_none() {
         return String::new();
@@ -163,6 +163,28 @@ fn first_clause(text: &str) -> String {
     text[..cut].trim_end_matches('.').to_string()
 }
 
+/// The privacy rows as the People & access tabs hold them: what is blocked and what LG may collect under one tab with a heading each,
+/// and the ads and data on the tab of its own.
+pub fn rows_in(c: &Ctx, privacy_tab: usize, ads_tab: usize) -> Vec<Row> {
+    let mut out = Vec::new();
+    let mut group = None;
+    for mut r in rows(c) {
+        let from = r.tab;
+        if group != Some(from) {
+            group = Some(from);
+            let (head, tab) = match from {
+                0 => (Some(summary(c)).filter(|s| !s.is_empty()).unwrap_or_else(|| "Blocking".into()), privacy_tab),
+                1 => ("What LG may collect".to_string(), privacy_tab),
+                _ => ("Ads & data".to_string(), ads_tab),
+            };
+            out.push(Row::head(&head, tab));
+        }
+        r.tab = if from == 2 { ads_tab } else { privacy_tab };
+        out.push(r);
+    }
+    out
+}
+
 fn rows(c: &Ctx) -> Vec<Row> {
     let mut rows = Vec::new();
     let menu = menu(c);
@@ -221,6 +243,20 @@ fn rows(c: &Ctx) -> Vec<Row> {
     rows.push(Row::link("permissions").tab(2).icon("shield-check").label("App Permissions").help("Which apps may use the camera, the microphone, nearby devices and files.").does(vec![Op::Open { page: "permissions".into(), arg: Default::default() }]));
     rows.push(Row::link("deletedata").tab(2).icon("eye-off").label("Delete My Personal Information").help("Deletes the viewing and voice information LG collected from this TV.").does(vec![Op::Open { page: "deletedata".into(), arg: Default::default() }]));
     rows
+}
+
+/// LG's own prompts to look at: its promotions, recommendations and tips. They only keep LG's Home, Settings and screen saver from showing them,
+/// and nothing here makes LumaTV's own Home show any.
+pub fn tips(c: &Ctx, tab: usize) -> Vec<Row> {
+    vec![
+        Row::head("LG's Home and screens", tab),
+        c.toggle(Spec::new("general.homePromotion").tab(tab).icon("star").label("Show promotions in LG's Home").help("The sponsored ads in LG's own Home menu.").lg_shown()),
+        c.toggle(Spec::new("other.contentRecommendation").tab(tab).icon("list-video").label("Show content recommendations in LG's Home").help("The content recommendations in LG's own Home menu. Not available in every country.").lg_shown()),
+        c.toggle(Spec::new("option.broadcastInfoNoti").tab(tab).icon("sparkles").label("Show Who.Where.What? suggestions").help("LG's suggestions about the people, places and things in what Live TV is showing.").lg_shown()),
+        c.toggle(Spec::new("general.aiNudge").tab(tab).icon("sparkles").label("Show feature tips on Home").help("LG's tips about features, shown now and then on Home.").lg_shown()),
+        c.toggle(Spec::new("general.aiSettingsNudge").tab(tab).icon("sparkles").label("Show setting tips in LG's Settings").help("LG's tips about settings, shown inside LG's Settings screens.").lg_shown()),
+        c.toggle(Spec::new("general.screenSaverAd").tab(tab).icon("star").label("Show ads on LG's screen saver").help("The ads some apps, such as LG Channels, put on LG's screen saver.").lg_shown()),
+    ]
 }
 
 /// Prime Video's ad blocker restarts Prime Video and switches the old AmazOff app off, so it is a status with one question, not a
@@ -428,7 +464,7 @@ fn held_rows(c: &Ctx) -> Vec<Row> {
 }
 
 /// What the helper's two answers do: a prepared change is applied at once, an applied one is read back and said in a toast.
-fn answered(c: &Ctx, name: &str, doc: &Value) -> Vec<Op> {
+pub fn answered(c: &Ctx, name: &str, doc: &Value) -> Vec<Op> {
     let failed = |id: &str| {
         let words = doc.pointer("/error/message").and_then(Value::as_str).unwrap_or("The helper did not make the change");
         vec![Op::Set(pending_key(id), Value::Null), Op::Set(format!("busy:{id}"), Value::Null), toast(&format!("Not changed: {words}")), Op::Refresh]
@@ -524,7 +560,7 @@ mod tests {
     }
 
     #[test]
-    fn every_blocker_says_what_on_means_and_the_rail_counts_the_blocking() {
+    fn every_blocker_says_what_on_means_and_the_blocking_group_counts_the_blocking() {
         let w = world();
         let c = w.ctx();
         assert_eq!(summary(&c), "4 of 6 blocking", "ads, settings, hosts and amazoff are on");

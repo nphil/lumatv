@@ -212,19 +212,11 @@ def ai_audit(_=None):
 
 
 AI_ROUTES = {'GET /v1/ai/audit': ai_audit}
-SCENES += [
-    Scene('ai', 'ai', routes=AI_ROUTES, topics={'ai': AI}, keys=['right']),
-    Scene('ai-assistants', 'ai', routes=AI_ROUTES, topics={'ai': AI}, keys=['right', 'up', 'right', 'down']),
-    Scene('ai-allowed', 'ai', routes=AI_ROUTES, topics={'ai': AI}, keys=['right', 'up', 'right', 'right', 'down', 'down']),
-    # access can only be turned on from the phone's approval, which is not connected here: the answer says so
-    Scene('ai-unavailable', 'ai', routes=AI_ROUTES, topics={'ai': AI_OFF}, keys=['right', 'right', 'ok']),
-]
 
 # ---- The glass slider: the tab bar, a segmented row of the Home & look page, a context menu's, and a hug row wider than its room
 SLIDER_ASSISTANTS = ['Claude', 'Voice assistant', 'Kitchen display', 'Garage controller', 'Workshop bench', 'Guest room hub', 'Porch camera']
 AI_MANY = dict(AI, assistants=[{'id': 'a%d' % i, 'name': name, 'paused': False, 'levels': {'state': 'always', 'playback': 'ask', 'launch': 'never', 'power': 'never'}}
                                for i, name in enumerate(SLIDER_ASSISTANTS)])
-SLIDER_TO_WHO = ['right', 'up', 'right', 'right', 'down']
 SCENES += [
     Scene('slider-picture', 'picture', keys=['up', 'up', 'right']),
     Scene('slider-look', 'look', keys=['right', 'down']),
@@ -232,8 +224,6 @@ SCENES += [
         {'id': 'sleep', 'icon': 'moon', 'label': 'Sleep timer', 'options': ['Off', '15 min', '30 min', '60 min', '90 min'], 'index': 1},
         {'id': 'restart', 'icon': 'refresh-cw', 'label': 'Restart'},
         {'id': 'off', 'icon': 'power', 'label': 'Turn off', 'danger': True, 'detail': 'The TV goes to standby'}], 'hint': 'OK'}),
-    Scene('slider-hug-start', 'ai', routes=AI_ROUTES, topics={'ai': AI_MANY}, keys=SLIDER_TO_WHO),
-    Scene('slider-hug-end', 'ai', routes=AI_ROUTES, topics={'ai': AI_MANY}, keys=SLIDER_TO_WHO + ['right'] * 6),
 ]
 
 # ---- Home Assistant and Cameras: the schemas the helper serves for the two plugins
@@ -338,6 +328,32 @@ def profiles_topic():
 
 SCENES += [Scene('profiles', 'profiles', topics={'profiles': profiles_topic()}, keys=['right'])]
 
+def locks_topic():
+    t = profiles_topic()
+    t['profiles'][0]['locked'] = True
+    t['locks'] = {'maxAge': 12, 'apps': ['netflix'], 'inputs': ['HDMI_2']}
+    return t
+
+
+SCENES += [Scene('locks', 'profiles', topics={'profiles': locks_topic()}, keys=['right', 'up', 'right', 'right', 'right', 'right', 'down'])]
+
+# ---- AI assistants: the tab of People & access, and the two pages under it (keys: into the page, up to the tabs, across, down into the rows)
+def tab_keys(n):
+    return ['right', 'up'] + ['right'] * n + ['down']
+
+
+AI_TOPICS = lambda ai: {'profiles': profiles_topic(), 'ai': ai}
+SCENES += [
+    Scene('ai', 'profiles', routes=AI_ROUTES, topics=AI_TOPICS(AI), keys=tab_keys(1)),
+    Scene('ai-assistants', 'ai-assistants', routes=AI_ROUTES, topics=AI_TOPICS(AI), keys=['right']),
+    Scene('ai-allowed', 'ai-allowed', routes=AI_ROUTES, topics=AI_TOPICS(AI), keys=['right']),
+    # access can only be turned on from the phone's approval, which is not connected here: the answer says so
+    Scene('ai-unavailable', 'profiles', routes=AI_ROUTES, topics=AI_TOPICS(AI_OFF), keys=tab_keys(1) + ['right', 'ok']),
+    # a hug row wider than its room: the assistants' names
+    Scene('slider-hug-start', 'ai-allowed', routes=AI_ROUTES, topics=AI_TOPICS(AI_MANY), keys=['right']),
+    Scene('slider-hug-end', 'ai-allowed', routes=AI_ROUTES, topics=AI_TOPICS(AI_MANY), keys=['right'] + ['right'] * 6),
+]
+
 # ---- Plex: the code to scan while the TV signs in, and the account signed in with two servers to choose from
 PLEX_BEAST = {'id': 'beast', 'name': 'BeastNAS', 'address': '192.168.1.69:32400'}
 PLEX_DEN = {'id': 'den', 'name': 'Den', 'address': '192.168.1.80:32400'}
@@ -390,13 +406,13 @@ def privacy_apply(b):
 
 PRIVACY_ROUTES = {'GET /v1/privacy/menu': lambda b: privacy_menu(), 'POST /v1/privacy/prepare': privacy_prepare, 'POST /v1/privacy/apply': privacy_apply}
 SCENES += [
-    Scene('privacy-blocking', 'privacy', routes=PRIVACY_ROUTES, keys=['right']),
-    Scene('privacy-flip', 'privacy', routes=PRIVACY_ROUTES, keys=['right', 'ok']),
-    Scene('privacy-prime', 'privacy', routes=PRIVACY_ROUTES, keys=['right'] + ['down'] * 6 + ['ok']),
-    Scene('privacy-prime-yes', 'privacy', routes=PRIVACY_ROUTES, keys=['right'] + ['down'] * 6 + ['ok', 'right', 'ok']),
-    Scene('privacy-held', 'privacy', routes=PRIVACY_ROUTES, keys=['right', 'down', 'down', 'ok']),
-    Scene('privacy-collect', 'privacy', routes=PRIVACY_ROUTES, keys=['right', 'up', 'right', 'down']),
-    Scene('privacy-ads', 'privacy', routes=PRIVACY_ROUTES, keys=['right', 'up', 'right', 'right', 'down']),
+    Scene('privacy-blocking', 'profiles', routes=PRIVACY_ROUTES, topics={'profiles': profiles_topic()}, keys=tab_keys(2)),
+    Scene('privacy-flip', 'profiles', routes=PRIVACY_ROUTES, topics={'profiles': profiles_topic()}, keys=tab_keys(2) + ['ok']),
+    Scene('privacy-prime', 'profiles', routes=PRIVACY_ROUTES, topics={'profiles': profiles_topic()}, keys=tab_keys(2) + ['down'] * 5 + ['ok']),
+    Scene('privacy-prime-yes', 'profiles', routes=PRIVACY_ROUTES, topics={'profiles': profiles_topic()}, keys=tab_keys(2) + ['down'] * 5 + ['ok', 'right', 'ok']),
+    Scene('privacy-held', 'profiles', routes=PRIVACY_ROUTES, topics={'profiles': profiles_topic()}, keys=tab_keys(2) + ['down', 'down', 'ok']),
+    Scene('privacy-collect', 'profiles', routes=PRIVACY_ROUTES, topics={'profiles': profiles_topic()}, keys=tab_keys(2) + ['down'] * 9),
+    Scene('privacy-ads', 'profiles', routes=PRIVACY_ROUTES, topics={'profiles': profiles_topic()}, keys=tab_keys(3)),
 ]
 
 # ---- Home & look, Home tab: where the weather comes from

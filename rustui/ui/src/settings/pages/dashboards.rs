@@ -13,7 +13,7 @@ const WHO: &str = "dashboards.who";
 const PROBLEM: &str = "dashboards.problem";
 
 pub fn page() -> Page {
-    Page::new("dashboards", "Dashboards", "layout-grid").parent("profiles").back("Profiles")
+    Page::new("dashboards", "Dashboards", "layout-grid").parent("profiles")
         .rows(rows).reads(reads).opened(opened).answered(answered)
 }
 

@@ -92,6 +92,7 @@ pub struct LunaTv {
     program: String,
     timeout: Duration,
     deny_prefixes: Vec<String>,
+    locks: Option<Arc<crate::profiles::locks::Gate>>,
     apps: Mutex<Option<(Instant, Vec<AppRecord>)>>,
 }
 
@@ -102,8 +103,21 @@ impl LunaTv {
             program: program.into(),
             timeout: DEADLINE,
             deny_prefixes: Vec::new(),
+            locks: None,
             apps: Mutex::new(None),
         }
+    }
+
+    /// The owner's locks: a locked app or input is refused here, as an assistant or a phone cannot type the PIN a lock asks for.
+    pub fn with_locks(mut self, locks: Arc<crate::profiles::locks::Gate>) -> Self {
+        self.locks = Some(locks);
+        self
+    }
+
+    fn locked_error(&self, app: Option<&str>, input: Option<&str>) -> Option<ActionError> {
+        let gate = self.locks.as_ref()?;
+        (app.is_some_and(|a| gate.blocks_app(a)) || input.is_some_and(|i| gate.blocks_input(i)))
+            .then(|| ActionError::new("refused", "that is locked: it needs the owner's PIN on the TV"))
     }
 
     /// More app ids an assistant may not open, by prefix (the brand's own apps).
@@ -275,6 +289,9 @@ impl LunaTv {
             .into_iter()
             .find(|a| a.id == app_id)
             .ok_or_else(not_found)?;
+        if let Some(e) = self.locked_error(Some(&app.id), None) {
+            return Err(e);
+        }
         self.call(URI_LAUNCH, &json!({"id": app.id}))?;
         Ok(app)
     }
@@ -300,6 +317,9 @@ impl LunaTv {
                 "refused",
                 "the input's app cannot be opened",
             ));
+        }
+        if let Some(e) = self.locked_error(Some(&app_id), Some(&input.id)) {
+            return Err(e);
         }
         self.call(URI_LAUNCH, &json!({"id": app_id}))?;
         Ok(input)
@@ -559,6 +579,18 @@ mod tests {
             tv.launch_app("com.apple.appletv").unwrap_err().code,
             "not_found"
         );
+        assert!(fake.launches().is_empty());
+    }
+
+    #[test]
+    fn a_locked_app_or_input_is_refused_before_any_launch() {
+        let fake = FakeLuna::new();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("profiles")).unwrap();
+        std::fs::write(dir.path().join("profiles/locks.json"), r#"{"apps": ["netflix"], "inputs": ["HDMI_2"]}"#).unwrap();
+        let tv = fake.tv().with_locks(Arc::new(crate::profiles::locks::Gate::new(dir.path())));
+        assert_eq!(tv.launch_app("netflix").unwrap_err().code, "refused");
+        assert_eq!(tv.switch_input("HDMI_2").unwrap_err().code, "refused");
         assert!(fake.launches().is_empty());
     }
 

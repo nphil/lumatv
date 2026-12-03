@@ -76,7 +76,7 @@ impl TvHost {
             shared,
             ctl: Mutex::new(Link::new(control)),
             pointer: Mutex::new((Link::new(control), Aim::default())),
-            luna: LunaTv::new(ctx.config.luna.send.clone()),
+            luna: LunaTv::new(ctx.config.luna.send.clone()).with_locks(Arc::new(crate::profiles::locks::Gate::new(&ctx.paths.data_dir))),
             theme: ctx.paths.theme_file(),
             deps,
             changed: Box::new(changed),

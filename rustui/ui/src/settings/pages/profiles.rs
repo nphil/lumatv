@@ -4,6 +4,7 @@
 //! The helper enforces who may do what (403 `owner_only`); the rows are locked here too, with the owner's name, so nothing is offered
 //! that would only be refused.
 
+use super::sections;
 use crate::settings::ctx::{Ctx, ask};
 use crate::settings::page::{Page, Read};
 use crate::settings::row::{Arg, Card, ChoiceSpec, Face, Op, PageArg, Pick, Row};
@@ -25,20 +26,41 @@ const COLOURS: [(&str, &str); 8] = [
 /// The text sizes a person can take (`type.scale` of the theme).
 const SIZES: [(f64, &str); 3] = [(1.0, "100 %"), (1.5, "150 %"), (2.0, "200 %")];
 
+/// People & access: the tabs of the section (`sections::SECTIONS`), each from the module that knows its job.
 pub fn page() -> Page {
-    Page::new("profiles", "Profiles", "user").rail().rows(rows).reads(reads).summary(summary)
+    Page::new("profiles", "People & access", "user").section("profiles").rows(page_rows).reads(page_reads).summary(summary).answered(page_answered)
 }
 
 pub fn person() -> Page {
-    Page::new("profile", "Profile", "user").parent("profiles").back("Profiles").hidden_from_search().rows(person_rows).reads(reads).title_of(person_title).answered(answered)
+    Page::new("profile", "Profile", "user").parent("profiles").hidden_from_search().rows(person_rows).reads(reads).title_of(person_title).answered(answered)
 }
 
 pub fn avatars() -> Page {
-    Page::new("avatars", "Picture", "image").parent("profiles").back("Profile").hidden_from_search().rows(avatar_rows).reads(avatar_reads)
+    Page::new("avatars", "Picture", "image").parent("profiles").hidden_from_search().rows(avatar_rows).reads(avatar_reads)
 }
 
 fn reads(_: &Ctx) -> Vec<Read> {
     Vec::new()
+}
+
+fn page_reads(c: &Ctx) -> Vec<Read> {
+    super::privacy::reads(c)
+}
+
+fn page_answered(c: &Ctx, name: &str, doc: &Value) -> Vec<Op> {
+    let mut ops = super::privacy::answered(c, name, doc);
+    ops.extend(super::ai::answered(c, name, doc));
+    ops
+}
+
+fn page_rows(c: &Ctx) -> Vec<Row> {
+    let tab = |name| sections::tab("profiles", name);
+    let mut rows = rows(c);
+    rows.extend(super::ai::tab_rows(c, tab("AI assistants")));
+    rows.extend(super::privacy::rows_in(c, tab("Privacy"), tab("Ads & tips")));
+    rows.extend(super::privacy::tips(c, tab("Ads & tips")));
+    rows.extend(super::access::lock_rows(c, tab("Locks")));
+    rows
 }
 
 fn avatar_reads(_: &Ctx) -> Vec<Read> {
@@ -326,6 +348,26 @@ mod tests {
         let mut w = World::new(crate::host::sio::Sio::new(0));
         w.topics.set_helper("profiles", topic_doc(can_admin, active));
         w
+    }
+
+    #[test]
+    fn every_tab_of_people_and_access_has_its_rows_and_the_privacy_and_ai_pages_are_linked() {
+        let mut w = world(true, "nitin");
+        w.topics.helper_up = true;
+        let mut doc = topic_doc(true, "nitin");
+        doc["locks"] = json!({"apps": [], "inputs": []});
+        w.topics.set_helper("profiles", doc);
+        w.topics.set_helper("ai", json!({"listener": {"enabled": false}, "assistants": [], "limits": {"maxVolume": 60}, "groups": []}));
+        let r = page_rows(&w.ctx());
+        let tabs = sections::get("profiles").unwrap().tabs;
+        for (i, name) in tabs.iter().enumerate() {
+            assert!(r.iter().any(|x| x.tab == i && x.kind != Kind::Head), "{name} has rows");
+        }
+        assert!(r.iter().all(|x| x.tab < tabs.len()));
+        let links: Vec<&str> = r.iter().filter(|x| x.tab == sections::tab("profiles", "AI assistants")).map(|x| x.id.as_str()).collect();
+        assert!(links.contains(&"ai:assistants") && links.contains(&"ai:allowed") && links.contains(&"listener"));
+        assert!(r.iter().any(|x| x.id == "locks:age" && x.tab == sections::tab("profiles", "Locks")));
+        assert!(r.iter().any(|x| x.id == "general.screenSaverAd" && x.tab == sections::tab("profiles", "Ads & tips")), "the LG tips moved here");
     }
 
     #[test]

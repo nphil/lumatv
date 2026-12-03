@@ -63,6 +63,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 mod dashboards;
+pub mod locks;
 
 pub const TOPIC: &str = "profiles";
 
@@ -116,6 +117,16 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "POST",
         "/v1/profiles/{id}/avatar",
         "a photo of at most 48 KB for the profile: {\"image\": base64 of a PNG or JPEG}; its own or the owner's",
+    ),
+    (
+        "POST",
+        "/v1/profiles/locks",
+        "owner only, with the owner's PIN: {\"pin\", \"maxAge\": age or null, \"apps\": [ids], \"inputs\": [ids]}; what it names replaces what was set",
+    ),
+    (
+        "POST",
+        "/v1/profiles/locks/check",
+        "whether an app or input may be opened now: {\"kind\": \"app\" or \"input\", \"id\", \"pin\"}; a locked one needs the owner's PIN (403 pin_required, wrong_pin, 429 pin_locked)",
     ),
     (
         "POST",
@@ -676,6 +687,7 @@ pub struct Store {
     dashboard_epoch: String,
     /// The household's keys as the owner last left them: the owner's edits move it, another person's cannot.
     shared_ok: Option<Value>,
+    locks: locks::LockSet,
 }
 
 impl Store {
@@ -706,8 +718,10 @@ impl Store {
             switched_at: 0,
             dashboard_epoch: new_salt(),
             shared_ok: None,
+            locks: locks::LockSet::default(),
         };
         s.retry();
+        s.locks = fs::read(locks::file_in(&s.root)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         s
     }
 
@@ -1451,6 +1465,8 @@ impl Store {
             if !pin_valid(p) {
                 return Err(invalid("a PIN is four digits"));
             }
+        } else if id == self.index.owner && !self.locks.is_empty() {
+            return Err(invalid("turn the locks off before removing the owner's PIN"));
         }
         let overrides = self.owner_active() && id != self.index.owner;
         if !overrides {
@@ -1459,6 +1475,36 @@ impl Store {
         self.records.get_mut(id).expect("checked").pin = pin.map(PinRec::make);
         self.fails.remove(id);
         self.write_record(id)
+    }
+
+    /// Sets the locks. Only the owner, and only with the owner's PIN (set first): a lock the owner could change without it would be no lock.
+    pub fn set_locks(&mut self, patch: &Value, pin: Option<&str>) -> Result<(), Error> {
+        self.need_ready()?;
+        self.need_owner()?;
+        let owner = self.index.owner.clone();
+        if self.records.get(&owner).is_some_and(|r| r.pin.is_none()) {
+            return Err(invalid("set the owner's PIN first"));
+        }
+        self.check_pin(&owner, pin)?;
+        let next = self.locks.patched(patch).map_err(invalid)?;
+        write_atomic(&locks::file_in(&self.root), &pretty(&serde_json::to_value(&next).unwrap_or_default()), 0o644)?;
+        self.locks = next;
+        Ok(())
+    }
+
+    /// `Ok` when the app or input may be opened now: it is not locked, or the owner's PIN came with the question. A store that is not ready
+    /// holds no locks, as it holds no PINs.
+    pub fn check_lock(&mut self, kind: &str, id: &str, pin: Option<&str>) -> Result<(), Error> {
+        let locked = match kind {
+            "app" => self.locks.blocks_app(id),
+            "input" => self.locks.blocks_input(id),
+            _ => return Err(invalid("kind is app or input")),
+        };
+        if !locked || !self.ready {
+            return Ok(());
+        }
+        let owner = self.index.owner.clone();
+        self.check_pin(&owner, Some(pin.ok_or(Error::PinRequired)?))
     }
 
     pub fn set_options(&mut self, patch: &Value) -> Result<(), Error> {
@@ -1609,7 +1655,7 @@ impl Store {
         json!({
             "ready": true, "active": self.index.active, "owner": self.index.owner, "canAdmin": self.owner_active(),
             "pickerOnWake": self.index.picker_on_wake, "startWith": self.index.start_with, "max": MAX_PROFILES,
-            "switchedAt": self.switched_at, "profiles": list,
+            "switchedAt": self.switched_at, "profiles": list, "locks": self.locks.view(),
         })
     }
 }
@@ -1866,6 +1912,31 @@ impl Profiles {
                 };
                 let pin = b.get("pin").and_then(Value::as_str);
                 self.act(|s| s.switch(id, pin).map(|()| json!({})))
+            }
+            ["locks"] => {
+                if method != "POST" {
+                    return wrong_method("POST");
+                }
+                let b = match body() {
+                    Ok(b) => b,
+                    Err(r) => return r,
+                };
+                let pin = b.get("pin").and_then(Value::as_str);
+                self.act(|s| s.set_locks(&b, pin).map(|()| json!({})))
+            }
+            ["locks", "check"] => {
+                if method != "POST" {
+                    return wrong_method("POST");
+                }
+                let b = match body() {
+                    Ok(b) => b,
+                    Err(r) => return r,
+                };
+                let (Some(kind), Some(id)) = (b.get("kind").and_then(Value::as_str), b.get("id").and_then(Value::as_str)) else {
+                    return error_response(400, "bad_request", "kind and id are text");
+                };
+                let pin = b.get("pin").and_then(Value::as_str);
+                self.act(|s| s.check_lock(kind, id, pin).map(|()| json!({"allowed": true})))
             }
             ["options"] => {
                 if method != "POST" {
@@ -2593,6 +2664,39 @@ mod tests {
 
     fn with_pin(s: &mut Store, id: &str, pin: &str) {
         s.set_pin(id, Some(pin), None).unwrap();
+    }
+
+    #[test]
+    fn locks_are_set_by_the_owner_with_the_owners_pin_and_a_locked_app_opens_only_with_it() {
+        let r = rig();
+        let mut s = r.open();
+        let patch = json!({"apps": ["netflix"], "inputs": ["HDMI_2"]});
+        assert_eq!(s.set_locks(&patch, Some("2468")), Err(invalid("set the owner's PIN first")));
+        with_pin(&mut s, "nitin", "2468");
+        assert_eq!(s.set_locks(&patch, None), Err(Error::PinRequired));
+        assert_eq!(s.set_locks(&patch, Some("1111")), Err(Error::WrongPin { tries_left: 4 }));
+        s.set_locks(&patch, Some("2468")).unwrap();
+        assert_eq!(s.view()["locks"]["apps"], json!(["netflix"]));
+        assert_eq!(s.check_lock("app", "netflix", None), Err(Error::PinRequired));
+        assert_eq!(s.check_lock("app", "netflix", Some("0000")), Err(Error::WrongPin { tries_left: 4 }), "the right PIN just typed cleared the count");
+        assert_eq!(s.check_lock("input", "HDMI_2", Some("2468")), Ok(()));
+        assert_eq!(s.check_lock("app", "plex", None), Ok(()), "an unlocked app asks for nothing");
+        assert_eq!(s.set_pin("nitin", None, Some("2468")), Err(invalid("turn the locks off before removing the owner's PIN")));
+        let again = r.open();
+        assert_eq!(again.locks, s.locks, "the locks survive a restart");
+    }
+
+    #[test]
+    fn a_person_who_is_not_the_owner_cannot_change_the_locks_and_still_needs_the_owners_pin_to_open_a_locked_app() {
+        let r = rig();
+        let mut s = r.open();
+        with_pin(&mut s, "nitin", "2468");
+        s.set_locks(&json!({"apps": ["netflix"]}), Some("2468")).unwrap();
+        s.switch("isabel", None).unwrap();
+        assert_eq!(s.set_locks(&json!({"apps": []}), Some("2468")), Err(Error::OwnerOnly));
+        assert_eq!(s.locks.apps.len(), 1);
+        assert_eq!(s.check_lock("app", "netflix", None), Err(Error::PinRequired));
+        assert_eq!(s.check_lock("app", "netflix", Some("2468")), Ok(()));
     }
 
     #[test]

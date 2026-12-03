@@ -1,77 +1,152 @@
-//! System's children for seeing, hearing and safety (`settings/PageSafety.qml`, `PageAudioGuide.qml`, `PageAudioOptions.qml`,
-//! `PageEmergency.qml`, `PageCaptions.qml`): each row is LG's own key with the TV's own list, in LG's names; a row the TV does not
-//! answer or hides is left out, as in LG's screen. The NEXTGEN TV rows wait for the ATSC 3.0 tuner. Safety only reads: LG changes a
-//! lock after its PIN prompt, and the setting takes the new value from anyone who writes it, so a page that wrote `lock.parentalControl`
-//! would open the lock without the PIN; changing a lock stays in LG's own screen (the last row).
+//! Locks, and System's children for seeing and hearing (`settings/PageAudioGuide.qml`, `PageAudioOptions.qml`, `PageEmergency.qml`,
+//! `PageCaptions.qml`): each of those rows is LG's own key with the TV's own list, in LG's names; a row the TV does not answer or hides is
+//! left out, as in LG's screen. The NEXTGEN TV rows wait for the ATSC 3.0 tuner.
+//!
+//! Locks are LumaTV's own, on the owner's profile PIN (`helper/app/src/profiles/locks.rs`), not LG's lock switches: any app can turn those
+//! off without the PIN. The page says what a lock covers; a change is sent with the owner's PIN, which the helper checks, and the helper
+//! refuses it from anyone but the owner. The rows are locked here too, with the owner's name, so nothing is offered that would be refused.
 
-use super::util::{atsc3, atsc3_read};
-use crate::settings::ctx::{Ctx, Spec, lg_launch};
+use super::util::{atsc3, atsc3_read, inputs, inputs_read};
+use crate::settings::ctx::{Ctx, Spec};
 use crate::settings::names;
 use crate::settings::page::{Page, Read};
-use crate::settings::row::Row;
+use crate::settings::row::{Arg, Op, PageArg, Row};
+use serde_json::{Value, json};
+use std::rc::Rc;
 
 fn child(id: &'static str, title: &'static str, icon: &'static str) -> Page {
-    Page::new(id, title, icon).parent("system").back("System").hidden_from_search()
+    Page::new(id, title, icon).parent("system").hidden_from_search()
 }
 
-// ------------------------------------------------------------------------------------------------------------------ Safety
+// ------------------------------------------------------------------------------------------------------------------------- Locks
 
-pub fn safety() -> Page {
-    child("safety", "Safety", "shield").reads(safety_reads).rows(safety_rows)
+/// The ages an age lock offers: apps rated above the chosen one ask for the PIN.
+const AGES: [u8; 3] = [7, 12, 16];
+
+pub fn locked_apps() -> Page {
+    Page::new("locks-apps", "Locked apps", "layout-grid").parent("profiles").hidden_from_search().reads(apps_reads).rows(apps_rows)
 }
 
-const TV_RATINGS: [&str; 7] = ["tvRatingGeneralAge", "tvRatingGeneralDialog", "tvRatingGeneralLanguage", "tvRatingGeneralSex", "tvRatingGeneralViolence", "tvRatingChildrenAge", "tvRatingChildrenFantasy"];
-
-fn safety_reads(_: &Ctx) -> Vec<Read> {
-    vec![Read::lg("lock", &["parentalControl", "movieRating", "applockPerApp", "inputBlock"]), Read::lg("lock", &TV_RATINGS)]
+pub fn locked_inputs() -> Page {
+    Page::new("locks-inputs", "Locked inputs", "cable").parent("profiles").hidden_from_search().reads(inputs_reads).rows(inputs_rows)
 }
 
-fn flag(c: &Ctx, ds: &str) -> String {
-    if !c.lg.has(ds) {
-        String::new()
-    } else if c.lg.opt_text(ds).as_deref() == Some("true") {
-        "On".into()
-    } else {
-        "Off".into()
+fn apps_reads(_: &Ctx) -> Vec<Read> {
+    vec![Read::Apps]
+}
+
+fn inputs_reads(_: &Ctx) -> Vec<Read> {
+    vec![inputs_read()]
+}
+
+fn locks<'a>(c: &'a Ctx) -> Option<&'a Value> {
+    c.helper("profiles").and_then(|t| t.get("locks"))
+}
+
+fn named(c: &Ctx, key: &str) -> Vec<String> {
+    locks(c).and_then(|l| l.get(key)).and_then(Value::as_array).map(|l| l.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+fn owner_has_pin(c: &Ctx) -> bool {
+    let Some(t) = c.helper("profiles") else { return false };
+    let owner = t.get("owner").and_then(Value::as_str).unwrap_or("");
+    t.get("profiles").and_then(Value::as_array).is_some_and(|l| l.iter().any(|p| p.get("id").and_then(Value::as_str) == Some(owner) && p.get("locked").and_then(Value::as_bool) == Some(true)))
+}
+
+/// The change, with the owner's PIN asked for and sent along; a PIN that is not four digits sends nothing.
+fn with_pin(change: Value) -> Vec<Op> {
+    vec![Op::Entry {
+        prompt: "Owner's PIN".into(),
+        text: String::new(),
+        secret: true,
+        purpose: crate::panels::ime::PURPOSE_DIGITS,
+        then: Rc::new(move |pin| {
+            if pin.len() != 4 || !pin.bytes().all(|b| b.is_ascii_digit()) {
+                return Vec::new();
+            }
+            let mut body = change.clone();
+            body["pin"] = json!(pin);
+            vec![Op::Send { name: None, method: "POST", path: "/v1/profiles/locks".into(), body: Some(body) }]
+        }),
+    }]
+}
+
+/// The Locks tab: what a lock covers, the age limit, and the two lists.
+pub fn lock_rows(c: &Ctx, tab: usize) -> Vec<Row> {
+    let mut rows = vec![Row::note("A lock asks for the owner's PIN before an app or an input opens, wherever LumaTV opens it. It covers apps by age, apps by name and inputs. LG's own lock switches are not used: any app can turn those off without the PIN.", tab)];
+    if locks(c).is_none() {
+        rows.push(Row::empty("Not available", if c.topics.helper_up { "Reading the locks" } else { "The helper is not answering" }, "lock", tab));
+        return rows;
     }
-}
-
-/// On when any TV rating is not "off"; nothing when the TV answered none.
-fn ratings_on(c: &Ctx) -> String {
-    let seen: Vec<String> = TV_RATINGS.iter().filter_map(|k| c.lg.opt_text(&format!("lock.{k}"))).collect();
-    if seen.is_empty() {
-        String::new()
-    } else if seen.iter().any(|v| v != "off") {
-        "On".into()
-    } else {
-        "Off".into()
+    let ready = owner_has_pin(c);
+    if !ready {
+        let owner = c.helper("profiles").and_then(|t| t.get("owner")).and_then(Value::as_str).unwrap_or("").to_string();
+        rows.push(Row::link("locks:pin").tab(tab).icon("lock").label("Set the owner's PIN first").help("Locks use the owner's PIN. It is set on the owner's profile.").does(vec![Op::Open { page: "profile".into(), arg: PageArg::Json(json!({"id": owner})) }]));
     }
+    let max_age = locks(c).and_then(|l| l.get("maxAge")).and_then(Value::as_u64);
+    let at = match max_age {
+        None => Some(0),
+        Some(a) => AGES.iter().position(|x| u64::from(*x) == a).map(|i| i + 1),
+    };
+    let mut labels = vec!["Off".to_string()];
+    labels.extend(AGES.iter().map(|a| a.to_string()));
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let mut age = Row::seg("locks:age", &labels)
+        .tab(tab)
+        .icon("user")
+        .label("Age limit")
+        .help("Apps rated above this age ask for the PIN. An app with no rating counts as 18. LumaTV and the TV's own apps are never locked.")
+        .index(at)
+        .admin()
+        .enabled(ready);
+    age.act = Some(Rc::new(|a| match a {
+        Arg::Index(0) => with_pin(json!({"maxAge": null})),
+        Arg::Index(i) if i <= AGES.len() => with_pin(json!({"maxAge": AGES[i - 1]})),
+        _ => Vec::new(),
+    }));
+    rows.push(age);
+    let count = |n: usize| if n == 0 { "None".to_string() } else { n.to_string() };
+    rows.push(Row::link("locks:apps").tab(tab).icon("layout-grid").label("Locked apps").value(&count(named(c, "apps").len())).admin().enabled(ready).does(vec![Op::Open { page: "locks-apps".into(), arg: PageArg::None }]));
+    rows.push(Row::link("locks:inputs").tab(tab).icon("cable").label("Locked inputs").value(&count(named(c, "inputs").len())).admin().enabled(ready).does(vec![Op::Open { page: "locks-inputs".into(), arg: PageArg::None }]));
+    rows
 }
 
-fn state_row(c: &Ctx, icon: &str, label: &str, ds: &str, value: String, help: &str) -> Row {
-    let mut r = Row::info(label).icon(icon).label(label).help(help).value(if value.is_empty() { "\u{2013}" } else { &value });
-    r.chevron = false;
-    r.visible = !c.lg.missing(ds) || ds == "lock.tvRatings";
-    r.detail = if ds == "lock.tvRatings" || c.lg.has(ds) { String::new() } else { "TV not answering".into() };
-    r
+/// One switch per thing a lock can name: pressing it asks for the PIN and sends the whole list with or without the id.
+fn list_rows(c: &Ctx, key: &'static str, things: Vec<(String, String)>, empty: &str) -> Vec<Row> {
+    let have = named(c, key);
+    if things.is_empty() {
+        return vec![Row::empty("Nothing to show", empty, "lock", 0)];
+    }
+    things
+        .into_iter()
+        .map(|(id, title)| {
+            let list = have.clone();
+            let this = id.clone();
+            Row::toggle(&format!("lock:{key}:{id}")).icon("lock").label(&title).on(have.contains(&id)).admin().act(move |a| match a {
+                Arg::Toggle(v) => {
+                    let mut next: Vec<String> = list.iter().filter(|x| **x != this).cloned().collect();
+                    if v {
+                        next.push(this.clone());
+                    }
+                    with_pin(json!({ key: next }))
+                }
+                _ => Vec::new(),
+            })
+        })
+        .collect()
 }
 
-fn safety_rows(c: &Ctx) -> Vec<Row> {
-    vec![
-        state_row(c, "lock", "Lock System", "lock.parentalControl", flag(c, "lock.parentalControl"), "On: the locks below ask for the PIN."),
-        state_row(c, "tv", "TV Program Locks", "lock.tvRatings", ratings_on(c), "Blocks programs above the ratings set, until the PIN is typed."),
-        state_row(c, "film", "Movie Lock", "lock.movieRating", c.lg.opt_text("lock.movieRating").map(|v| names::name(names::MOVIE_RATING, &v)).unwrap_or_default(), "The highest movie rating that plays without the PIN."),
-        state_row(c, "layout-grid", "Application Locks", "lock.applockPerApp", flag(c, "lock.applockPerApp"), "Apps that ask for the PIN to open."),
-        state_row(
-            c,
-            "cable",
-            "Input Locks",
-            "lock.inputBlock",
-            if !c.lg.has("lock.inputBlock") { String::new() } else if c.lg.num("lock.inputBlock", 0.0) > 0.0 { "On".into() } else { "Off".into() },
-            "Inputs that ask for the PIN to open.",
-        ),
-        lg_launch("changelocks", "Change locks", "parentalControls", "").help("A lock changes only with the PIN, in LG's screen."),
-    ]
+fn apps_rows(c: &Ctx) -> Vec<Row> {
+    let mut apps: Vec<(String, String)> = c.apps.launchable().into_iter().filter(|(id, _)| id != "org.nphil.lumatv" && id != "com.webos.app.home").collect();
+    apps.sort_by_cached_key(|(id, t)| (t.to_lowercase(), id.clone()));
+    let mut rows = vec![Row::note("These ask for the PIN whatever their age. Apps over the age limit ask for it too.", 0)];
+    rows.extend(list_rows(c, "apps", apps, "The TV has not listed its apps yet."));
+    rows
+}
+
+fn inputs_rows(c: &Ctx) -> Vec<Row> {
+    let things: Vec<(String, String)> = inputs(c).list().iter().map(|e| (e.id.clone(), if e.label.is_empty() { e.name.clone() } else { e.label.clone() })).collect();
+    list_rows(c, "inputs", things, "The TV has not listed its inputs yet.")
 }
 
 // ------------------------------------------------------------------------------------------------------------ Audio Guidance
@@ -238,32 +313,60 @@ fn captions_rows(c: &Ctx) -> Vec<Row> {
 mod tests {
     use super::*;
     use crate::settings::ctx::fixtures::{World, lg_with};
-    use crate::settings::row::{Arg, Op};
     use serde_json::json;
 
     fn by_id<'a>(rows: &'a [Row], id: &str) -> &'a Row {
         rows.iter().find(|r| r.id == id).unwrap_or_else(|| panic!("no row {id} in {:?}", rows.iter().map(|r| &r.id).collect::<Vec<_>>()))
     }
 
+    fn people(pin: bool, locks: serde_json::Value) -> World {
+        let mut w = World::new(lg_with(&[], &[]));
+        w.topics.helper_up = true;
+        w.topics.set_helper("profiles", json!({"ready": true, "active": "nitin", "owner": "nitin", "canAdmin": true, "locks": locks, "profiles": [{"id": "nitin", "name": "Nitin", "owner": true, "locked": pin}]}));
+        w
+    }
+
+    /// What pressing a row sends once the PIN is typed.
+    fn sent(ops: Vec<Op>, pin: &str) -> serde_json::Value {
+        let [Op::Entry { secret: true, then, .. }] = &ops[..] else { panic!("a PIN is asked for: {ops:?}") };
+        match &then(pin.to_string())[..] {
+            [Op::Send { method: "POST", path, body: Some(b), .. }] if path == "/v1/profiles/locks" => b.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
-    fn safety_only_shows_the_locks_and_the_last_row_leaves_for_lgs_screen() {
-        let w = World::new(lg_with(
-            &[("lock", json!({"settings": {"parentalControl": "true", "movieRating": "pg13", "applockPerApp": "false", "inputBlock": 3, "tvRatingGeneralAge": "off", "tvRatingGeneralDialog": "tv-14"}}))],
-            &[],
-        ));
-        let r = safety_rows(&w.ctx());
-        assert_eq!(by_id(&r, "Lock System").value, "On");
-        assert_eq!(by_id(&r, "TV Program Locks").value, "On", "one rating that is not off");
-        assert_eq!(by_id(&r, "Movie Lock").value, "PG-13");
-        assert_eq!(by_id(&r, "Application Locks").value, "Off");
-        assert_eq!(by_id(&r, "Input Locks").value, "On");
-        assert!(r.iter().filter(|x| x.id != "changelocks").all(|x| x.act.is_none() || x.info), "no row here changes a lock");
-        let ops = (by_id(&r, "changelocks").act.as_ref().unwrap())(Arg::Press);
-        assert!(matches!(&ops[..], [Op::Launch { params, .. }] if params["target"] == "parentalControls"));
-        let empty = World::new(lg_with(&[], &[]));
-        let r = safety_rows(&empty.ctx());
-        assert_eq!(by_id(&r, "TV Program Locks").value, "\u{2013}");
-        assert!(by_id(&r, "Lock System").visible && by_id(&r, "Lock System").detail == "TV not answering");
+    fn a_lock_change_asks_for_the_owners_pin_and_sends_it_with_the_change_and_waits_for_the_pin_to_exist() {
+        let w = people(true, json!({"maxAge": 12, "apps": ["netflix"], "inputs": []}));
+        let r = lock_rows(&w.ctx(), 4);
+        assert!(r[0].text.contains("LG's own lock switches are not used"), "the page says what a lock covers");
+        let age = by_id(&r, "locks:age");
+        assert_eq!((age.index, age.admin, age.enabled), (Some(2), true, true));
+        assert_eq!(sent((age.act.as_ref().unwrap())(Arg::Index(3)), "2468"), json!({"maxAge": 16, "pin": "2468"}));
+        assert_eq!(sent((age.act.as_ref().unwrap())(Arg::Index(0)), "2468"), json!({"maxAge": null, "pin": "2468"}));
+        let none = (age.act.as_ref().unwrap())(Arg::Index(1));
+        let [Op::Entry { then, .. }] = &none[..] else { panic!() };
+        assert!(then("12".into()).is_empty() && then("abcd".into()).is_empty(), "a PIN that is not four digits sends nothing");
+        assert_eq!(by_id(&r, "locks:apps").value, "1");
+        let nobody = people(false, json!({"apps": [], "inputs": []}));
+        let r = lock_rows(&nobody.ctx(), 4);
+        assert!(by_id(&r, "locks:pin").visible && !by_id(&r, "locks:age").enabled && !by_id(&r, "locks:apps").enabled, "no lock before the owner has a PIN");
+    }
+
+    #[test]
+    fn the_locked_apps_page_lists_the_tvs_apps_never_lumatv_and_sends_the_whole_list() {
+        let mut w = people(true, json!({"apps": ["netflix"], "inputs": []}));
+        w.apps.update(&crate::kit::screen::Input::Luna {
+            tag: 0,
+            payload: json!({"launchPoints": [{"id": "netflix", "title": "Netflix"}, {"id": "plex", "title": "Plex"}, {"id": "org.nphil.lumatv", "title": "LumaTV"}]}),
+        });
+        let r = apps_rows(&w.ctx());
+        let toggles: Vec<&Row> = r.iter().filter(|x| x.kind == crate::settings::row::Kind::Toggle).collect();
+        assert_eq!(toggles.iter().map(|x| (x.label.as_str(), x.on)).collect::<Vec<_>>(), [("Netflix", true), ("Plex", false)]);
+        let add = (toggles[1].act.as_ref().unwrap())(Arg::Toggle(true));
+        assert_eq!(sent(add, "2468"), json!({"apps": ["netflix", "plex"], "pin": "2468"}));
+        let off = (toggles[0].act.as_ref().unwrap())(Arg::Toggle(false));
+        assert_eq!(sent(off, "2468"), json!({"apps": [], "pin": "2468"}));
     }
 
     #[test]

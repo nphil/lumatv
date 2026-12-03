@@ -272,7 +272,7 @@ mod tests {
                 for (page, tab, label) in [
                     ("system", 4, "i:Model Code label"),
                     ("remote", 1, "gearhold label"),
-                    ("privacy", 1, "privacy:remoteservice label"),
+                    ("profiles", 2, "privacy:remoteservice label"),
                     ("system", 5, "avreset label"),
                     ("inputs", 1, "other.simplinkAutoPowerOn label"),
                     ("inputs", 2, "lgchannels label"),
