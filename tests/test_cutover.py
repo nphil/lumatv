@@ -3392,6 +3392,14 @@ class TvInstallChoice(unittest.TestCase):
     def test_a_deploy_tree_that_is_not_the_repos_is_refused(self):
         self.assertIn("cutover.sh", self.ti.stale_deploy(ROOT, self.deploy))
 
+    def test_a_deploy_tree_without_the_feeder_script_is_refused_before_the_set_is_touched(self):
+        for rel, name in (("cutover.sh", CUTOVER), ("compositor.sh", LIB)):
+            shutil.copy(name, os.path.join(self.deploy, rel))
+        write(os.path.join(self.deploy, "logrelay.py"), "x")
+        self.assertIn("feeder/feeder.sh", self.ti.stale_deploy(ROOT, self.deploy))
+        write(os.path.join(self.deploy, "feeder/feeder.sh"), "x")
+        self.assertIsNone(self.ti.stale_deploy(ROOT, self.deploy))
+
 
 class TvInstallRun(unittest.TestCase):
     """tv_install.py against a fake set: the order of the steps and what is reported."""

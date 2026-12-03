@@ -213,6 +213,11 @@ def stale_deploy(repo, deploy):
         dest = os.path.join(deploy, theirs)
         if not os.path.isfile(dest) or sha256_file(dest) != sha256_file(mine):
             return "%s in the deploy tree is not the repo's: run compositor/tools/build-tv.sh" % theirs
+    # The apply keeps these for the boot check of a later boot; a deploy tree whose feeder step did not run lacks feeder/feeder.sh and the set
+    # would roll the apply back ("the scripts for the boot check could not be kept").
+    for rel in ("logrelay.py", "feeder/feeder.sh"):
+        if not os.path.isfile(os.path.join(deploy, rel)):
+            return "%s is missing from the deploy tree: run compositor/tools/build-tv.sh to the end (the feeder step needs make)" % rel
     hashes = os.path.join(deploy, "HASHES")
     if os.path.isfile(hashes):
         for line in open(hashes):
