@@ -55,7 +55,7 @@ mod tests {
     /// A page that has moved to the section's tabs wears exactly them; the rest are named so their group slice can finish the move.
     #[test]
     fn a_page_on_the_rail_wears_the_sections_tabs_or_is_waiting_for_its_group() {
-        const WAITING: [&str; 4] = ["picture", "inputs", "network", "profiles"];
+        const WAITING: [&str; 2] = ["picture", "profiles"];
         for p in crate::settings::pages::all().iter().filter(|p| p.rail) {
             let s = get(p.id).unwrap();
             assert!(p.tabs == s.tabs || WAITING.contains(&p.id), "{}: {:?} is not {:?}", p.id, p.tabs, s.tabs);

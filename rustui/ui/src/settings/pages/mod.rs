@@ -56,8 +56,8 @@ pub fn all() -> Vec<Page> {
     vec![
         picture::page().section_head("picture"),
         sound::page().section("sound"),
-        inputs::page().section_head("inputs"),
-        network::page().section_head("network"),
+        inputs::page(),
+        network::page(),
         remote::page().section("remote"),
         home::page().section("look"),
         profiles::page().section_head("profiles"),
@@ -110,7 +110,6 @@ pub fn all() -> Vec<Page> {
         sound::hdmi_audio(),
         sound::usb(),
         receiver::page(),
-        inputs::channels(),
         tuner::page(),
         guide_data::page(),
         plex::page(),

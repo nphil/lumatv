@@ -15,15 +15,15 @@ use serde_json::{Value, json};
 use std::rc::Rc;
 
 pub fn page() -> Page {
-    Page::new("network", "Network", "wifi").rail().tabs(&["Wi-Fi", "Wired", "Details"]).reads(reads).rows(rows).summary(summary)
+    Page::new("network", "Network & devices", "wifi").section("network").reads(reads).rows(rows).summary(summary).opened(opened).answered(answered)
 }
 
 pub fn wifi() -> Page {
-    Page::new("wifi", "Join Network", "wifi").parent("network").back("Network").reads(no_reads).rows(wifi_rows).answered(wifi_answered).opened(scan)
+    Page::new("wifi", "Join Network", "wifi").parent("network").reads(no_reads).rows(wifi_rows).answered(wifi_answered).opened(scan)
 }
 
 pub fn ip() -> Page {
-    Page::new("ipsettings", "IP Settings", "router").parent("network").back("Network").reads(no_reads).rows(ip_rows).answered(ip_answered).opened(ip_opened)
+    Page::new("ipsettings", "IP Settings", "router").parent("network").reads(no_reads).rows(ip_rows).answered(ip_answered).opened(ip_opened)
 }
 
 fn no_reads(_: &Ctx) -> Vec<Read> {
@@ -43,7 +43,49 @@ fn summary(c: &Ctx) -> String {
 }
 
 fn reads(_: &Ctx) -> Vec<Read> {
-    vec![Read::lg("network", &["wolwowlOnOff", "deviceName", "ipv6Enable", "bleAdvertisingOnOff"])]
+    vec![Read::lg("network", &["wolwowlOnOff", "deviceName", "ipv6Enable", "bleAdvertisingOnOff"]), super::bluetooth::features_read()]
+}
+
+fn opened(_: &Ctx) -> Vec<Op> {
+    vec![Op::Set(TEST.into(), Value::Null), Op::Set(super::bluetooth::HISTORY_DONE.into(), json!(false))]
+}
+
+/// What the last Test connection found: "testing" until the TV answers, then "ok", "down" or "silent".
+const TEST: &str = "network.test";
+const BLUETOOTH: usize = 3;
+
+/// The connection manager's status answers whether the TV can reach the internet (`isInternetConnectionAvailable`, the key the Support page reads
+/// as well); the row asks it afresh instead of showing the subscription's last word.
+fn test_row(c: &Ctx, id: &str, tab: usize) -> Row {
+    let state = c.local.text(TEST).to_string();
+    let (button, detail) = match state.as_str() {
+        "testing" => ("Testing\u{2026}", ""),
+        "ok" => ("Test", "The TV reaches the internet"),
+        "down" => ("Test", "The TV cannot reach the internet"),
+        "silent" => ("Test", "The TV did not answer"),
+        _ => ("Test", ""),
+    };
+    let mut row = Row::action(id, button)
+        .tab(tab)
+        .icon("activity")
+        .label("Test connection")
+        .help("Asks the TV whether it can reach the internet over this connection.")
+        .detail(detail)
+        .does(vec![Op::Set(TEST.into(), json!("testing")), Op::Call { name: "nettest".into(), uri: crate::host::net::STATUS.into(), payload: json!({}), subscribe: false }]);
+    row.enabled = state != "testing";
+    row
+}
+
+fn answered(_: &Ctx, name: &str, doc: &Value) -> Vec<Op> {
+    if name != "nettest" {
+        return Vec::new();
+    }
+    let found = match (doc.get("returnValue").and_then(Value::as_bool), doc.get("isInternetConnectionAvailable").and_then(Value::as_bool)) {
+        (Some(false), _) | (_, None) => "silent",
+        (_, Some(true)) => "ok",
+        (_, Some(false)) => "down",
+    };
+    vec![Op::Set(TEST.into(), json!(found))]
 }
 
 fn rows(c: &Ctx) -> Vec<Row> {
@@ -57,12 +99,14 @@ fn rows(c: &Ctx) -> Vec<Row> {
     rows.push(Row::link("join").tab(0).icon("wifi").label("Join Network").does(go("wifi")));
     rows.push(Row::link("ip").tab(0).icon("router").label("IP Settings").does(go("ipsettings")));
     rows.push(c.toggle(Spec::new("network.wolwowlOnOff").tab(0).on_off("true", "false").icon("power").label("Wake from the network").help("Lets Home Assistant turn the TV on (Wake-on-LAN).")));
+    rows.push(test_row(c, "nettest", 0));
 
     // ---- Wired
     rows.push(Row::info("wired").tab(1).icon("ethernet-port").label("Wired connection").value(if n.wired { "Connected" } else { "Unplugged" }));
     rows.push(Row::info("ipaddr2").tab(1).icon("router").label("IP address").value(if n.ip.is_empty() { "None" } else { &n.ip }).visible(n.wired));
     rows.push(Row::link("ip2").tab(1).icon("router").label("IP Settings").does(go("ipsettings")));
     rows.push(Row::link("multi-link").tab(1).icon("ethernet-port").label("Multi Link").value(&super::multi_link::summary(c)).help("Keep controls wired and let supported apps download over more than one connection.").does(go("multi-link")));
+    rows.push(test_row(c, "nettest2", 1));
 
     // ---- Details
     let signal = if !n.wifi {
@@ -101,7 +145,12 @@ fn rows(c: &Ctx) -> Vec<Row> {
         then: Rc::new(|t| if t.trim().is_empty() { Vec::new() } else { vec![Op::Lg { ds: "network.deviceName".into(), value: json!(t.trim()), app: None }] }),
     }]));
     rows.push(c.toggle(Spec::new("network.ipv6Enable").tab(2).on_off("true", "false").icon("globe").label("IPv6").lg_shown()));
-    rows.push(c.toggle(Spec::new("network.bleAdvertisingOnOff").tab(2).icon("radio").label("Wake from a phone (Bluetooth)").help("Lets a phone turn the TV on over Bluetooth. Uses a little power while off.").lg_shown()));
+    rows.push(c.toggle(Spec::new("network.bleAdvertisingOnOff").tab(BLUETOOTH).icon("radio").label("Wake from a phone (Bluetooth)").help("Lets a phone turn the TV on over Bluetooth. Uses a little power while off.").lg_shown()));
+
+    // ---- Bluetooth
+    rows.push(Row::link("btaudio").tab(BLUETOOTH).icon("headphones").label("Speakers").help("Bluetooth speakers and headphones that play the TV's sound.").does(go("btaudio")));
+    rows.push(Row::link("bthid").tab(BLUETOOTH).icon("gamepad-2").label("Controllers & keyboards").help("Game pads, keyboards and mice.").does(go("bthid")));
+    rows.push(super::bluetooth::forget_row(c, BLUETOOTH));
     rows
 }
 

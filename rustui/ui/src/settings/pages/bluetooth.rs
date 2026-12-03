@@ -73,31 +73,59 @@ const AUDIO_LIST: &str = "luna://com.webos.service.btaudiosrc/getPairedDevices";
 const HID_LIST: &str = "luna://com.webos.service.bthidmanager/getPairedDeviceLists";
 
 pub fn audio() -> Page {
-    Page::new("btaudio", "Bluetooth Speakers", "headphones")
-        .parent("sound")
-        .back("Sound")
-        .reads(audio_reads)
-        .rows(audio_rows)
-        .answered(audio_answered)
-        .opened(opened)
-        .closed(audio_closed)
+    Page::new("btaudio", "Bluetooth Speakers", "headphones").parent("network").reads(audio_reads).rows(audio_rows).answered(audio_answered).opened(opened).closed(audio_closed)
 }
 
 pub fn hid() -> Page {
-    Page::new("bthid", "Bluetooth Devices", "gamepad-2")
-        .parent("inputs")
-        .back("Inputs & devices")
-        .reads(hid_reads)
-        .rows(hid_rows)
-        .answered(hid_answered)
-        .opened(opened)
-        .closed(hid_closed)
+    Page::new("bthid", "Controllers & keyboards", "gamepad-2").parent("network").reads(hid_reads).rows(hid_rows).answered(hid_answered).opened(opened).closed(hid_closed)
+}
+
+/// Set while the connection history is gone, so the row reads "Done"; the Network page clears it when it opens.
+pub const HISTORY_DONE: &str = "network.historyDone";
+
+/// The TV's config for what it can do over Bluetooth, which the Network page reads for [`forget_row`].
+pub fn features_read() -> Read {
+    Read::call("bt", "luna://com.webos.service.config/getConfigs", json!({"configNames": ["system.supportBluetoothFeatures"]}))
+}
+
+/// What the TV's config says it can do over Bluetooth: the remote app's own link ("remoteapp") and the TV as a speaker ("btsoundsink").
+fn bt_feature(c: &Ctx, name: &str) -> bool {
+    c.docs.get("bt").pointer("/configs/system.supportBluetoothFeatures").and_then(Value::as_array).is_some_and(|l| l.iter().any(|v| v == name))
+}
+
+/// Delete Connection History (LG: External Devices): the services that keep a phone's, a cast's or a remote app's pairing are told to forget
+/// them, as LG's row does after its question. Two of the five calls are LG's only where the TV's config lists the feature.
+fn forget(c: &Ctx) -> Vec<Op> {
+    let act = |uri: &str| Op::Act { uri: uri.into(), payload: json!({}) };
+    let mut ops = Vec::new();
+    if bt_feature(c, "remoteapp") {
+        ops.push(act("luna://com.webos.service.asc/resetWoBLE"));
+    }
+    ops.push(act("luna://com.webos.service.miracast/deletePairedDeviceList"));
+    if bt_feature(c, "btsoundsink") {
+        ops.push(act("luna://com.webos.service.btaudiosnk/removePairedDevices"));
+    }
+    ops.push(act("luna://com.webos.service.ics/blaster/deleteIPConnectionHistory"));
+    ops.push(act("luna://com.webos.service.ftms/removeBlockedDeviceList"));
+    ops.push(Op::Set(HISTORY_DONE.into(), json!(true)));
+    ops
+}
+
+/// The Bluetooth tab's row that makes the TV forget the wireless devices that connected to it, on tab `tab`.
+pub fn forget_row(c: &Ctx, tab: usize) -> Row {
+    let done = c.local.flag(HISTORY_DONE);
+    Row::action("history", if done { "Done" } else { "Delete" })
+        .tab(tab)
+        .icon("history")
+        .label(names::plain("history"))
+        .help(&names::help("history", "Makes the TV forget the phones, casts and remote apps that connected to it wirelessly."))
+        .danger()
+        .does(ask("history", "Delete the connection history?", "All history of wireless connection of this TV is deleted.", "Delete", "Cancel", true, forget(c)))
 }
 
 pub fn audio_device() -> Page {
     Page::new("btdevice", "Bluetooth device", "headphones")
-        .parent("sound")
-        .back("Bluetooth Speakers")
+        .parent("network")
         .hidden_from_search()
         .reads(audio_device_reads)
         .rows(audio_device_rows)
@@ -108,8 +136,7 @@ pub fn audio_device() -> Page {
 
 pub fn hid_device() -> Page {
     Page::new("bthiddevice", "Bluetooth device", "gamepad-2")
-        .parent("inputs")
-        .back("Bluetooth Devices")
+        .parent("network")
         .hidden_from_search()
         .rows(hid_device_rows)
         .title_of(device_title)
@@ -937,10 +964,33 @@ mod tests {
         );
         m.update(&Input::Luna { tag: list, payload: audio_doc() }, 1100);
         let page = m.view().page.expect("the page is in front");
-        assert_eq!((page.title.as_str(), page.back.as_deref()), ("Bluetooth Speakers", Some("Sound")));
+        assert_eq!((page.title.as_str(), page.back.as_deref()), ("Bluetooth Speakers", Some("Network & devices")));
         assert!(page.rows.iter().any(|r| r.id == "dev:AA" && r.value == "Connected \u{b7} Left"));
         let gone = m.update(&Input::Key { name: "back".into(), down: true, repeat: false }, 2000);
         assert!(gone.iter().any(|e| matches!(e, Effect::Cancel { tag } if *tag == list)), "leaving the page lets the subscription go: {gone:?}");
-        assert_eq!(m.current(), "sound");
+        assert_eq!(m.current(), "network");
+    }
+
+    #[test]
+    fn forgetting_the_history_asks_and_tells_the_services_the_tv_has() {
+        let mut w = World::new(lg_with(&[], &[]));
+        let uris = |ops: &[Op]| {
+            ops.iter().filter_map(|o| if let Op::Act { uri, .. } = o { Some(uri.rsplit('/').next().unwrap().to_string()) } else { None }).collect::<Vec<_>>()
+        };
+        let ops = (forget_row(&w.ctx(), 3).act.as_ref().unwrap())(Arg::Press);
+        let [Op::Ask(a)] = &ops[..] else { panic!("{ops:?}") };
+        assert!(a.answers[1].danger);
+        assert_eq!(uris(&a.answers[1].then), ["deletePairedDeviceList", "deleteIPConnectionHistory", "removeBlockedDeviceList"]);
+        w.docs.set("bt", json!({"configs": {"system.supportBluetoothFeatures": ["remoteapp", "btsoundsink"]}}));
+        let ops = (forget_row(&w.ctx(), 3).act.as_ref().unwrap())(Arg::Press);
+        let [Op::Ask(a)] = &ops[..] else { panic!() };
+        assert_eq!(
+            uris(&a.answers[1].then),
+            ["resetWoBLE", "deletePairedDeviceList", "removePairedDevices", "deleteIPConnectionHistory", "removeBlockedDeviceList"]
+        );
+        assert!(matches!(a.answers[1].then.last(), Some(Op::Set(k, v)) if k == HISTORY_DONE && v == &json!(true)));
+        assert_eq!(forget_row(&w.ctx(), 3).button, "Delete");
+        w.local.set(HISTORY_DONE, json!(true));
+        assert_eq!(forget_row(&w.ctx(), 3).button, "Done");
     }
 }

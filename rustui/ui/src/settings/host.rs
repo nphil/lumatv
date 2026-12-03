@@ -274,8 +274,8 @@ mod tests {
                     ("remote", 1, "gearhold label"),
                     ("privacy", 1, "privacy:remoteservice label"),
                     ("system", 5, "avreset label"),
-                    ("inputs", 1, "general.noSignalScreenSaver label"),
-                    ("channels", 0, "autotuning label"),
+                    ("inputs", 1, "other.simplinkAutoPowerOn label"),
+                    ("inputs", 2, "lgchannels label"),
                     ("look", 3, "other.lgLogoDisplay label"),
                 ] {
                     let mut host = SettingsHost::new(1000, &lumatv_tokens::Tokens::shipped().json().clone(), &json!({}));

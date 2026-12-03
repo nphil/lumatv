@@ -1,28 +1,28 @@
-//! Inputs & devices (`settings/PageInputs.qml`, mocks `30-settings-inputs`) and its Channels page (`PageChannels.qml`). Each input shows the
-//! name its device gave itself over HDMI-CEC; the owner decides whether it is on Home's Inputs row and in the picker: Auto (only while
-//! something is connected), Always, or Hidden. The choice is kept in theme.json (`inputs.<port>`), which the picker and Home read. The HDMI
-//! tab holds the TV's own HDMI switches. Channels is the tuner's keys of the settings service: Channel Scrolling Options, System Color
-//! (analog TV only: LG shows it while Live TV is in front) and the two Interactive Service switches (LG's own switch writes `onByUser` and
-//! `offByUser`, and reads `on` and `onByUser` as on); tuning, the channel manager and the locks are scans and lists the tuner's service
-//! answers, so they stay in LG's channel screen, the last row.
+//! Inputs & channels (`settings/PageInputs.qml`, `PageChannels.qml`, mocks `30-settings-inputs`), four tabs of the section table. Inputs:
+//! each input shows the name its device gave itself over HDMI-CEC; the owner decides whether it is on Home's Inputs row and in the picker:
+//! Auto (only while something is connected), Always, or Hidden. The choice is kept in theme.json (`inputs.<port>`), which the picker and
+//! Home read. HDMI holds the TV's own HDMI switches. Live TV holds the keys of the settings service for the tuner: LG Channels, Channel
+//! Scrolling Options, System Color (analog TV only: LG shows it while Live TV is in front), the Interactive Service switches (LG's own
+//! switch writes `onByUser` and `offByUser`, and reads `on` and `onByUser` as on) and the broadcast-country services (HbbTV and the
+//! like, shown only where the TV describes the key). Games opens the Game Optimizer.
 
 use super::game_optimizer;
 use super::receiver;
 use super::util::{atsc3, atsc3_read, go, inputs, inputs_read};
 use crate::host::inputs::{Switch, Tile, receiver_key};
-use crate::settings::ctx::{Ctx, Spec, ask, lg_launch, toast};
-use crate::settings::names::Table;
+use crate::settings::ctx::{Ctx, Spec, toast};
+use crate::settings::names::{Table, help, plain};
 use crate::settings::page::{Page, Read};
 use crate::settings::row::{Arg, Op, Row, patch_of};
 use serde_json::{Value, json};
 
 pub fn page() -> Page {
-    Page::new("inputs", "Inputs & devices", "cable").rail().tabs(&["Inputs", "HDMI", "Devices"]).reads(reads).rows(rows).summary(summary).opened(opened).answered(answered)
+    Page::new("inputs", "Inputs & channels", "cable").section("inputs").reads(reads).rows(rows).summary(summary).opened(opened).answered(answered)
 }
 
-pub fn channels() -> Page {
-    Page::new("channels", "Channels", "antenna").parent("inputs").back("Inputs & devices").reads(channel_reads).rows(channel_rows).opened(channel_opened).answered(channel_answered)
-}
+const HDMI: usize = 1;
+const LIVE: usize = 2;
+const GAMES: usize = 3;
 
 const PORTS: [&str; 4] = ["hdmi1", "hdmi2", "hdmi3", "hdmi4"];
 const CHOICES: [&str; 3] = ["auto", "always", "hidden"];
@@ -40,7 +40,10 @@ fn reads(c: &Ctx) -> Vec<Read> {
             &["simplinkEnable", "simplinkAutoPowerOn", "qmsVrr", "uhdDeepColor", "444BypassHDMI1", "444BypassHDMI2", "444BypassHDMI3", "444BypassHDMI4", "enableDolbyVisionPC", "gameMode"],
         ),
         Read::lg("general", &["noSignalScreenSaver"]),
-        Read::call("bt", "luna://com.webos.service.config/getConfigs", json!({"configNames": ["system.supportBluetoothFeatures"]})),
+        Read::lg("channel", &["autoscanChannelGroup", "analogSystemColor"]),
+        Read::lg("option", &["interactive-service", "interactive-service-hdmi", "hbbTV", "hbbTvDnt", "hbbTvDeviceId", "interactivity", "mhegGuide", "hybridCast"]),
+        Read::Get { name: "lgchannels", path: "/v1/lgchannels" },
+        atsc3_read(),
     ];
     if receiver::on(c) {
         reads.push(Read::Get { name: "receiver", path: "/v1/receiver/settings" });
@@ -49,7 +52,7 @@ fn reads(c: &Ctx) -> Vec<Read> {
 }
 
 fn opened(_: &Ctx) -> Vec<Op> {
-    vec![Op::Set("inputs.historyDone".into(), json!(false))]
+    vec![Op::Set("lgchannels.pending".into(), json!("refresh"))]
 }
 
 /// The owner's choice for an input: auto, always or hidden.
@@ -84,22 +87,33 @@ fn switch(c: &Ctx) -> Option<Switch> {
     }
 }
 
-/// The page asks the receiver again while it is open (the report goes stale after a few seconds), and keeps what the receiver last said of
-/// its inputs for a moment when it does not answer.
-fn answered(c: &Ctx, name: &str, _: &Value) -> Vec<Op> {
-    if name != "receiver" && name != "topic:receiver" {
-        return Vec::new();
+/// What the page does with an answer: the receiver is asked again while the page is open (the report goes stale after a few seconds) and
+/// what it last said of its inputs is kept for a moment when it does not answer; a change of LG Channels is read back.
+fn answered(c: &Ctx, name: &str, doc: &Value) -> Vec<Op> {
+    match name {
+        "receiver" | "topic:receiver" => {
+            let mut ops = Vec::new();
+            if let Some((live, now)) = receiver::doc(c).and_then(|d| Switch::from_doc(d).map(|s| (d, s)))
+                && Switch::from_doc(c.local.get(LAST)).as_ref() != Some(&now)
+            {
+                ops.push(Op::Set(LAST.into(), live.clone()));
+            }
+            if name == "receiver" && receiver::on(c) {
+                ops.push(Op::RefreshIn(receiver::ASK_MS));
+            }
+            ops
+        }
+        "lgchannels.apply" => {
+            let mut ops = vec![Op::Set("lgchannels.pending".into(), json!("refresh")), Op::Refresh];
+            if doc.get("ok").and_then(Value::as_bool) != Some(true) {
+                let reason = doc.pointer("/error/message").and_then(Value::as_str).unwrap_or("the TV did not answer");
+                ops.push(toast(&format!("Not changed: {reason}")));
+            }
+            ops
+        }
+        "lgchannels" if c.local.text("lgchannels.pending") == "refresh" => vec![Op::Set("lgchannels.pending".into(), Value::Null)],
+        _ => Vec::new(),
     }
-    let mut ops = Vec::new();
-    if let Some((live, now)) = receiver::doc(c).and_then(|d| Switch::from_doc(d).map(|s| (d, s)))
-        && Switch::from_doc(c.local.get(LAST)).as_ref() != Some(&now)
-    {
-        ops.push(Op::Set(LAST.into(), live.clone()));
-    }
-    if name == "receiver" && receiver::on(c) {
-        ops.push(Op::RefreshIn(receiver::ASK_MS));
-    }
-    ops
 }
 
 /// What is plugged in behind the receiver, under its port: the receiver's own video inputs (a switch to hide each from the picker,
@@ -125,29 +139,6 @@ fn receiver_children(c: &Ctx, tile: &Tile) -> Vec<Row> {
             row.tab(0).icon(&child.icon).label(&line).accent(child.active).child(n == last)
         })
         .collect()
-}
-
-/// What the TV's config says it can do over Bluetooth: the remote app's own link ("remoteapp") and the TV as a speaker ("btsoundsink").
-fn bt_feature(c: &Ctx, name: &str) -> bool {
-    c.docs.get("bt").pointer("/configs/system.supportBluetoothFeatures").and_then(Value::as_array).is_some_and(|l| l.iter().any(|v| v == name))
-}
-
-/// Delete Connection History (LG: External Devices): the services that keep a phone's, a cast's or a remote app's pairing are told to forget
-/// them, as LG's row does after its question. Two of the five calls are LG's only where the TV's config lists the feature.
-fn forget(c: &Ctx) -> Vec<Op> {
-    let act = |uri: &str| Op::Act { uri: uri.into(), payload: json!({}) };
-    let mut ops = Vec::new();
-    if bt_feature(c, "remoteapp") {
-        ops.push(act("luna://com.webos.service.asc/resetWoBLE"));
-    }
-    ops.push(act("luna://com.webos.service.miracast/deletePairedDeviceList"));
-    if bt_feature(c, "btsoundsink") {
-        ops.push(act("luna://com.webos.service.btaudiosnk/removePairedDevices"));
-    }
-    ops.push(act("luna://com.webos.service.ics/blaster/deleteIPConnectionHistory"));
-    ops.push(act("luna://com.webos.service.ftms/removeBlockedDeviceList"));
-    ops.push(Op::Set("inputs.historyDone".into(), json!(true)));
-    ops
 }
 
 fn rows(c: &Ctx) -> Vec<Row> {
@@ -204,19 +195,19 @@ fn rows(c: &Ctx) -> Vec<Row> {
         c.toggle(
             Spec::new("other.simplinkEnable")
                 .id("cec2")
-                .tab(1)
+                .tab(HDMI)
                 .icon("cable")
-                .label("HDMI-CEC (SIMPLINK)")
-                .help("Devices turn on, switch and name themselves over the cable."),
+                .label(plain("other.simplinkEnable"))
+                .help(&help("other.simplinkEnable", "Devices turn on, switch and name themselves over the cable.")),
         ),
     );
     // LG's own CEC switch and what hangs off it: the TV and the devices turning on together
     let mut sync = c.toggle(
         Spec::new("other.simplinkAutoPowerOn")
-            .tab(1)
+            .tab(HDMI)
             .icon("power")
-            .label("Auto power sync")
-            .help("The TV turns on with a device on HDMI-CEC, and the device turns on with the TV."),
+            .label(plain("other.simplinkAutoPowerOn"))
+            .help(&help("other.simplinkAutoPowerOn", "The TV turns on with a device on HDMI-CEC, and the device turns on with the TV.")),
     );
     if !c.lg.is("other.simplinkEnable", "on") && c.lg.usable("other.simplinkAutoPowerOn") {
         sync.enabled = false;
@@ -225,42 +216,42 @@ fn rows(c: &Ctx) -> Vec<Row> {
     rows.push(sync);
     rows.push(c.toggle(
         Spec::new("general.noSignalScreenSaver")
-            .tab(1)
+            .tab(HDMI)
             .icon("image")
-            .label("No signal image")
-            .help("A picture from LG instead of a plain screen while an input has no signal."),
+            .label(plain("general.noSignalScreenSaver"))
+            .help(&help("general.noSignalScreenSaver", "A picture from LG instead of a plain screen while an input has no signal.")),
     ));
     rows.push(
         c.toggle(
             Spec::new("other.qmsVrr")
-                .tab(1)
+                .tab(HDMI)
                 .icon("fast-forward")
-                .label("Quick Media Switching")
-                .help("Switches between a game and a video without a black screen. Only for the input in front."),
+                .label(plain("other.qmsVrr"))
+                .help(&help("other.qmsVrr", "Switches between a game and a video without a black screen. Only for the input in front.")),
         ),
     );
     rows.push(
         c.seg(
             Spec::new("other.uhdDeepColor")
-                .tab(1)
+                .tab(HDMI)
                 .icon("palette")
-                .label("HDMI Deep Color")
+                .label(plain("other.uhdDeepColor"))
                 .options(&["Off", "4K"])
                 .values(&["off", "4k"])
-                .help("Richer picture from a source that sends it, such as a PC or console. Only for the input in front."),
+                .help(&help("other.uhdDeepColor", "Richer picture from a source that sends it, such as a PC or console. Only for the input in front.")),
         ),
     );
     for n in 1..=4 {
-        let mut spec = Spec::new(&format!("other.444BypassHDMI{n}")).tab(1).icon("monitor").label(&format!("4:4:4 Pass Through (HDMI {n})"));
+        let mut spec = Spec::new(&format!("other.444BypassHDMI{n}")).tab(HDMI).icon("monitor").label(&format!("{} on HDMI {n}", plain("other.444BypassHDMI")));
         if n == 1 {
-            spec = spec.help("Shows a PC or console picture with no processing, so text stays sharp. Only for the input in front.");
+            spec = spec.help(&help("other.444BypassHDMI", "Shows a PC or console picture with no processing, so text stays sharp. Only for the input in front."));
         }
         rows.push(c.toggle(spec));
     }
     rows.push(
         c.toggle(
             Spec::new("other.enableDolbyVisionPC")
-                .tab(1)
+                .tab(HDMI)
                 .icon("monitor-cog")
                 .label("Dolby Vision PC")
                 .help("Lets a PC send Dolby Vision. Turn HDR on in the PC's display settings."),
@@ -268,112 +259,20 @@ fn rows(c: &Ctx) -> Vec<Row> {
     );
 
     rows.push(
-        Row::link("channels")
-            .tab(2)
-            .icon("antenna")
-            .label("Channels")
-            .help("Channel scrolling, system colour and the interactive service.")
-            .does(go("channels")),
-    );
-    rows.push(
-        Row::link("tuner")
-            .tab(2)
-            .icon("antenna")
-            .label("Live TV Tuner")
-            .help("Shares the antenna tuner with Plex, Jellyfin, VLC and other players on the home network.")
-            .value(&super::tuner::summary(c))
-            .does(go("tuner")),
-    );
-    rows.push(
-        Row::link("guidedata")
-            .tab(2)
-            .icon("tv-minimal")
-            .label("Guide data")
-            .help("Fills the Live TV guide with online listings for a zip code, from Plex, Schedules Direct or free listings.")
-            .value(&super::guide_data::summary(c))
-            .does(go("guidedata")),
-    );
-    rows.push(
-        Row::link("plex")
-            .tab(2)
-            .icon("tv-minimal-play")
-            .label("Plex")
-            .help("The TV's one sign-in to Plex, by a code scanned with a phone: Guide data's Plex listings use it.")
-            .value(&super::plex::summary(c))
-            .does(go("plex")),
-    );
-    rows.push(
-        Row::link("hadevice")
-            .tab(2)
-            .icon("radio")
-            .label("Home Assistant device")
-            .help("Lets Home Assistant use the TV as a Bluetooth proxy, and see its power, app, input, picture mode and tuner as sensors.")
-            .value(&super::ha_device::summary(c))
-            .does(go("hadevice")),
-    );
-    rows.push(Row::link("bt").tab(2).icon("gamepad-2").label("Bluetooth Devices").does(go("bthid")));
-    let done = c.local.flag("inputs.historyDone");
-    let mut history = Row::action("history", if done { "Done" } else { "Delete" })
-        .tab(2)
-        .icon("history")
-        .label("Delete Connection History")
-        .help("Makes the TV forget the phones, casts and remote apps that connected to it wirelessly.")
-        .danger();
-    history = history.does(ask(
-        "history",
-        "Delete the connection history?",
-        "All history of wireless connection of this TV is deleted.",
-        "Delete",
-        "Cancel",
-        true,
-        forget(c),
-    ));
-    rows.push(history);
-    rows.push(
         Row::link("gameopt")
-            .tab(2)
+            .tab(GAMES)
             .icon("gauge")
             .label("Game Optimizer")
             .help("VRR, ALLM, game picture and sound for each HDMI input.")
             .value(&game_optimizer::summary(c))
             .does(go("gameopt")),
     );
+    live_tv_rows(c, &mut rows);
     rows
-}
-
-// ------------------------------------------------------------------------------------------------------------------- Channels
-
-fn channel_reads(_: &Ctx) -> Vec<Read> {
-    vec![
-        Read::lg("channel", &["autoscanChannelGroup", "analogSystemColor"]),
-        Read::lg("option", &["interactive-service", "interactive-service-hdmi"]),
-        Read::Get { name: "lgchannels", path: "/v1/lgchannels" },
-        atsc3_read(),
-        inputs_read(),
-    ]
 }
 
 const SCROLLING: Table = &[("primary_channel", "Primary Channels"), ("all_channel", "All Channels")];
 const SYSTEM_COLOR: Table = &[("multi", "Multi"), ("pal-m", "PAL-M"), ("pal-n", "PAL-N"), ("ntsc", "NTSC")];
-
-fn channel_opened(_: &Ctx) -> Vec<Op> {
-    vec![Op::Set("lgchannels.pending".into(), json!("refresh"))]
-}
-
-fn channel_answered(c: &Ctx, name: &str, doc: &Value) -> Vec<Op> {
-    match name {
-        "lgchannels.apply" => {
-            let mut ops = vec![Op::Set("lgchannels.pending".into(), json!("refresh")), Op::Refresh];
-            if doc.get("ok").and_then(Value::as_bool) != Some(true) {
-                let reason = doc.pointer("/error/message").and_then(Value::as_str).unwrap_or("the TV did not answer");
-                ops.push(toast(&format!("Not changed: {reason}")));
-            }
-            ops
-        }
-        "lgchannels" if c.local.text("lgchannels.pending") == "refresh" => vec![Op::Set("lgchannels.pending".into(), Value::Null)],
-        _ => Vec::new(),
-    }
-}
 
 fn lg_channels(c: &Ctx) -> Row {
     let doc = c.docs.get("lgchannels");
@@ -388,7 +287,7 @@ fn lg_channels(c: &Ctx) -> Row {
         ""
     };
     Row::toggle("lgchannels")
-        .tab(0)
+        .tab(LIVE)
         .icon("tv")
         .label("LG Channels")
         .help("Turns LG Channels and its background preloading on or off. Antenna TV is unchanged.")
@@ -406,39 +305,70 @@ fn lg_channels(c: &Ctx) -> Row {
 }
 
 
-/// LG shows the two Interactive Service switches only on a TV with an ATSC 3.0 tuner.
-fn interactive(c: &Ctx, ds: &str, label: &str, help: &str) -> Row {
-    let mut r = c.toggle(Spec::new(ds).tab(0).icon("globe").label(label).help(help).on_off("onByUser", "offByUser"));
+/// A switch that LG's Settings writes as `onByUser` or `offByUser` and reads `on` and `onByUser` as on. Shown only where the TV's
+/// description of the key lists it, which is where the broadcast country has the service.
+fn by_user(c: &Ctx, ds: &str, icon: &str, label: &str, help: &str, extra: bool) -> Row {
+    let mut r = c.toggle(Spec::new(ds).tab(LIVE).icon(icon).label(label).help(help).on_off("onByUser", "offByUser"));
     r.on = matches!(c.lg.opt_text(ds).as_deref(), Some("on" | "onByUser"));
-    r.visible = atsc3(c) && c.lg.shown(ds);
+    r.visible = extra && c.lg.shown(ds);
     r
 }
 
-fn channel_rows(c: &Ctx) -> Vec<Row> {
+/// The plugin pages' summaries say "Off" or "Not available" when the plugin is not running; its row on this tab shows only while it is.
+fn plugin_on(summary: &str) -> bool {
+    !matches!(summary, "Off" | "Not available")
+}
+
+fn live_tv_rows(c: &Ctx, rows: &mut Vec<Row>) {
     let live = c.topics.channel("foreground").and_then(|f| f.get("app")).and_then(Value::as_str) == Some("com.webos.app.livetv");
     let mut colour = c.choice(
-        Spec::new("channel.analogSystemColor").tab(0).icon("palette").label("System Color").names(SYSTEM_COLOR).help("The colour system of an analog channel."),
+        Spec::new("channel.analogSystemColor").tab(LIVE).icon("palette").label("System Color").names(SYSTEM_COLOR).help("The colour system of an analog channel."),
     );
     colour.enabled = live && c.lg.usable("channel.analogSystemColor");
     colour.detail = if live { String::new() } else { "Live TV only".into() };
-    vec![
-        lg_channels(c),
+    rows.push(lg_channels(c));
+    rows.push(
         c.choice(
             Spec::new("channel.autoscanChannelGroup")
-                .tab(0)
+                .tab(LIVE)
                 .icon("list-checks")
                 .label("Channel Scrolling Options")
                 .names(SCROLLING)
                 .help("Which channels the channel keys step through."),
         ),
-        colour,
-        interactive(c, "option.interactive-service", "Interactive Service", "Content suggestions and ads that follow what Live TV is showing."),
-        interactive(c, "option.interactive-service-hdmi", "Interactive Service (HDMI)", "The same for a broadcast signal on an HDMI input."),
-        lg_launch("autotuning", "Auto Tuning", "", "com.webos.app.channelsetting").tab(0).help("Searches for channels, in LG's channel setup. The channel list is replaced."),
-        lg_launch("channeltuning", "Channel Tuning & Settings", "channel", "")
-            .tab(0)
-            .help("Auto and manual tuning, the channel list and locks, in LG's channel screen."),
-    ]
+    );
+    rows.push(colour);
+    let nextgen = atsc3(c);
+    rows.push(by_user(c, "option.interactive-service", "globe", "Interactive Service", "Content suggestions and ads that follow what Live TV is showing.", nextgen));
+    rows.push(by_user(c, "option.interactive-service-hdmi", "globe", "Interactive Service (HDMI)", "The same for a broadcast signal on an HDMI input.", nextgen));
+    rows.push(by_user(c, "option.hbbTV", "globe", "HbbTV auto start", "Opens the broadcaster's interactive page with a programme that offers one.", true));
+    rows.push(c.toggle(Spec::new("option.hbbTvDnt").tab(LIVE).icon("shield").label("HbbTV: do not track").help("Asks HbbTV services not to track what is watched.").lg_shown()));
+    rows.push(by_user(c, "option.hbbTvDeviceId", "shield", "HbbTV distinctive ID", "Lets HbbTV services recognise this TV from one visit to the next.", true));
+    rows.push(c.toggle(Spec::new("option.interactivity").tab(LIVE).icon("globe").label("Interactivity (DTVi)").help("The interactive services of a digital broadcast.").lg_shown()));
+    rows.push(c.toggle(Spec::new("option.mhegGuide").tab(LIVE).icon("tv-minimal").label("MHEG guide").help("The programme guide the broadcaster sends.").lg_shown()));
+    rows.push(c.toggle(Spec::new("option.hybridCast").tab(LIVE).icon("globe").label("Hybridcast").help("Japan's interactive broadcast services.").lg_shown()));
+    let tuner = super::tuner::summary(c);
+    rows.push(
+        Row::link("tuner")
+            .tab(LIVE)
+            .icon("antenna")
+            .label("Live TV Tuner")
+            .help("Shares the antenna tuner with Plex, Jellyfin, VLC and other players on the home network.")
+            .value(&tuner)
+            .visible(plugin_on(&tuner))
+            .does(go("tuner")),
+    );
+    let guide = super::guide_data::summary(c);
+    rows.push(
+        Row::link("guidedata")
+            .tab(LIVE)
+            .icon("tv-minimal")
+            .label("Guide data")
+            .help("Fills the Live TV guide with online listings for a zip code, from Plex, Schedules Direct or free listings.")
+            .value(&guide)
+            .visible(plugin_on(&guide))
+            .does(go("guidedata")),
+    );
 }
 
 #[cfg(test)]
@@ -525,9 +455,9 @@ mod tests {
         let mut w = World::new(lg_with(&[("other", json!({"settings": {"simplinkEnable": "off", "simplinkAutoPowerOn": "on"}})), ("general", json!({"settings": {"noSignalScreenSaver": "off"}}))], &[]));
         let r = rows(&w.ctx());
         let sync = by_id(&r, "other.simplinkAutoPowerOn");
-        assert_eq!((sync.tab, sync.label.as_str(), sync.on, sync.enabled, sync.detail.as_str()), (1, "Auto power sync", true, false, "Turn HDMI-CEC on"));
+        assert_eq!((sync.tab, sync.label.as_str(), sync.on, sync.enabled, sync.detail.as_str()), (1, "Switch on with the device", true, false, "Turn HDMI-CEC on"));
         let image = by_id(&r, "general.noSignalScreenSaver");
-        assert_eq!((image.tab, image.label.as_str(), image.on, image.enabled), (1, "No signal image", false, true));
+        assert_eq!((image.tab, image.label.as_str(), image.on, image.enabled), (1, "When there is no signal", false, true));
         assert!(matches!(&(image.act.as_ref().unwrap())(Arg::Toggle(true))[..], [Op::Lg { ds, value, .. }] if ds == "general.noSignalScreenSaver" && value == "on"));
         // CEC on: the sync is the owner's to change, and writes LG's key
         w.lg = lg_with(&[("other", json!({"settings": {"simplinkEnable": "on", "simplinkAutoPowerOn": "on"}}))], &[]);
@@ -542,31 +472,12 @@ mod tests {
     }
 
     #[test]
-    fn forgetting_the_history_asks_and_tells_the_services_the_tv_has() {
-        let mut w = world();
+    fn the_games_tab_opens_the_game_optimizer() {
+        let w = world();
         let r = rows(&w.ctx());
-        let ops = (by_id(&r, "history").act.as_ref().unwrap())(Arg::Press);
-        let [Op::Ask(a)] = &ops[..] else { panic!("{ops:?}") };
-        assert!(a.answers[1].danger);
-        let uris = |ops: &[Op]| {
-            ops.iter().filter_map(|o| if let Op::Act { uri, .. } = o { Some(uri.rsplit('/').next().unwrap().to_string()) } else { None }).collect::<Vec<_>>()
-        };
-        assert_eq!(uris(&a.answers[1].then), ["deletePairedDeviceList", "deleteIPConnectionHistory", "removeBlockedDeviceList"]);
-        w.docs.set("bt", json!({"configs": {"system.supportBluetoothFeatures": ["remoteapp", "btsoundsink"]}}));
-        let r = rows(&w.ctx());
-        let ops = (by_id(&r, "history").act.as_ref().unwrap())(Arg::Press);
-        let [Op::Ask(a)] = &ops[..] else { panic!() };
-        assert_eq!(
-            uris(&a.answers[1].then),
-            ["resetWoBLE", "deletePairedDeviceList", "removePairedDevices", "deleteIPConnectionHistory", "removeBlockedDeviceList"]
-        );
-        assert!(matches!(a.answers[1].then.last(), Some(Op::Set(k, v)) if k == "inputs.historyDone" && v == &json!(true)));
-        w.local.set("inputs.historyDone", json!(true));
-        assert_eq!(by_id(&rows(&w.ctx()), "history").button, "Done");
+        assert_eq!(by_id(&r, "gameopt").tab, GAMES);
         let game = (by_id(&r, "gameopt").act.as_ref().unwrap())(Arg::Press);
         assert!(matches!(&game[..], [Op::Open { page, .. }] if page == "gameopt"));
-        let to_bt = (by_id(&r, "bt").act.as_ref().unwrap())(Arg::Press);
-        assert!(matches!(&to_bt[..], [Op::Open { page, .. }] if page == "bthid"));
     }
 
     #[test]
@@ -580,37 +491,38 @@ mod tests {
         w.local.set("lgchannels.pending", json!("apply"));
         let row = lg_channels(&w.ctx());
         assert!(!row.enabled && row.on && row.detail == "Changing…");
-        let ops = channel_answered(&w.ctx(), "lgchannels.apply", &json!({"ok": false, "error": {"message": "failed"}}));
+        let ops = answered(&w.ctx(), "lgchannels.apply", &json!({"ok": false, "error": {"message": "failed"}}));
         assert!(matches!(&ops[..], [Op::Set(key, value), Op::Refresh, _] if key == "lgchannels.pending" && value == "refresh"));
-        assert!(matches!(&channel_opened(&w.ctx())[..], [Op::Set(key, value)] if key == "lgchannels.pending" && value == "refresh"));
+        assert!(matches!(&opened(&w.ctx())[..], [Op::Set(key, value)] if key == "lgchannels.pending" && value == "refresh"));
         w.local.set("lgchannels.pending", json!("refresh"));
         assert!(!lg_channels(&w.ctx()).enabled);
-        assert!(matches!(&channel_answered(&w.ctx(), "lgchannels", &json!({}))[..], [Op::Set(key, value)] if key == "lgchannels.pending" && value.is_null()));
+        assert!(matches!(&answered(&w.ctx(), "lgchannels", &json!({}))[..], [Op::Set(key, value)] if key == "lgchannels.pending" && value.is_null()));
         w.local.set("lgchannels.pending", Value::Null);
         w.docs.set("lgchannels", json!({"ok": true, "enabled": false, "state": "partial", "reason": "Background service still running"}));
         let row = lg_channels(&w.ctx());
         assert!(!row.on && row.detail == "Background service still running");
     }
 
-
     #[test]
-    fn channels_wait_for_live_tv_and_the_tuner() {
+    fn the_live_tv_tab_waits_for_live_tv_and_the_broadcast_country() {
         let mut w = World::new(lg_with(
             &[
                 ("channel", json!({"settings": {"autoscanChannelGroup": "all_channel", "analogSystemColor": "ntsc"}})),
-                ("option", json!({"settings": {"interactive-service": "onByUser", "interactive-service-hdmi": "offByUser"}})),
+                ("option", json!({"settings": {"interactive-service": "onByUser", "interactive-service-hdmi": "offByUser", "hbbTV": "offByUser", "hbbTvDnt": "on"}})),
             ],
             &[],
         ));
         w.topics.set_channel("foreground", json!({"app": "com.webos.app.hdmi1"}));
-        let r = channel_rows(&w.ctx());
+        let r = rows(&w.ctx());
         assert_eq!(by_id(&r, "channel.autoscanChannelGroup").value, "All Channels");
         assert!(!by_id(&r, "channel.analogSystemColor").enabled && by_id(&r, "channel.analogSystemColor").detail == "Live TV only");
         assert_eq!(by_id(&r, "channel.analogSystemColor").value, "NTSC");
         assert!(!by_id(&r, "option.interactive-service").visible, "no ATSC 3.0 tuner");
+        assert!(r.iter().filter(|x| x.tab == LIVE).all(|x| !x.id.starts_with("auto") && !x.id.starts_with("channeltun")), "tuning is not a hand-off to LG");
+        assert!(!by_id(&r, "tuner").visible && !by_id(&r, "guidedata").visible, "the plugins are not running");
         w.docs.set("atsc3", json!({"configs": {"system.supportATSC3tuner": true}}));
         w.topics.set_channel("foreground", json!({"app": "com.webos.app.livetv"}));
-        let r = channel_rows(&w.ctx());
+        let r = rows(&w.ctx());
         assert!(by_id(&r, "channel.analogSystemColor").enabled);
         assert!(by_id(&r, "option.interactive-service").visible && by_id(&r, "option.interactive-service").on, "onByUser reads as on");
         assert!(!by_id(&r, "option.interactive-service-hdmi").on);
@@ -618,11 +530,18 @@ mod tests {
         assert!(matches!(&ops[..], [Op::Lg { value, .. }] if value == "onByUser"));
         let ops = (by_id(&r, "option.interactive-service").act.as_ref().unwrap())(Arg::Toggle(false));
         assert!(matches!(&ops[..], [Op::Lg { value, .. }] if value == "offByUser"));
-        let auto = (by_id(&r, "autotuning").act.as_ref().unwrap())(Arg::Press);
-        assert!(matches!(&auto[..], [Op::Launch { app, params }] if app == "com.webos.app.channelsetting" && params == &json!({})), "LG's own channel setup, as its menu opens it");
-        assert_eq!(by_id(&r, "autotuning").label, "Auto Tuning");
-        let tune = (by_id(&r, "channeltuning").act.as_ref().unwrap())(Arg::Press);
-        assert!(matches!(&tune[..], [Op::Launch { params, .. }] if params["target"] == "channel"));
+        assert!(!by_id(&r, "option.hbbTV").on && by_id(&r, "option.hbbTvDnt").on);
+        let ops = (by_id(&r, "option.hbbTV").act.as_ref().unwrap())(Arg::Toggle(true));
+        assert!(matches!(&ops[..], [Op::Lg { ds, value, .. }] if ds == "option.hbbTV" && value == "onByUser"));
+        let ops = (by_id(&r, "option.hbbTvDnt").act.as_ref().unwrap())(Arg::Toggle(false));
+        assert!(matches!(&ops[..], [Op::Lg { ds, value, .. }] if ds == "option.hbbTvDnt" && value == "off"));
+    }
+
+    #[test]
+    fn the_tabs_are_the_sections() {
+        for (n, name) in [(HDMI, "HDMI"), (LIVE, "Live TV"), (GAMES, "Games")] {
+            assert_eq!(crate::settings::pages::sections::tab("inputs", name), n);
+        }
     }
 
     fn receiver_doc(reachable: bool) -> Value {
