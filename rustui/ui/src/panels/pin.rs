@@ -3,6 +3,8 @@
 //! `429 pin_locked` shows the wait (`retryAfterS`). A pure model: the quick panel's strip asks it in place, and "Who's watching?"
 //! asks it over the picker. The words are state, never an instruction: the name of whose PIN it is and, under it, what happened.
 //!
+//! The same pad asks the owner's PIN for a locked app or input (`Pin::lock`): the fourth digit then asks `POST /v1/profiles/locks/check`.
+//!
 //! The pad's cells in reading order: 1 2 3 / 4 5 6 / 7 8 9 / delete 0 cancel.
 
 use super::K;
@@ -65,10 +67,19 @@ pub struct View {
     pub locked: bool,
 }
 
+/// What the PIN is for.
+#[derive(Clone, Debug, PartialEq)]
+enum Purpose {
+    Switch,
+    /// A locked app or input (`kind` is "app" or "input") that opens once the owner's PIN is right.
+    Lock { kind: String, target: String },
+}
+
 #[derive(Clone, Debug)]
 pub struct Pin {
     pub id: String,
     pub name: String,
+    purpose: Purpose,
     tag: u64,
     digits: String,
     wrong: bool,
@@ -83,7 +94,20 @@ pub struct Pin {
 impl Pin {
     /// A pad for profile `id` (shown as `name`), whose switch request comes back with `tag`.
     pub fn new(id: &str, name: &str, tag: u64) -> Self {
-        Self { id: id.to_string(), name: name.to_string(), tag, digits: String::new(), wrong: false, tries_left: None, failed: false, locked_until: None, pending: false, focus: 4, shake: 0 }
+        Self { id: id.to_string(), name: name.to_string(), purpose: Purpose::Switch, tag, digits: String::new(), wrong: false, tries_left: None, failed: false, locked_until: None, pending: false, focus: 4, shake: 0 }
+    }
+
+    /// A pad for the owner (`id`, shown as `name`) to open locked `target`, an app or an input.
+    pub fn lock(kind: &str, target: &str, id: &str, name: &str, tag: u64) -> Self {
+        Self { purpose: Purpose::Lock { kind: kind.to_string(), target: target.to_string() }, ..Self::new(id, name, tag) }
+    }
+
+    /// The kind and id of what the pad opens, when it is for a lock.
+    pub fn locks(&self) -> Option<(&str, &str)> {
+        match &self.purpose {
+            Purpose::Lock { kind, target } => Some((kind, target)),
+            Purpose::Switch => None,
+        }
     }
 
     pub fn tag(&self) -> u64 {
@@ -111,7 +135,7 @@ impl Pin {
         let note = if let Some(s) = wait {
             format!("Try again in {s} s")
         } else if self.failed {
-            "Could not switch".to_string()
+            if self.locks().is_some() { "Could not check" } else { "Could not switch" }.to_string()
         } else if self.wrong {
             match self.tries_left {
                 Some(1) => "Wrong PIN, 1 try left".to_string(),
@@ -133,8 +157,11 @@ impl Pin {
         self.digits.push(char::from(b'0' + d));
         if self.digits.len() == LENGTH {
             self.pending = true;
-            let body = json!({"id": self.id, "pin": self.digits});
-            return Step::Submit(vec![Effect::Request { tag: self.tag, method: "POST".into(), path: "/v1/profiles/switch".into(), body: Some(body) }]);
+            let (path, body) = match &self.purpose {
+                Purpose::Switch => ("/v1/profiles/switch", json!({"id": self.id, "pin": self.digits})),
+                Purpose::Lock { kind, target } => ("/v1/profiles/locks/check", json!({"kind": kind, "id": target, "pin": self.digits})),
+            };
+            return Step::Submit(vec![Effect::Request { tag: self.tag, method: "POST".into(), path: path.into(), body: Some(body) }]);
         }
         Step::None
     }
@@ -253,6 +280,14 @@ mod tests {
         assert!(p.pending());
         assert_eq!(p.key(K::Digit(5), 0), Step::None, "nothing is typed while the answer is awaited");
         assert_eq!(p.filled(), 4);
+    }
+
+    #[test]
+    fn a_pad_for_a_lock_asks_the_check_with_what_it_opens() {
+        let mut p = Pin::lock("app", "netflix", "nitin", "Nitin", 9);
+        assert_eq!(p.locks(), Some(("app", "netflix")));
+        let Step::Submit(e) = type_all(&mut p, &[2, 4, 6, 8], 0) else { panic!("the fourth submits") };
+        assert_eq!(e, vec![Effect::Request { tag: 9, method: "POST".into(), path: "/v1/profiles/locks/check".into(), body: Some(json!({"kind": "app", "id": "netflix", "pin": "2468"})) }]);
     }
 
     #[test]

@@ -239,6 +239,8 @@ pub struct Shell {
     voice_up: bool,
     /// The system layer's kinds that sit over everything: the alerts, the cards, the pop-up, the capture mark, the saver.
     sys: Layer,
+    /// The owner's locks: launches wait here for the helper's check or the PIN.
+    gate: crate::lock_gate::Gate,
     home: Home,
     /// Wallpaper waits for Home to come to the foreground before taking its keys.
     wallpaper_waiting: bool,
@@ -369,6 +371,7 @@ impl Shell {
             voice_surface: VoiceSurface::new(system_z + crate::kit::z::SYSTEM + 100),
             voice_up: false,
             sys: Layer::new(system_z + crate::kit::z::SYSTEM, theme, layout),
+            gate: crate::lock_gate::Gate::default(),
             // Settings reads the layout as Home has merged and tidied it
             settings: SettingsHost::new(system_z, theme, &home.layout),
             lab: crate::lab::host::LabHost::new(system_z + crate::kit::z::LAB),
@@ -508,7 +511,51 @@ impl Shell {
         true
     }
 
+    /// Every effect of every screen passes here; a launch of a locked app or input is held for the owner's lock first (`lock_gate`).
     fn carry(&mut self, effect: Effect, now: u64, acts: &mut Vec<Act>) {
+        match self.gate.screen(effect) {
+            crate::lock_gate::Screened::Pass(effect) | crate::lock_gate::Screened::Ask(effect) => self.carry_now(effect, now, acts),
+        }
+    }
+
+    /// The helper's answer to the lock check of the held launch: it goes, or the owner's PIN is asked, or it is dropped (the helper could not
+    /// say: a lock that cannot be checked is kept).
+    fn lock_checked(&mut self, status: u16, body: &Value, now: u64, acts: &mut Vec<Act>) {
+        if (200..300).contains(&status) {
+            self.lock_released(now, acts);
+            return;
+        }
+        if status == 403
+            && body.pointer("/error/code").and_then(Value::as_str) == Some("pin_required")
+            && let Some(held) = self.gate.held()
+        {
+            let mut out = Vec::new();
+            if self.panels.ask_lock(held.kind, &held.id, &self.kinds, now, &mut out) {
+                for e in out {
+                    self.carry(e, now, acts);
+                }
+                return;
+            }
+        }
+        self.lock_dropped(acts);
+    }
+
+    fn lock_released(&mut self, now: u64, acts: &mut Vec<Act>) {
+        if let Some(held) = self.gate.take() {
+            self.carry_now(held.effect, now, acts);
+        }
+    }
+
+    /// The launch is not made: the launch screen Home started for it goes.
+    fn lock_dropped(&mut self, acts: &mut Vec<Act>) {
+        if let Some(held) = self.gate.take() {
+            acts.push(Act::Log(format!("locks: {} {} not opened", held.kind, held.id)));
+            self.sys.cancel_launch();
+            self.redraw = true;
+        }
+    }
+
+    fn carry_now(&mut self, effect: Effect, now: u64, acts: &mut Vec<Act>) {
         match effect {
             Effect::Luna { tag, uri, payload, subscribe } => acts.push(Act::Channel(Outbound {
                 method: "POST",
@@ -857,6 +904,11 @@ impl Shell {
     /// What the panels tell the rest of the shell goes to every model as a topic; "All settings" opens Settings at its page.
     fn panel_events(&mut self, now: u64, acts: &mut Vec<Act>) {
         for (topic, data) in self.panels.take_events() {
+            match topic.as_str() {
+                crate::panels::quick::LOCK_OPENED => self.lock_released(now, acts),
+                crate::panels::quick::LOCK_CANCELLED => self.lock_dropped(acts),
+                _ => {}
+            }
             if topic == "settings.open" {
                 let page = data.get("page").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_string);
                 acts.extend(self.open_settings(page.as_deref(), now));
@@ -1082,10 +1134,19 @@ impl Shell {
                 }
                 Event::State(topics) => {
                     for (topic, data) in topics {
+                        if topic == "profiles" {
+                            self.gate.set(data.get("locks"));
+                        }
                         self.feed(&Input::Helper { topic: topic.clone(), data: data.clone() }, now, &mut acts);
                     }
                 }
-                Event::Topic { topic, data } => self.feed(&Input::Helper { topic: topic.clone(), data: data.clone() }, now, &mut acts),
+                Event::Topic { topic, data } => {
+                    if topic == "profiles" {
+                        self.gate.set(data.get("locks"));
+                    }
+                    self.feed(&Input::Helper { topic: topic.clone(), data: data.clone() }, now, &mut acts);
+                }
+                Event::Answer { tag, status, body } if *tag == crate::panels::env::tags::LOCK_CHECK => self.lock_checked(*status, body, now, &mut acts),
                 // an answer goes to every model, each of which takes the tags it asked with and lets the rest go by
                 Event::Answer { tag, status, body } => self.feed(&Input::Fetched { tag: *tag, status: *status, data: body.clone() }, now, &mut acts),
                 Event::Bytes { tag, status, body } => self.feed(&Input::Bytes { tag: *tag, status: *status, bytes: body.clone() }, now, &mut acts),
@@ -2119,13 +2180,10 @@ impl Shell {
                         self.carry(e, now, acts);
                     }
                 }
-                ShellRequest::Launch { app, params } => acts.push(Act::Channel(Outbound {
-                    method: "POST",
-                    path: "/v1/luna".into(),
-                    body: Some(json!({"tag": crate::settings::src::TAG_END, "uri": "luna://com.webos.applicationManager/launch", "payload": {"id": app, "params": params}, "subscribe": false})),
-                    tag: None,
-                    beside: false,
-                })),
+                ShellRequest::Launch { app, params } => {
+                    let effect = Effect::Luna { tag: crate::settings::src::TAG_END, uri: "luna://com.webos.applicationManager/launch".into(), payload: json!({"id": app, "params": params}), subscribe: false };
+                    self.carry(effect, now, acts);
+                }
                 ShellRequest::Layout { item } => {
                     if self.kinds.layout {
                         self.start_layout(item.as_deref());
@@ -3144,6 +3202,72 @@ mod tests {
 
     fn helper_answer(shell: &mut Shell, tag: u64, body: Value, at: u64) -> Vec<Act> {
         shell.helper(&Event::Answer { tag, status: 200, body }, at)
+    }
+
+    /// A shell whose owner has locked Netflix, with the app launched the way Home's dock, the library and the search do.
+    fn locked_shell() -> (ui::testing::Harness, Shell, Vec<Act>) {
+        let (h, mut shell) = home_shell("home,quick");
+        shell.helper(&Event::Up(true), 1_050);
+        let mut topic = profiles_topic();
+        topic["locks"] = json!({"maxAge": null, "apps": ["netflix"], "inputs": []});
+        shell.helper(&Event::Topic { topic: "profiles".into(), data: topic }, 1_100);
+        let launch = Effect::Luna { tag: crate::home::model::LAUNCH_TAG, uri: "luna://com.webos.applicationManager/launch".into(), payload: json!({"id": "netflix"}), subscribe: false };
+        let mut acts = Vec::new();
+        shell.carry(launch, 2_000, &mut acts);
+        (h, shell, acts)
+    }
+
+    fn launched(acts: &[Act]) -> usize {
+        luna_calls(acts, "/launch").len()
+    }
+
+    fn answer_lock(shell: &mut Shell, tag: u64, status: u16, body: Value, at: u64) -> Vec<Act> {
+        shell.helper(&Event::Answer { tag, status, body }, at)
+    }
+
+    #[test]
+    fn a_locked_app_opens_only_after_the_owners_pin_and_an_unlocked_one_opens_at_once() {
+        let (_h, mut shell, acts) = locked_shell();
+        assert_eq!((launched(&acts), helper_calls(&acts, "/v1/profiles/locks/check")), (0, 1), "held while the helper is asked");
+        let tag = crate::panels::env::tags::LOCK_CHECK;
+        let acts = answer_lock(&mut shell, tag, 403, json!({"error": {"code": "pin_required"}}), 2_050);
+        assert_eq!(launched(&acts), 0, "the PIN pad is asked, nothing opens");
+        let mut acts = Vec::new();
+        for (i, d) in ["1", "2", "3", "4"].into_iter().enumerate() {
+            acts.extend(key(&mut shell, d, 2_200 + 100 * i as u64));
+        }
+        assert_eq!(helper_calls(&acts, "/v1/profiles/locks/check"), 1, "the fourth digit asks the check with the PIN");
+        let wrong = answer_lock(&mut shell, crate::panels::env::tags::LOCK_PIN, 403, json!({"error": {"code": "wrong_pin", "triesLeft": 4}}), 2_700);
+        assert_eq!(launched(&wrong), 0, "a wrong PIN opens nothing");
+        for (i, d) in ["1", "2", "3", "4"].into_iter().enumerate() {
+            key(&mut shell, d, 2_800 + 100 * i as u64);
+        }
+        let right = answer_lock(&mut shell, crate::panels::env::tags::LOCK_PIN, 200, json!({"allowed": true}), 3_300);
+        assert_eq!(launched(&right), 1, "the right PIN lets the held launch go");
+        assert_eq!(luna_calls(&right, "/launch")[0]["payload"]["id"], "netflix");
+
+        let other = Effect::Luna { tag: 1, uri: "luna://com.webos.applicationManager/launch".into(), payload: json!({"id": "plex"}), subscribe: false };
+        let mut acts = Vec::new();
+        shell.carry(other, 3_400, &mut acts);
+        assert_eq!(helper_calls(&acts, "/v1/profiles/locks/check"), 1, "while locks exist the helper decides what they cover");
+        let acts = answer_lock(&mut shell, crate::panels::env::tags::LOCK_CHECK, 200, json!({"allowed": true}), 3_450);
+        assert_eq!(launched(&acts), 1, "an app the locks do not cover opens without a PIN");
+    }
+
+    #[test]
+    fn backing_out_of_the_pin_and_a_check_that_fails_open_nothing() {
+        let (_h, mut shell, _) = locked_shell();
+        answer_lock(&mut shell, crate::panels::env::tags::LOCK_CHECK, 403, json!({"error": {"code": "pin_required"}}), 2_050);
+        let acts = key(&mut shell, "back", 2_300);
+        assert_eq!(launched(&acts), 0);
+        let acts = shell.tick(2_900);
+        assert_eq!(launched(&acts), 0, "the pad has gone and the held launch with it");
+        assert!(shell.gate.held().is_none());
+
+        let (_h, mut shell, _) = locked_shell();
+        let acts = answer_lock(&mut shell, crate::panels::env::tags::LOCK_CHECK, 500, json!({}), 2_050);
+        assert_eq!(launched(&acts), 0, "a lock that cannot be checked is kept");
+        assert!(shell.gate.held().is_none());
     }
 
     fn helper_calls(acts: &[Act], path: &str) -> usize {

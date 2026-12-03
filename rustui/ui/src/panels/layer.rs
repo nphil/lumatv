@@ -489,6 +489,21 @@ impl Panels {
         self.redraw = true;
     }
 
+    /// A locked app or input (`kind` "app" or "input") is wanted: the quick panel opens on the owner's PIN pad, and the shell is told by
+    /// `lock.opened` or `lock.cancelled` (see [`Panels::take_events`]). False when this process has no quick panel or the switcher is up.
+    pub fn ask_lock(&mut self, kind: &str, target: &str, kinds: &Kinds, now: u64, out: &mut Vec<Effect>) -> bool {
+        if !kinds.quick || self.switcher_life.presented() {
+            return false;
+        }
+        if !self.life(Which::Quick).presented() {
+            self.show(Which::Quick, false, kinds, now, out);
+        }
+        self.quick.ask_lock(kind, target, &self.env);
+        self.idle_due = Some(now + IDLE_MS);
+        self.redraw = true;
+        true
+    }
+
     /// A screen of the shell asks for text (a Wi-Fi password, a name): the entry sheet opens over whatever panel was up. What is typed (or that
     /// the person backed out) is handed back once by [`Panels::take_typed`]. Returns whether the sheet opened: not without its kind, not over
     /// the switcher.

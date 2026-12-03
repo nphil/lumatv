@@ -265,6 +265,12 @@ impl Layer {
         out
     }
 
+    /// A launch that was held back and refused: the launch screen goes.
+    pub fn cancel_launch(&mut self) {
+        self.extras.cancel_launch();
+        self.redraw = true;
+    }
+
     /// A question of the system layer that is not Home's (an alert, the AI access prompt) is up: the extras of Home are not to be opened by any key
     /// while it is (the QML's `!aiPrompt.up`), and nothing the extras draw may answer it.
     pub fn questions_up(&self, kinds: &Kinds) -> bool {

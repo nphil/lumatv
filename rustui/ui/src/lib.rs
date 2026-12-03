@@ -14,6 +14,7 @@ pub mod home;
 pub mod host;
 pub mod kit;
 pub mod lab;
+pub mod lock_gate;
 pub mod panels;
 pub mod schedule;
 pub mod settings;

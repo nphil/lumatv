@@ -27,6 +27,10 @@ pub mod tags {
     pub const PLUGIN: u64 = 0x5100_0009;
     pub const CLOSE_PIN: u64 = 0x5100_000A;
     pub const DND: u64 = 0x5100_000C;
+    /// The owner's PIN for a locked app or input.
+    pub const LOCK_PIN: u64 = 0x5100_000D;
+    /// The shell's question whether a launch or an input switch is locked.
+    pub const LOCK_CHECK: u64 = 0x5100_000E;
 }
 
 /// What the compositor says is in front.

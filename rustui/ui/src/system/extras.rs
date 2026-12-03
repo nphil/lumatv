@@ -573,6 +573,10 @@ impl Extras {
         self.home_front && (self.voice.ready() || self.voice.busy)
     }
 
+    pub fn cancel_launch(&mut self) {
+        self.splash.done();
+    }
+
     /// Home has told something.
     pub fn note(&mut self, note: Note, now: u64) -> Vec<Effect> {
         let mut out = Vec::new();

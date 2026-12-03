@@ -18,6 +18,10 @@ use super::hold::Hold;
 use super::hub;
 use super::life::Life;
 use super::pin::{self, Pin, Verdict};
+
+/// What the panel tells the shell of a lock's pad: the owner's PIN was right, or the pad went away unanswered.
+pub const LOCK_OPENED: &str = "lock.opened";
+pub const LOCK_CANCELLED: &str = "lock.cancelled";
 use super::{Ask, K, Out};
 use crate::kit::focus::Id;
 use crate::kit::hint::{Action, Hint, Key};
@@ -388,7 +392,10 @@ impl Quick {
     pub fn close(&mut self, env: &mut Env, now: u64) -> Out {
         let mut out = self.end_edit();
         self.popup = None;
-        self.pin = None;
+        // a lock's pad that goes unanswered (Back, the idle close, an app coming forward) lets the held launch go
+        if self.pin.take().is_some_and(|p| p.locks().is_some()) {
+            out.events.push((LOCK_CANCELLED.into(), json!({})));
+        }
         self.read_due = None;
         self.clock_due = None;
         self.info_due = None;
@@ -750,13 +757,26 @@ impl Quick {
         Out::effects(vec![Effect::Request { tag: tags::PROFILE_SWITCH, method: "POST".into(), path: "/v1/profiles/switch".into(), body: Some(json!({"id": p.id})) }])
     }
 
+    /// The owner's PIN for a locked app or input, asked in place of the list; the panel closes with the answer.
+    pub fn ask_lock(&mut self, kind: &str, target: &str, env: &Env) {
+        let owner = people(env).and_then(|l| l.into_iter().find(|p| p.owner));
+        let (id, name) = owner.map_or_else(|| (String::new(), "Owner".to_string()), |p| (p.id, p.name));
+        self.pin = Some(Pin::lock(kind, target, &id, &name, tags::LOCK_PIN));
+    }
+
+    /// Back on a pad: a profile's returns to the panel, a lock's closes it (and says nothing opened).
+    fn leave_pad(&mut self) -> Out {
+        if self.pin.as_ref().is_some_and(|p| p.locks().is_some()) {
+            return Out::close();
+        }
+        self.pin = None;
+        Out::default()
+    }
+
     fn pad_key(&mut self, k: K, now: u64) -> Out {
         let Some(pin) = self.pin.as_mut() else { return Out::default() };
         match pin.key(k, now) {
-            pin::Step::Cancel => {
-                self.pin = None;
-                Out::default()
-            }
+            pin::Step::Cancel => self.leave_pad(),
             pin::Step::Submit(effects) => Out::effects(effects),
             pin::Step::None => Out::default(),
         }
@@ -927,10 +947,7 @@ impl Quick {
         if let Some(pin) = self.pin.as_mut() {
             return match t {
                 Target::Pad(i) => match pin.click(i, now) {
-                    pin::Step::Cancel => {
-                        self.pin = None;
-                        Out::default()
-                    }
+                    pin::Step::Cancel => self.leave_pad(),
                     pin::Step::Submit(e) => Out::effects(e),
                     pin::Step::None => Out::default(),
                 },
@@ -1099,6 +1116,16 @@ impl Quick {
         let Input::Fetched { tag, status, data } = input else { return Out::default() };
         match *tag {
             t if t == tags::CAPTURE_POST => Out::effects(vec![Effect::Fetch { tag: tags::CAPTURE_READ, path: "/v1/capture".into() }]),
+            t if t == tags::LOCK_PIN => {
+                let Some(pin) = self.pin.as_mut() else { return Out::default() };
+                if pin.answer(*status, data, now) != Verdict::Done {
+                    return Out::default();
+                }
+                self.pin = None;
+                let mut out = Out::close();
+                out.events.push((LOCK_OPENED.into(), json!({})));
+                out
+            }
             t if t == tags::PROFILE_SWITCH => {
                 if let Some(pin) = self.pin.as_mut() {
                     return match pin.answer(*status, data, now) {

@@ -145,7 +145,7 @@ fn apps_rows(c: &Ctx) -> Vec<Row> {
 }
 
 fn inputs_rows(c: &Ctx) -> Vec<Row> {
-    let things: Vec<(String, String)> = inputs(c).list().iter().map(|e| (e.id.clone(), if e.label.is_empty() { e.name.clone() } else { e.label.clone() })).collect();
+    let things: Vec<(String, String)> = inputs(c).list().iter().map(|e| (e.app_id.clone(), if e.label.is_empty() { e.name.clone() } else { e.label.clone() })).collect();
     list_rows(c, "inputs", things, "The TV has not listed its inputs yet.")
 }
 
