@@ -58,6 +58,8 @@ pub const CONFIRM_REGION: Region = Region(31);
 pub const CONFIRM_ANSWERS: [(&str, bool); 2] = [("Keep it", false), ("Uninstall", true)];
 pub const CONFIRM_BODY: &str = "The app and its data on this TV are removed. It can be installed again from where it came from.";
 pub const WIDGET_ID: u32 = 200;
+/// The id of the Smart home card's state the Add widget gallery draws.
+pub const ADD_SMART: &str = "add-widget";
 pub const DOCK_ID: u32 = 300;
 pub const DOCK_MAX: u32 = 60;
 /// The dock card's own lift id, the one past the tiles' ids: the card lifts like a widget while the focus is on any of its tiles (`HomeSurface::update_focus`).
@@ -2440,7 +2442,7 @@ impl Home {
                 (e.id.clone(), ui::geometry::Frame::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32))
             })
             .collect();
-        self.smarts.retain(|(id, _)| boxes.iter().any(|(b, _)| b == id));
+        self.smarts.retain(|(id, _)| id == ADD_SMART || boxes.iter().any(|(b, _)| b == id));
         let metrics = self.onhome_metrics;
         for (id, frame) in boxes {
             if self.smart_of(&id).is_none() {
@@ -2452,6 +2454,35 @@ impl Home {
             if let Some(s) = self.smart_mut(&id) {
                 s.set_geometry(Some(frame), metrics);
             }
+        }
+        self.sync_add_smart();
+    }
+
+    /// The card the Add widget gallery draws for `kind`: the size a new one most likely gets, in the owner's text size so that it lays out as it will.
+    pub fn add_box(&self, kind: &str) -> Option<ui::geometry::Frame> {
+        let at = grid::ADDABLE.iter().position(|k| *k == kind)?;
+        let (span, rows) = super::edit_menus::SHOWN[at];
+        let r = self.rect(&grid::Entry { id: String::new(), kind: kind.into(), col: 0, row: 0, span, rows, hidden: false, title: None });
+        let k = self.text_scale.max(1.0);
+        Some(ui::geometry::Frame::new(0.0, 0.0, r.w as f32 * k, r.h as f32 * k))
+    }
+
+    /// The gallery's Smart home card has a state of its own while the Add sheet is open. It is placed off the screen, where no press finds it.
+    fn sync_add_smart(&mut self) {
+        let open = self.edit_menu.as_ref().is_some_and(|m| m.which == Popup::Add);
+        let Some(b) = self.add_box("onhome").filter(|_| open) else {
+            self.smarts.retain(|(id, _)| id != ADD_SMART);
+            return;
+        };
+        if self.smart_of(ADD_SMART).is_none() {
+            let mut s = Smart::new();
+            s.set_arrangement(&serde_json::Value::Null);
+            s.set_topics(&self.onhome, &self.cameras);
+            self.smarts.push((ADD_SMART.into(), s));
+        }
+        let metrics = self.onhome_metrics;
+        if let Some(s) = self.smart_mut(ADD_SMART) {
+            s.set_geometry(Some(ui::geometry::Frame::new(-10_000.0, -10_000.0, b.w, b.h)), metrics);
         }
     }
 
@@ -3356,6 +3387,7 @@ impl Home {
             date: self.date_place(),
             profile_left: self.theme.pointer("/layout/statusBar/profile").and_then(Value::as_str) == Some("left"),
             dirty: ed.dirty(),
+            scale: self.text_scale,
         })
     }
 
@@ -3367,19 +3399,15 @@ impl Home {
                 self.edit_menu = self.edit_facts().and_then(|f| super::edit_menus::Menu::new(w, &f));
             }
             (None, Some(_)) => self.edit_menu = None,
-            _ => {}
+            _ => return,
         }
+        self.sync_smarts();
     }
 
     /// The open pop-up's spec and its cursor.
     pub fn edit_menu_view(&self) -> Option<(super::popup::Spec, &super::popup::State)> {
         let m = self.edit_menu.as_ref()?;
         Some((m.spec(&self.edit_facts()?), &m.state))
-    }
-
-    /// The tile the Add widget grid has its cursor on, while that sheet is open.
-    pub fn edit_add_tile(&self) -> Option<usize> {
-        self.edit_menu.as_ref().filter(|m| m.which == Popup::Add).map(|m| m.tile)
     }
 
     fn edit_menu_key(&mut self, name: &str, out: &mut Vec<Effect>) {

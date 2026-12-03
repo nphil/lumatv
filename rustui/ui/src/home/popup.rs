@@ -698,7 +698,10 @@ fn lay_out(m: &Metrics, spec: &Spec, tight: bool, scroll: Option<usize>) -> Layo
                 let ct = cap(title);
                 let (tw, th, cols) = (thumb_w(*cols), thumb_h(*cols), (*cols).max(1));
                 at.extra.push(Frame::new(x0, y, inner, m.caption));
-                let cells: Vec<Frame> = (0..labels.len()).map(|k| Frame::new(x0 + (k % cols) as f32 * (tw + gap), y + ct + (k / cols) as f32 * (thumb_cell_h(cols) + gap), tw, thumb_cell_h(cols))).collect();
+                // a last line that is short is centred, not left with a hole beside it
+                let short = labels.len() % cols;
+                let lead = |k: usize| if short > 0 && k >= labels.len() - short { (cols - short) as f32 * (tw + gap) / 2.0 } else { 0.0 };
+                let cells: Vec<Frame> = (0..labels.len()).map(|k| Frame::new(x0 + lead(k) + (k % cols) as f32 * (tw + gap), y + ct + (k / cols) as f32 * (thumb_cell_h(cols) + gap), tw, thumb_cell_h(cols))).collect();
                 at.extra.extend(cells.iter().map(|c| Frame::new(c.x, c.y, tw, th)));
                 at.extra.extend(cells.iter().map(|c| Frame::new(c.x, c.y + th + 4.0, tw, m.caption)));
                 at.parts = cells;

@@ -308,6 +308,10 @@ pub struct Cx<'a> {
     pub stills: &'a Stills,
     pub now_ms: u64,
     pub now_ns: u64,
+    /// Added to every layer's z and to the ids the card registers with the flow: 0 for a card on Home, other where a copy is drawn over a sheet
+    /// (the Add widget gallery), so that the two never share a layer order or an id.
+    pub dz: i32,
+    pub ids: u32,
 }
 
 fn other(e: ui::error::UiError) -> std::io::Error {
@@ -381,14 +385,19 @@ impl Card {
     }
 
     fn drop_built(&mut self, cx: &mut Cx) {
+        self.release(cx.engine);
+    }
+
+    /// The card is taken down: its lifts and scroller leave the flow.
+    pub fn release(&mut self, engine: &mut Engine) {
         if let Some(b) = self.built.take() {
             for view in b.views {
-                cx.engine.flow.drop_lift(view.id);
+                engine.flow.drop_lift(view.id);
             }
-            cx.engine.flow.drop_scroller(b.region);
+            engine.flow.drop_scroller(b.region);
         }
         for f in self.fading.drain(..) {
-            cx.engine.flow.drop_scroller(f.built.region);
+            engine.flow.drop_scroller(f.built.region);
         }
     }
 
@@ -422,7 +431,7 @@ impl Card {
         let fresh = self.row.as_ref().is_none_or(|r| r.labels != labels);
         if fresh {
             let kept = cx.engine.flow.kept(cx.lift.id).ok_or_else(|| std::io::Error::other("the card's kept group"))?;
-            let seg = Segmented::new(kit, Some(kept), (PAD_SIDE, PAD_TOP), Z_ROW, segmented::Spec { labels: labels.clone(), ask: Ask::Hug(self.w), role: TypeRole::Label, dimmed: false })?;
+            let seg = Segmented::new(kit, Some(kept), (PAD_SIDE, PAD_TOP), Z_ROW + cx.dz, segmented::Spec { labels: labels.clone(), ask: Ask::Hug(self.w), role: TypeRole::Label, dimmed: false })?;
             self.row = Some(RoomRow { seg, labels });
         }
         let Some(row) = self.row.as_mut() else { return Ok(()) };
@@ -468,11 +477,11 @@ impl Card {
         viewport.set_clip_feathered(Some(clip), edges);
         let scroller = scene.group(Some(viewport.id()), GroupPose::IDENTITY).map_err(other)?;
         self.epoch += 1;
-        let region = Region(ITEM_ID + (self.epoch & 1));
+        let region = Region(ITEM_ID + cx.ids + (self.epoch & 1));
         let extent = top_of(plan, plan.max_offset());
         cx.engine.flow.scroller(&scene, region, &scroller, GroupPose::IDENTITY, false, extent).map_err(other)?;
         let _ = cx.engine.flow.scroll_snap(region, top_of(plan, off));
-        self.built = Some(Built { viewport, scroller, region, _fade: track, hover: Hover::new(Z_CUE), views: Vec::new(), frame_key, reflow: Reflow::new(&scene, cx.engine.flow.spec, GLIDES), next_key: 0, extent, view: v.smart.view().to_owned(), off, feather, moved_ms: 0, from: off, focus: None, pressed: None, hovered: (None, None) });
+        self.built = Some(Built { viewport, scroller, region, _fade: track, hover: Hover::new(Z_CUE + cx.dz), views: Vec::new(), frame_key, reflow: Reflow::new(&scene, cx.engine.flow.spec, GLIDES), next_key: 0, extent, view: v.smart.view().to_owned(), off, feather, moved_ms: 0, from: off, focus: None, pressed: None, hovered: (None, None) });
         Ok(())
     }
 
@@ -661,10 +670,10 @@ impl Card {
         let (ink, ink2) = (kit.ui.look.ink(), kit.ui.look.ink2());
         let kept = cx.engine.flow.kept(cx.lift.id).ok_or_else(|| std::io::Error::other("the card's kept group"))?;
         let scene = kit.ui.scene.clone();
-        let pane = scene.adopting(kept, || kit.ui.scene.glass(frame.w as u32, frame.h as u32, Z_PANE, item_glass(kit, frame.h, Glassy::Rest, false), Props::at(PAD_SIDE + frame.x, PAD_TOP + frame.y)));
+        let pane = scene.adopting(kept, || kit.ui.scene.glass(frame.w as u32, frame.h as u32, Z_PANE + cx.dz, item_glass(kit, frame.h, Glassy::Rest, false), Props::at(PAD_SIDE + frame.x, PAD_TOP + frame.y)));
         let g = m.glyph.min(frame.h - 2.0 * m.pad_y);
         let glyph_x = m.pad_x;
-        let mut art = scene.adopting(kept, || kit.ui.scene.image(frame.w as u32, frame.h as u32, Z_ART, Props::at(PAD_SIDE + frame.x, PAD_TOP + frame.y)))?;
+        let mut art = scene.adopting(kept, || kit.ui.scene.image(frame.w as u32, frame.h as u32, Z_ART + cx.dz, Props::at(PAD_SIDE + frame.x, PAD_TOP + frame.y)))?;
         art.clear();
         let (aw, ah) = (art.width(), art.height());
         {
@@ -686,7 +695,7 @@ impl Card {
         let tw = (frame.w - x - m.pad_x - 28.0).max(20.0);
         let y = ((frame.h - m.label - m.caption) / 2.0).floor();
         let lines = vec![(Frame::new(x, y, tw, m.label), label, ellipsise(&mut kit.ui.fonts, &title, label.ty, tw)), (Frame::new(x, y + m.label, tw, m.caption), caption, ellipsise(&mut kit.ui.fonts, &sub, caption.ty, tw))];
-        let mut words = scene.adopting(kept, || Words::new(kit, Frame::new(0.0, 0.0, frame.w, frame.h), Z_WORDS, lines))?;
+        let mut words = scene.adopting(kept, || Words::new(kit, Frame::new(0.0, 0.0, frame.w, frame.h), Z_WORDS + cx.dz, lines))?;
         words.set_props(Props::at(PAD_SIDE + frame.x, PAD_TOP + frame.y));
         self.note = Some(NoteView { _pane: pane, _art: art, words, key });
         Ok(())
@@ -886,17 +895,17 @@ fn make_view(cx: &mut Cx, scroller: &Group, scene: &ui::scene::Scene, v: &View, 
     // the card's layers are drawn around its holder's origin, its centre, which is what lets the box glide
     let local = Frame::new(-rect.w / 2.0, -rect.h / 2.0, rect.w, rect.h);
     // the thing's own number, not its place: a card kept when others move would otherwise share the id of the card that takes its old place, and each would drop the other's lift
-    let id = Id(ITEM_ID + key_n);
+    let id = Id(ITEM_ID + cx.ids + key_n);
     let kit = &mut *cx.kit;
-    let flat = scene.adopting(scroller, || kit.ui.scene.glass(rect.w as u32, rect.h as u32, Z_PANE, item_glass(kit, rect.h, Glassy::Rest, item.gone), Props::at(local.x, local.y)));
+    let flat = scene.adopting(scroller, || kit.ui.scene.glass(rect.w as u32, rect.h as u32, Z_PANE + cx.dz, item_glass(kit, rect.h, Glassy::Rest, item.gone), Props::at(local.x, local.y)));
     let m = metrics_of(kit);
     let caption = (v.smart.view() == ALL && !item.area.is_empty()).then_some(item.area.as_str());
     let specs = line_specs(kit, item, cell, caption, None, &m);
-    let mut words = scene.adopting(scroller, || Words::new(kit, Frame::new(0.0, 0.0, rect.w, rect.h), Z_WORDS, specs.clone()))?;
+    let mut words = scene.adopting(scroller, || Words::new(kit, Frame::new(0.0, 0.0, rect.w, rect.h), Z_WORDS + cx.dz, specs.clone()))?;
     words.set_props(Props::at(local.x, local.y));
     let toggle = cell.spots.iter().find(|s| s.kind == Readout::Switch).map(|s| {
         let at = Frame::new(local.x + s.shape.x, local.y + s.shape.y, s.shape.w, s.shape.h);
-        scene.adopting(scroller, || Toggle::new(kit, at, Z_SWITCH, item.on))
+        scene.adopting(scroller, || Toggle::new(kit, at, Z_SWITCH + cx.dz, item.on))
     });
     Ok(ItemView { id, key: item.id.clone(), sig, flat, lift: None, left_ms: None, rect, local, key_n, dim: false, cell: cell.clone(), drawn: None, glyph: None, glyph_px: Vec::new(), art: None, still: None, zoomed: None, zoomed_glyph: None, zoomed_words: None, lit: Vec::new(), retired: Vec::new(), words, specs, toggle, pressed: false, cue: None })
 }
@@ -924,11 +933,11 @@ fn lit_look(view: &ItemView) -> Glassy {
 
 /// A camera's picture, glyph and words copied into its lift's group, so that they grow with the lift in the shape they are drawn in. They
 /// stand in for the ones at rest until the lift goes.
-fn zoom_still(kit: &mut Kit, engine: &Engine, view: &mut ItemView, pic: &Picture) {
+fn zoom_still(kit: &mut Kit, engine: &Engine, view: &mut ItemView, pic: &Picture, dz: i32) {
     let (w, h) = (view.rect.w as u32, view.rect.h as u32);
     let radius = kit.tokens.radius(Radius::Tile).min(view.rect.h / 2.0);
     let scene = kit.ui.scene.clone();
-    let made = view.lift.as_ref().and_then(|l| l.adopting(engine, &scene, || kit.ui.scene.image(w, h, Z_ART - 1, Props::at(0.0, 0.0))));
+    let made = view.lift.as_ref().and_then(|l| l.adopting(engine, &scene, || kit.ui.scene.image(w, h, Z_ART + dz - 1, Props::at(0.0, 0.0))));
     let Some(Ok(mut layer)) = made else { return };
     paint_still(kit, &mut layer, pic, radius, label_top(&view.cell));
     if let Some(still) = &view.still {
@@ -939,7 +948,7 @@ fn zoom_still(kit: &mut Kit, engine: &Engine, view: &mut ItemView, pic: &Picture
     let side = g.w as u32;
     let glyph = view.lift.as_ref().and_then(|l| {
         l.adopting(engine, &scene, || {
-            let mut img = kit.ui.scene.image(side, side, Z_ART, Props::at(g.x, g.y)).ok()?;
+            let mut img = kit.ui.scene.image(side, side, Z_ART + dz, Props::at(g.x, g.y)).ok()?;
             paint_glyph(&mut img, &view.glyph_px);
             Some(img)
         })
@@ -951,7 +960,7 @@ fn zoom_still(kit: &mut Kit, engine: &Engine, view: &mut ItemView, pic: &Picture
         view.zoomed_glyph = Some(img);
     }
     let specs = view.specs.clone();
-    let words = view.lift.as_ref().and_then(|l| l.adopting(engine, &scene, || Words::new(kit, Frame::new(0.0, 0.0, w as f32, h as f32), Z_WORDS, specs)));
+    let words = view.lift.as_ref().and_then(|l| l.adopting(engine, &scene, || Words::new(kit, Frame::new(0.0, 0.0, w as f32, h as f32), Z_WORDS + dz, specs)));
     if let Some(Ok(mut words)) = words {
         words.set_props(Props::at(0.0, 0.0));
         view.words.set_props(HIDDEN);
@@ -976,13 +985,13 @@ fn raise(cx: &mut Cx, scroller: &Group, view: &mut ItemView) -> std::io::Result<
     }
     let kit = &mut *cx.kit;
     let gone = view.drawn.as_ref().is_some_and(|d| d.gone);
-    let lift = Lift::nested(kit, cx.engine, scroller, view.id, view.local, Z_PANE, PaneKind::Card, lift_scale(view.rect.w, view.rect.h), LIFT_RISE)?;
+    let lift = Lift::nested(kit, cx.engine, scroller, view.id, view.local, Z_PANE + cx.dz, PaneKind::Card, lift_scale(view.rect.w, view.rect.h), LIFT_RISE)?;
     lift.pane.restyle(item_glass(kit, view.rect.h, Glassy::Rest, gone));
     lift.lit.restyle(item_glass(kit, view.rect.h, lit_look(view), gone));
     view.flat.set(HIDDEN);
     view.lift = Some(lift);
     if let Some(pic) = items::camera_of(&view.key).and_then(|c| cx.stills.picture(c)) {
-        zoom_still(kit, &*cx.engine, view, pic);
+        zoom_still(kit, &*cx.engine, view, pic, cx.dz);
     }
     Ok(())
 }
@@ -1294,7 +1303,7 @@ fn update_view(cx: &mut Cx, scroller: &Group, view: &mut ItemView, item: &Item, 
         let px = kit.icons.draw(&item.icon, g, colour).or_else(|| cx.pictures.get(&format!("base/{}", item.icon)).map(|p| p.fitted(g, g, Fit::Contain).rgba));
         if let Some(px) = px {
             if view.glyph.is_none() {
-                view.glyph = Some(scene.adopting(scroller, || kit.ui.scene.image(g, g, Z_ART, glyph_at))?);
+                view.glyph = Some(scene.adopting(scroller, || kit.ui.scene.image(g, g, Z_ART + cx.dz, glyph_at))?);
             }
             if let Some(layer) = view.glyph.as_mut() {
                 paint_glyph(layer, &px);
@@ -1308,7 +1317,7 @@ fn update_view(cx: &mut Cx, scroller: &Group, view: &mut ItemView, item: &Item, 
     // the camera's still
     if let (Some(pic), true) = (&still, camera.is_some()) {
         if view.still.is_none() {
-            view.still = Some(scene.adopting(scroller, || kit.ui.scene.image(w, h, Z_ART - 1, Props::at(view.local.x, view.local.y)))?);
+            view.still = Some(scene.adopting(scroller, || kit.ui.scene.image(w, h, Z_ART + cx.dz - 1, Props::at(view.local.x, view.local.y)))?);
         }
         if let Some(layer) = view.still.as_mut() {
             paint_still(kit, layer, pic, radius, label_top(&view.cell));
@@ -1316,14 +1325,14 @@ fn update_view(cx: &mut Cx, scroller: &Group, view: &mut ItemView, item: &Item, 
         if let Some(layer) = view.zoomed.as_mut() {
             paint_still(kit, layer, pic, radius, label_top(&view.cell));
         } else if view.lift.is_some() {
-            zoom_still(kit, &*cx.engine, view, pic);
+            zoom_still(kit, &*cx.engine, view, pic, cx.dz);
         }
     }
     // the read-outs, in one picture
     let needs_art = pinned || view.cell.spots.iter().any(|s| matches!(s.kind, Readout::Brightness | Readout::Swatches | Readout::Speed | Readout::Modes | Readout::Trend | Readout::Chart));
     if needs_art {
         if view.art.is_none() {
-            view.art = Some(scene.adopting(scroller, || kit.ui.scene.image(w, h, Z_READ, Props::at(view.local.x, view.local.y)))?);
+            view.art = Some(scene.adopting(scroller, || kit.ui.scene.image(w, h, Z_READ + cx.dz, Props::at(view.local.x, view.local.y)))?);
         }
         if let Some(art) = view.art.as_mut() {
             paint_art(kit, art, item, &view.cell, series, pinned, &m);
@@ -1368,7 +1377,7 @@ fn set_lit(cx: &mut Cx, scroller: &Group, scene: &ui::scene::Scene, view: &mut I
     let make = |kit: &mut Kit, view: &mut ItemView, colour: [u8; 3], opaque: bool| -> std::io::Result<()> {
         let Some(img) = lit_image(kit, &item.icon, glyph, cell, g, colour, f32::from(level) / 100.0, radius) else { return Ok(()) };
         let at = Props::at(origin.0 + img.x, origin.1 + img.y);
-        let mut layer = scene.adopting(scroller, || kit.ui.scene.image(img.w, img.h, Z_ART + 1, if opaque { at } else { Props { opacity: 0.0, ..at } }))?;
+        let mut layer = scene.adopting(scroller, || kit.ui.scene.image(img.w, img.h, Z_ART + cx.dz + 1, if opaque { at } else { Props { opacity: 0.0, ..at } }))?;
         paint_glyph(&mut layer, &img.px);
         view.lit.push(Lit { layer, at });
         Ok(())
@@ -1439,7 +1448,7 @@ fn press_view(cx: &mut Cx, scroller: &Group, view: &mut ItemView, pressed: bool,
     let start = Rect { w: 0.0, ..full };
     let scene = kit.ui.scene.clone();
     let accent = kit.ui.look.accent();
-    let bar = scene.adopting(scroller, || kit.ui.scene.shape(w as u32, bar_h as u32, Z_CUE, plate::solid(accent, bar_h / 2.0), Props { clip: Some(start), ..Props::at(x, y) }));
+    let bar = scene.adopting(scroller, || kit.ui.scene.shape(w as u32, bar_h as u32, Z_CUE + cx.dz, plate::solid(accent, bar_h / 2.0), Props { clip: Some(start), ..Props::at(x, y) }));
     bar.animate(Props { clip: Some(full), ..Props::at(x, y) }, hold_ms as u32, Ease::Linear);
     view.cue = Some(bar);
     Ok(())

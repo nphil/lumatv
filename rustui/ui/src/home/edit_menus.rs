@@ -1,6 +1,6 @@
 //! The pop-ups of Home's editing: what one OK on an element, the "+" and its two sheets say, as specs of the pop-up scaffold ([`super::popup`]),
-//! and what a key or a click in them asks of Home ([`Act`]). Pure: [`super::model`] turns an act into the editor's call or a theme patch, and
-//! [`super::edit_menus_surface`] draws the Add widget grid, the one sheet the scaffold has no row for.
+//! and what a key or a click in them asks of Home ([`Act`]). Pure: [`super::model`] turns an act into the editor's call or a theme patch. The Add
+//! widget sheet is a row of pictures like the clock's faces, each a real card drawn small ([`super::thumbs_surface`]).
 //!
 //! An element's menu holds only what that element can do: a widget has Move, Resize and Remove with its own option on top (the clock's style, a
 //! glass slider that applies as it moves); the dock has Move, Resize and Apps, never Remove; the top bar has no size and no move, only the date,
@@ -13,12 +13,15 @@ use super::editor::{Popup, Target};
 use super::grid;
 use super::popup::{Ask, Btn, Head, Layout, Row, Spec, State};
 use crate::kit::segmented::Label;
-use ui::geometry::Frame;
 
 /// The words of the date's slider: `DatePlace::CHOICES` in order.
 const DATE_WORDS: [&str; 5] = ["Centre", "Left", "Right", "Off", "Card"];
-/// The room between the tiles of the Add widget grid.
-const TILE_GAP: f32 = 12.0;
+/// The size, in grid columns and rows, each type of [`grid::ADDABLE`] is drawn at on the Add widget sheet: one that a new card of it is likely to get.
+pub const SHOWN: [(i64, i64); 5] = [(3, 4), (3, 4), (3, 6), (4, 6), (4, 7)];
+/// The pictures of the Add widget sheet in lines of this many: three where the text is large, because the sheet may not run past the screen.
+fn add_cols(scale: f32) -> usize {
+    if scale >= 1.25 { 3 } else { 2 }
+}
 
 /// What the menus need to know of Home.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,6 +39,8 @@ pub struct Facts {
     pub profile_left: bool,
     /// Something was changed since editing began: "Undo changes" has something to undo.
     pub dirty: bool,
+    /// The owner's text size.
+    pub scale: f32,
 }
 
 /// What a key or a click in a pop-up asks of Home.
@@ -89,8 +94,6 @@ fn thumbs(id: &str, title: &str, labels: Vec<&str>, chosen: usize, cols: usize) 
 pub struct Menu {
     pub which: Popup,
     pub state: State,
-    /// The tile of the Add widget grid the cursor is on (row by row).
-    pub tile: usize,
 }
 
 impl Menu {
@@ -99,7 +102,7 @@ impl Menu {
         if which == Popup::NewDashboard {
             return None;
         }
-        let mut me = Self { which, state: State::default(), tile: 0 };
+        let mut me = Self { which, state: State::default() };
         me.state = State::new(&me.spec(facts));
         Some(me)
     }
@@ -115,7 +118,10 @@ impl Menu {
                 }
                 Spec { head: head("plus", "Home", "Add to it, or start another"), rows, notice: None }
             }
-            Popup::Add => Spec { head: head("plus", "Add widget", "It goes to the next free spot"), rows: vec![Row::Preview], notice: None },
+            Popup::Add => {
+                let labels = grid::ADDABLE.iter().map(|k| grid::type_of(k).map_or(*k, |t| t.title).to_owned()).collect();
+                Spec { head: head("plus", "Add widget", ""), rows: vec![Row::Thumbs { id: "widget".into(), title: String::new(), labels, chosen: None, cols: add_cols(f.scale) }], notice: None }
+            }
             Popup::NewDashboard => unreachable!("the dashboards' sheet owns it"),
         }
     }
@@ -148,9 +154,6 @@ impl Menu {
 
     /// A key. Back (and Menu) puts the pop-up away.
     pub fn key(&mut self, f: &Facts, name: &str) -> Act {
-        if self.which == Popup::Add {
-            return self.add_key(name);
-        }
         let spec = self.spec(f);
         let name = if name == "menu" { "back" } else { name };
         let ask = self.state.key(&spec, name);
@@ -159,50 +162,13 @@ impl Menu {
 
     /// A press at (`x`, `y`); `lay` is the scaffold's layout of this menu's spec.
     pub fn press(&mut self, f: &Facts, lay: &Layout, x: f32, y: f32) -> Act {
-        let spec = self.spec(f);
-        if self.which == Popup::Add
-            && let Some(t) = Self::add_area(lay).and_then(|a| tile_at(a, x, y))
-        {
-            self.tile = t;
-            return Act::Add(grid::ADDABLE[t]);
-        }
-        let ask = self.state.press(&spec, lay, x, y);
+        let ask = self.state.press(&self.spec(f), lay, x, y);
         self.asked(ask, f)
     }
 
-    /// The pointer is over (`x`, `y`): the cursor follows it on the Add grid. Whether anything changed.
+    /// The pointer is over (`x`, `y`). Whether anything changed.
     pub fn hover(&mut self, f: &Facts, lay: &Layout, x: f32, y: f32) -> bool {
-        if self.which == Popup::Add {
-            return match Self::add_area(lay).and_then(|a| tile_at(a, x, y)) {
-                Some(t) if t != self.tile => {
-                    self.tile = t;
-                    true
-                }
-                _ => false,
-            };
-        }
         self.state.hover(&self.spec(f), lay, x, y)
-    }
-
-    /// Where the Add widget grid is: the scaffold's Preview row.
-    pub fn add_area(lay: &Layout) -> Option<Frame> {
-        lay.rows.first().and_then(|r| r.parts.first()).copied()
-    }
-
-    fn add_key(&mut self, name: &str) -> Act {
-        let (col, row) = (self.tile % 2, self.tile / 2);
-        let n = grid::ADDABLE.len().div_ceil(2);
-        let to = match name {
-            "left" if col > 0 => row * 2 + col - 1,
-            "right" if col < 1 => row * 2 + col + 1,
-            "up" if row > 0 => (row - 1) * 2 + col,
-            "down" if row + 1 < n => (row + 1) * 2 + col,
-            "ok" => return Act::Add(grid::ADDABLE[self.tile]),
-            "back" | "menu" => return Act::Close,
-            _ => self.tile,
-        };
-        self.tile = to.min(grid::ADDABLE.len() - 1);
-        Act::None
     }
 
     /// The act of button `index` of the element's actions row.
@@ -220,6 +186,7 @@ impl Menu {
             Some(Ask::Close) => Act::Close,
             Some(Ask::Pick { id, index }) => match id.as_str() {
                 "acts" => self.action(index, f),
+                "widget" => grid::ADDABLE.get(index).map_or(Act::None, |k| Act::Add(k)),
                 "style" => Face::ALL.get(index).map_or(Act::None, |f| Act::ClockStyle(f.id())),
                 "design" => Design::ALL.get(index).map_or(Act::None, |d| Act::CalendarDesign(d.id())),
                 "date" => DatePlace::CHOICES.get(index).map_or(Act::None, |p| Act::Date(*p)),
@@ -237,24 +204,12 @@ impl Menu {
     }
 }
 
-/// The tiles of the Add widget grid in `area`, two by two.
-pub fn tiles(area: Frame) -> Vec<Frame> {
-    let n = grid::ADDABLE.len();
-    let (w, h) = (((area.w - TILE_GAP) / 2.0).floor(), ((area.h - TILE_GAP * (n.div_ceil(2) - 1) as f32) / n.div_ceil(2) as f32).floor());
-    (0..n).map(|i| Frame::new(area.x + (i % 2) as f32 * (w + TILE_GAP), area.y + (i / 2) as f32 * (h + TILE_GAP), w, h)).collect()
-}
-
-fn tile_at(area: Frame, x: f32, y: f32) -> Option<usize> {
-    tiles(area).iter().position(|t| x >= t.x && x < t.x + t.w && y >= t.y && y < t.y + t.h)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::home::onhome::layout::Metrics;
 
     fn facts(target: Target, kind: &str) -> Facts {
-        Facts { target, kind: kind.into(), title: String::new(), clock: 1, calendar: 0, date: DatePlace::Centre, profile_left: false, dirty: false }
+        Facts { target, kind: kind.into(), title: String::new(), clock: 1, calendar: 0, date: DatePlace::Centre, profile_left: false, dirty: false, scale: 1.0 }
     }
 
     fn ids(m: &Menu, f: &Facts) -> Vec<String> {
@@ -306,20 +261,17 @@ mod tests {
     }
 
     #[test]
-    fn the_add_grid_walks_its_two_by_two_and_adds_the_tile_under_the_cursor() {
+    fn the_add_sheet_is_one_row_of_pictures_with_no_sub_label_and_ok_adds_the_one_under_the_cursor() {
         let f = facts(Target::StatusBar, "");
         let mut m = Menu::new(Popup::Add, &f).unwrap();
-        assert_eq!(m.key(&f, "left"), Act::None);
-        assert_eq!(m.key(&f, "down"), Act::None);
+        let spec = m.spec(&f);
+        assert_eq!(spec.head.line, "");
+        assert!(matches!(&spec.rows[..], [Row::Thumbs { labels, cols: 2, .. }] if labels.len() == grid::ADDABLE.len()));
         assert_eq!(m.key(&f, "right"), Act::None);
-        assert_eq!(m.key(&f, "ok"), Act::Add("news"), "the second row's right is News");
         assert_eq!(m.key(&f, "down"), Act::None);
-        assert_eq!(m.key(&f, "ok"), Act::Add("onhome"), "the odd one out is on the last row, and the edge stays");
-        let lay = crate::home::popup::layout(&Metrics::nominal(1.0), &m.spec(&f), 0);
-        let area = Menu::add_area(&lay).expect("the grid");
-        let t = tiles(area);
-        let c = |f: &Frame| (f.x + f.w / 2.0, f.y + f.h / 2.0);
-        let (x, y) = c(&t[2]);
-        assert_eq!(m.press(&f, &lay, x, y), Act::Add("weather"));
+        assert_eq!(m.key(&f, "ok"), Act::Add("news"), "the second line's second picture");
+        assert_eq!(m.key(&f, "back"), Act::Close);
+        let big = Facts { scale: 2.0, ..f };
+        assert!(matches!(&Menu::new(Popup::Add, &big).unwrap().spec(&big).rows[..], [Row::Thumbs { cols: 3, .. }]));
     }
 }

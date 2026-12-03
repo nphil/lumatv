@@ -441,7 +441,6 @@ pub struct HomeSurface {
     bar_date: Option<BarDate>,
     popup: Option<super::popup_surface::PopupSurface>,
     /// The live pictures of the Add widget grid, over the pop-up's Preview row.
-    add_tiles: Option<super::edit_menus_surface::AddTiles>,
     /// The live pictures a clock's faces and a calendar's designs are chosen from, over the pop-up's row of them.
     thumbs: Option<super::thumbs_surface::ThumbsSurface>,
     veil: Option<ShapeLayer>,
@@ -510,7 +509,6 @@ impl HomeSurface {
             clock_page: None,
             bar_date: None,
             popup: None,
-            add_tiles: None,
             thumbs: None,
             veil: None,
             cell_grid: None,
@@ -1433,7 +1431,7 @@ impl HomeSurface {
                 Content::News(n) => n.set(kit, &home.news, if mine { inner_index.unwrap_or(0) } else { self.news_index }, now),
                 Content::OnHome(oh) => {
                     let Some(smart) = home.smart_of(&c.id) else { continue };
-                    let mut cx = super::onhome::card::Cx { kit, engine, lift: &c.lift, pictures: &mut self.pictures, stills: &home.stills, now_ms: now, now_ns: Self::now_ns() };
+                    let mut cx = super::onhome::card::Cx { kit, engine, lift: &c.lift, pictures: &mut self.pictures, stills: &home.stills, now_ms: now, now_ns: Self::now_ns(), dz: 0, ids: 0 };
                     // a shed card lifts no item (`set_shed`): its contents still change under the kind that covers it
                     let entered = mine && home.layer == Layer::None && !self.shed;
                     let view = super::onhome::card::View { smart, topic: &home.onhome, entered, notice: home.onhome_notice(), hold_ms: home.hold_ms() };
@@ -1758,28 +1756,21 @@ impl HomeSurface {
                 if let Some(lay) = self.popup.as_ref().map(|p| &p.layout)
                     && self.thumbs.as_ref().is_none_or(|t| !t.is_for(&spec, lay))
                 {
-                    self.thumbs = super::thumbs_surface::ThumbsSurface::new(kit, &home.theme, &spec, lay, Z_LAYERS + 50)?;
+                    if let Some(t) = self.thumbs.take() {
+                        t.release(engine);
+                    }
+                    self.thumbs = super::thumbs_surface::ThumbsSurface::new(kit, engine, home, &spec, lay, Z_LAYERS + 50)?;
                 }
                 if let Some(t) = &mut self.thumbs {
-                    t.update(kit, home, now);
+                    t.update(kit, engine, &mut self.pictures, home, now, Self::now_ns());
                 }
             }
             None => {
                 self.popup = None;
-                self.thumbs = None;
-            }
-        }
-        let area = self.popup.as_ref().and_then(|p| super::edit_menus::Menu::add_area(&p.layout)).filter(|_| home.edit_add_tile().is_some());
-        match (area, home.edit_add_tile()) {
-            (Some(area), Some(cursor)) => {
-                if self.add_tiles.as_ref().is_none_or(|t| !t.is_for(area)) {
-                    self.add_tiles = Some(super::edit_menus_surface::AddTiles::new(kit, area, Z_LAYERS + 40)?);
-                }
-                if let Some(t) = &mut self.add_tiles {
-                    t.update(kit, &super::edit_menus_surface::Live::of(home, now), cursor);
+                if let Some(t) = self.thumbs.take() {
+                    t.release(engine);
                 }
             }
-            _ => self.add_tiles = None,
         }
         let popover_up = home.layer == Layer::Popover && home.popover_lay.is_some();
         if self.popover.as_ref().is_some_and(|p| !popover_up || !p.is_for(home)) {
