@@ -40,12 +40,12 @@ def layout(span=6, rows=9, row=0):
         {"id": "dock", "type": "dock", "col": 0, "row": 12, "span": 12, "rows": 4, "tile": 100, "gap": 16, "padY": 30, "fade": 90}]}
 
 
-def many_rooms(doc, n=9):
+def many_rooms(doc, n=9, names=None):
     """The fixture's things spread over `n` rooms, so that the row has more than it can hold."""
     doc = copy.deepcopy(doc)
-    names = ['Kitchen', 'Living room', 'Bedroom', 'Garage', 'Office', 'Bathroom', 'Garden', 'Hall', 'Basement', 'Attic'][:n]
+    names = names or ['Kitchen', 'Living room', 'Bedroom', 'Garage', 'Office', 'Bathroom', 'Garden', 'Hall', 'Basement', 'Attic'][:n]
     for i, t in enumerate(doc['tiles']):
-        t['area'] = names[i % n]
+        t['area'] = names[i % len(names)]
     return doc, names
 
 
@@ -113,6 +113,7 @@ def scenes():
     fx = fixture()
     onhome, arr, cams = fx['onhome'], fx['onhome_arrange'], fx['cameras']
     crowd, rooms = many_rooms(onhome)
+    real, _ = many_rooms(onhome, names=['Backyard', 'Dining Room', 'Exterior', 'Front Yard', 'Garage', 'Hall'])
     out = {}
 
     def scene(name, mode='dark', scale=None, doc=None, arrange=None, lay=None, keys=(), crop=None):
@@ -131,6 +132,8 @@ def scenes():
     scene('large', arrange=arrangement(all_view, sizes={t['id']: 'large' for t in onhome['tiles']}), lay=layout(span=8, rows=9))
     scene('rooms-first', doc=crowd, arrange=arrangement(all_view), lay=layout(span=4, rows=5))
     scene('rooms-last', doc=crowd, arrange=arrangement(all_view, view=rooms[-1]), lay=layout(span=4, rows=5))
+    scene('rooms-real', doc=real, arrange=arrangement(all_view), lay=layout(span=6, rows=6))
+    scene('rooms-real-focus', doc=real, arrange=arrangement(all_view), lay=layout(span=6, rows=6), keys=['down'])
     scene('pins-hidden', arrange=arrangement(arr, view='All'))
     for name in list(out):
         out[name]['cams'] = dict(cams, state='ready')

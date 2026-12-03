@@ -118,7 +118,7 @@ pub fn header(words: Words, w: f32, h: f32, h_max: f32, reserve: f32, anchor: An
     let tw = (w - x - px - reserve).max(1.0);
     // the middle of a cell may stand closer to the edges than the padding when the cell is low; a block with read-outs or a picture does not
     let pad = if anchor == Anchor::Middle { (py * 0.67).round() } else { py };
-    let caption = words.caption.map(str::to_uppercase);
+    let caption = words.caption.map(str::to_owned);
     let roles: &[Line] = if m.scale > 1.0 { &[Line::Label] } else { &[Line::Label, Line::Caption] };
     let smallest = roles[roles.len() - 1];
     let state_cut = measure(Line::Caption, false, words.state) > tw;

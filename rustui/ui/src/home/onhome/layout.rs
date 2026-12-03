@@ -306,7 +306,8 @@ pub fn grid(w: f32, h: f32, rooms: bool, m: &Metrics) -> Grid {
     }
     let cell = (((w - (cols as f32 - 1.0) * m.gap) / cols as f32).floor(), cell_h(rows));
     let used = (cols as f32 * cell.0 + (cols as f32 - 1.0) * m.gap, rows as f32 * cell.1 + (rows as f32 - 1.0) * m.gap);
-    let origin = (((w - used.0) / 2.0).floor(), top + ((avail - used.1) / 2.0).floor());
+    // under a room row the cards start one gutter below it, whatever is left over goes to the foot; without one they are centred
+    let origin = (((w - used.0) / 2.0).floor(), top + if room.is_some() { 0.0 } else { ((avail - used.1) / 2.0).floor() });
     Grid { cols, rows, cell, gap: m.gap, origin, heading: room, style, axis: Axis::Vertical, content: (w, h), peek: 0.0, large_h: m.large_h() }
 }
 
@@ -578,6 +579,20 @@ mod tests {
         let w = cols as f32 * col + (cols - 1) as f32 * 20.0;
         let h = rows as f32 * row + (rows - 1) as f32 * 20.0;
         ((w - 64.0).floor(), (h - 56.0).floor())
+    }
+
+    #[test]
+    fn under_the_room_row_the_first_row_of_cards_starts_one_gutter_below_it() {
+        for scale in [1.0, 1.5, 2.0] {
+            let m = Metrics::nominal(scale);
+            for h in [300.0, 420.0, 555.0, 700.0] {
+                let g = grid(900.0, h, true, &m);
+                if let Some(row) = g.heading {
+                    assert_eq!(g.origin.1, row, "{scale}x at {h}: the cards start where the room row and its gutter end");
+                    assert_eq!(row, m.room_tray_h() + m.gap);
+                }
+            }
+        }
     }
 
     #[test]

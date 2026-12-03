@@ -726,9 +726,9 @@ fn fade(kit: &Kit, group: &Group, from: f32, to: f32, ms: u32) -> Result<Motion,
 }
 
 /// The clip of the viewport the cards scroll under, in the content box, and how it fades. Across the scroll it leaves a margin for a lifted
-/// card's growth and its shadow. Along it the view is the grid's own, and a third of a card of it fades at the top where the cards have
-/// scrolled under the room row and at the foot where more follow; an end with nothing beyond it is as tight as a gutter, so that a card at the
-/// end is never cut or faded.
+/// card's growth and its shadow. Along it the view is the grid's own: the foot fades by a third of a card where more follow, and the top
+/// never does, for the view moves by whole rows and the row at the top is whole, a gutter under the room row. An end with nothing beyond it is
+/// as tight as a gutter, so that a card at the end is never cut or faded.
 fn viewport_clip(plan: &Plan, _off: usize, feather: (bool, bool), w: f32) -> (Rect, Edges) {
     let g = &plan.grid;
     let mx = PAD_SIDE - 8.0;
@@ -736,7 +736,8 @@ fn viewport_clip(plan: &Plan, _off: usize, feather: (bool, bool), w: f32) -> (Re
     let fade = (g.cell.1 / 3.0).round();
     let top = g.origin.1;
     let view = plan.view_h();
-    let (y0, t) = if feather.0 { (top, fade) } else { (top - near, 0.0) };
+    // the top never fades: the view moves by whole rows, so the row at the top is whole and a gutter under the room row
+    let (y0, t) = (top - near, 0.0);
     let (y1, b) = if feather.1 { (top + view, fade) } else { (top + view + near, 0.0) };
     (Rect { x: -mx, y: y0, w: w + 2.0 * mx, h: y1 - y0 }, Edges::new(0.0, 0.0, t, b))
 }
@@ -770,7 +771,7 @@ fn line_specs(kit: &mut Kit, item: &Item, cell: &parts::Cell, caption: Option<&s
     let mut out = Vec::new();
     let cap = text_style(kit, Line::Caption, ink2, false);
     let caps = match (h.caption, caption) {
-        (Some(f), Some(t)) => wrap_to(&mut kit.ui.fonts, &t.to_uppercase(), cap.ty, f.w, usize::from(h.caption_lines)).into_iter().map(|l| ellipsise(&mut kit.ui.fonts, &l, cap.ty, f.w)).collect(),
+        (Some(f), Some(t)) => wrap_to(&mut kit.ui.fonts, t, cap.ty, f.w, usize::from(h.caption_lines)).into_iter().map(|l| ellipsise(&mut kit.ui.fonts, &l, cap.ty, f.w)).collect(),
         _ => Vec::new(),
     };
     for k in 0..2 {

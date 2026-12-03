@@ -1,4 +1,4 @@
-//! The glass slider: the one control for tabs and for a choice among a few words or icons. A recessed pill-shaped tray (the theme's inset
+//! The glass slider: the one control for tabs and for a choice among a few words or icons. A recessed tray with the cards' rounded corners (the theme's inset
 //! well) holds the segments; the chosen one is a raised glass pill that slides between them on the flowing focus's critically damped
 //! spring, retargetable mid-flight. Nothing else marks a choice: no underline, bar or mark.
 //!
@@ -18,7 +18,7 @@ use super::lint::Lint;
 use super::button::faded;
 use super::pane::{PaneKind, decorate};
 use compositor_protocol::{Backdrop, Ease, Edges, Glass, GroupPose, PoseBinding, PoseProperties, Props, Rect, Rgba};
-use lumatv_tokens::TypeRole;
+use lumatv_tokens::{Radius, TypeRole};
 use ui::components::Align;
 use ui::components::text::{Run, line_height};
 use ui::components::text_layer::{Item, TextLayer};
@@ -59,6 +59,8 @@ pub struct Dims {
     pub height: f32,
     /// The air between the tray's edge and the pill, at the ends and above and below. It holds the pill's lift.
     pub inset: f32,
+    /// The tray's corner: the radius the cards use, as the kit scales it for glass of this height.
+    pub radius: f32,
     /// The air between a label and the edge of its segment, each side.
     pub pad: f32,
     /// How far an edge that has more fades.
@@ -73,7 +75,12 @@ impl Dims {
     pub fn of(kit: &Kit, role: TypeRole) -> Self {
         let inset = kit.space(1);
         let height = kit.tokens.target.max(kit.line(role) + 2.0 * kit.space(2) + 2.0 * inset).ceil();
-        Dims { height, inset, pad: kit.space(4), fade: (height * 0.75).round(), glyph: (height * 0.45).round(), min_seg: height }
+        Dims { height, inset, radius: kit.tokens.radius(Radius::Tile).min(height / 2.0).floor(), pad: kit.space(4), fade: (height * 0.75).round(), glyph: (height * 0.45).round(), min_seg: height }
+    }
+
+    /// The pill's corner: the tray's less the inset between them, so that the two corners share a centre.
+    pub fn pill_radius(&self) -> f32 {
+        (self.radius - self.inset).max(0.0)
     }
 
     /// The pill's height.
@@ -258,9 +265,9 @@ fn tray_tint(kit: &Kit) -> Rgba {
 }
 
 /// The well the segments sit in: the theme's inset material over the quiet track colour.
-fn tray_glass(kit: &Kit, h: f32) -> Glass {
+fn tray_glass(kit: &Kit, radius: f32) -> Glass {
     let pair = kit.ui.look.material(SmartMaterial::TimerDialWell, &ControlState::default(), MaterialContext::Nested);
-    let mut glass = Glass { corner_radius: (h / 2.0).floor(), tint: tray_tint(kit), backdrop: Backdrop::None, tint_gradient: None, ..pair.rest };
+    let mut glass = Glass { corner_radius: radius, tint: tray_tint(kit), backdrop: Backdrop::None, tint_gradient: None, ..pair.rest };
     let depth = kit.tokens.depth_scale.max(0.0);
     if let Some(d) = &mut glass.depth {
         d.offset *= depth;
@@ -270,11 +277,11 @@ fn tray_glass(kit: &Kit, h: f32) -> Glass {
 }
 
 /// The raised pill: the card's lit glass, on a sheet that already has the blur (no backdrop of its own).
-fn pill_glass(kit: &Kit, h: f32) -> Glass {
+fn pill_glass(kit: &Kit, radius: f32) -> Glass {
     let state = ControlState { focus_visible: true, ..ControlState::default() };
     let pair = kit.ui.look.material(SmartMaterial::Card, &state, MaterialContext::Nested);
     let glass = Glass {
-        corner_radius: (h / 2.0).floor(),
+        corner_radius: radius,
         tint: kit.ui.look.colour(PaletteRole::GlassRaised),
         edge: kit.tokens.extra(kit.mode).glass_focus_edge,
         backdrop: Backdrop::None,
@@ -336,12 +343,15 @@ impl Segmented {
         let layout = Layout::new(&want, dims, spec.ask);
         let other = |e: ui::error::UiError| std::io::Error::other(format!("{e}"));
         let scene = kit.ui.scene.clone();
-        let tray = under(kit, parent, || scene.glass(layout.tray.round() as u32, dims.height as u32, z, tray_glass(kit, dims.height), Props::at(at.0, at.1)));
+        let tray = under(kit, parent, || scene.glass(layout.tray.round() as u32, dims.height as u32, z, tray_glass(kit, dims.radius), Props::at(at.0, at.1)));
         let parent_id = parent.map(Group::id);
         let (clip, content) = if layout.max_scroll() > 0.0 {
             let ext = dims.height;
             let clip = scene.group(parent_id, GroupPose::IDENTITY).map_err(other)?;
-            clip.set_clip_feathered(Some(Rect { x: at.0, y: at.1 - ext, w: layout.tray, h: dims.height + 2.0 * ext }), Edges::NONE);
+            // the edge that has more fades from the start: a row that is not scrolled never reaches `pan_to`, and would be cut hard
+            let (more_left, more_right) = layout.fades(0.0);
+            let fade = |on: bool| if on { dims.fade } else { 0.0 };
+            clip.set_clip_feathered(Some(Rect { x: at.0, y: at.1 - ext, w: layout.tray, h: dims.height + 2.0 * ext }), Edges::new(fade(more_left), fade(more_right), 0.0, 0.0));
             let content = scene.group(Some(clip.id()), GroupPose::IDENTITY).map_err(other)?;
             (Some(clip), Some(content))
         } else {
@@ -357,7 +367,7 @@ impl Segmented {
         };
         let pill_h = dims.pill_h();
         let first_w = layout.w.first().copied().unwrap_or(dims.min_seg).round() as u32;
-        let pill = under(kit, pill_group.as_ref().or(host), || scene.glass(first_w, pill_h as u32, z + 1, pill_glass(kit, pill_h), Props { visible: false, opacity: 0.0, ..Props::at(at.0, at.1 + dims.inset) }));
+        let pill = under(kit, pill_group.as_ref().or(host), || scene.glass(first_w, pill_h as u32, z + 1, pill_glass(kit, dims.pill_radius()), Props { visible: false, opacity: 0.0, ..Props::at(at.0, at.1 + dims.inset) }));
         let mut icons = Vec::new();
         for (i, l) in spec.labels.iter().enumerate() {
             icons.push(match l {
@@ -499,7 +509,7 @@ impl Segmented {
                     let h = self.layout.dims.pill_h();
                     let scene = kit.ui.scene.clone();
                     let rest = Props { visible: true, opacity: 1.0, ..self.pill_props(kit) };
-                    self.pill = under(kit, Some(group), || scene.glass(width, h as u32, self.z + 1, pill_glass(kit, h), rest));
+                    self.pill = under(kit, Some(group), || scene.glass(width, h as u32, self.z + 1, pill_glass(kit, self.layout.dims.pill_radius()), rest));
                     self.pill_w = width;
                 }
             }
@@ -686,6 +696,8 @@ mod tests {
             }
             let p = l.pill(1);
             assert_eq!((p.y, p.h), (d.inset, d.height - 2.0 * d.inset));
+            assert!(d.radius < d.height / 2.0 && d.radius > 0.0, "{scale}x: a rounded rectangle, not a pill: {d:?}");
+            assert_eq!(d.pill_radius(), d.radius - d.inset, "{scale}x: the corners share a centre");
         }
     }
 
@@ -874,5 +886,17 @@ mod tests {
         assert!(seg.x >= c.frame().x && seg.x + seg.w <= c.frame().right());
         assert_eq!(c.layout().fades(c.scroll()), (true, false), "more to the left, nothing to the right");
         assert_eq!(c.at(seg.x - c.frame().x + 1.0), Some(last));
+    }
+
+    #[test]
+    fn a_hug_row_that_has_not_scrolled_fades_at_its_right_edge_and_never_cuts_it_hard() {
+        let (mut h, mut kit) = testkit::kit(1.0);
+        let spec = Spec { labels: words(&["All", "Backyard", "Dining Room", "Exterior", "Front Yard", "Garage"]), ask: Ask::Hug(360.0), role: TypeRole::Label, dimmed: false };
+        let mut c = Segmented::new(&mut kit, None, (20.0, 10.0), 0, spec).unwrap();
+        c.set(&mut kit, State { chosen: Some(0), ..State::default() }, true).unwrap();
+        h.commit();
+        assert_eq!(c.scroll(), 0.0);
+        let pose = c.clip.as_ref().expect("a row that scrolls has its clip").pose_at(4_000_000_000);
+        assert!(pose.feather.right >= c.layout().dims.fade && pose.feather.left == 0.0, "{:?}", pose.feather);
     }
 }

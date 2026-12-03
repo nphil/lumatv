@@ -2483,6 +2483,39 @@ mod tests {
         std::mem::forget(h);
     }
 
+    /// The card in front is raised glass, bigger than its cell: after entering the card, after an arrow and after the cards glide to new places.
+    #[test]
+    fn the_card_in_front_shows_its_lift_after_entering_moving_and_a_glide() {
+        let (h, mut kit) = testkit::kit_in(Mode::Dark, 1.0);
+        let mut engine = Engine::new(&kit).expect("an engine");
+        let mut home = smart_home(json!({"state": "connected", "words": "9 things", "tiles": smart_tiles(9)}));
+        let mut s = HomeSurface::new(1000);
+        s.dirs(&testkit::module_dir(), std::path::Path::new("/nonexistent"));
+        s.apply(&mut kit, &mut engine, &mut home, 2300).expect("Home drawn");
+        let plates = |s: &HomeSurface, engine: &Engine| -> Vec<(String, Frame, Option<Frame>)> {
+            s.cards.iter().flat_map(|c| if let Content::OnHome(oh) = &c.content { oh.plates(engine, 20_000_000_000) } else { Vec::new() }).collect()
+        };
+        let mut at = enter_smart_card_at(&mut home, "light.lamp", 2400);
+        s.apply(&mut kit, &mut engine, &mut home, at).expect("the card entered");
+        let front = |home: &Home| home.smart_of("smart").and_then(|s| s.focused().map(|i| s.items()[i].id.clone())).expect("a card in front");
+        let check = |s: &HomeSurface, engine: &Engine, home: &Home, when: &str| {
+            let id = front(home);
+            let all = plates(s, engine);
+            assert!(all.iter().any(|(k, f, _)| *k == id && f.w > 0.0), "{when}: the lift of {id} is drawn, not {all:?}");
+        };
+        check(&s, &engine, &home, "after entering");
+        at += 300;
+        press(&mut home, "right", at);
+        at += 100;
+        s.apply(&mut kit, &mut engine, &mut home, at).expect("the focus moved");
+        check(&s, &engine, &home, "after an arrow");
+        home.update(&Input::Helper { topic: "onhome_arrange".into(), data: json!({"profile": "p", "rev": 5, "view": "All", "order": [], "pins": {"All": ["light.desk"]}, "hidden": [], "sizes": {}}) }, at + 100);
+        at += 200;
+        s.apply(&mut kit, &mut engine, &mut home, at).expect("the cards glide");
+        check(&s, &engine, &home, "after a glide");
+        std::mem::forget(h);
+    }
+
     /// A long card with every kind, walked down to its end and back, stays inside what the scene may hold (512 layers, 256 groups, 64 tracks).
     #[test]
     fn a_full_smart_home_card_walked_to_its_end_stays_inside_the_scene_limits() {
