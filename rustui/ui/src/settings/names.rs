@@ -4,6 +4,58 @@
 
 pub type Table = &'static [(&'static str, &'static str)];
 
+/// A row or page LumaTV names in plain words where LG's name says little: the row's id (or LG's setting key), LG's own name and ours.
+pub struct Plain {
+    pub key: &'static str,
+    pub lg: &'static str,
+    pub plain: &'static str,
+}
+
+/// Every plain name, once (`design/settings-map.md`). A page takes its row's label from [`plain`] and its help from [`help`], so the
+/// name a person reads is the plain one and LG's is in the help text. A key is the row's id, or the setting key it writes.
+pub const PLAIN: &[Plain] = &[
+    Plain { key: "picture.dynamicContrast", lg: "Auto Dynamic Contrast", plain: "Dynamic contrast" },
+    Plain { key: "finetune", lg: "Fine Tune", plain: "Fine-tune colours" },
+    Plain { key: "signalling", lg: "HDMI Signalling", plain: "HDMI signalling" },
+    Plain { key: "sound.soundOutputDigital", lg: "Digital sound output", plain: "Digital audio format" },
+    Plain { key: "general.tvOnSound", lg: "TV Power Sound Volume", plain: "Start-up sound volume" },
+    Plain { key: "sound.tvSetupConfiguration", lg: "Installation Type", plain: "TV stand or wall" },
+    Plain { key: "hdmiaudio", lg: "Select HDMI Input Audio Format", plain: "HDMI audio format" },
+    Plain { key: "sound.digitalAudioPriority", lg: "DTV Audio Setting", plain: "TV broadcast audio" },
+    Plain { key: "sound.lgSoundSync", lg: "LG Sound Sync", plain: "Soundbar link (LG Sound Sync)" },
+    Plain { key: "sound.soundAlive", lg: "TV Sound Mode Share", plain: "Share sound mode" },
+    Plain { key: "history", lg: "Delete Connection History", plain: "Forget wireless devices" },
+    Plain { key: "popups", lg: "Layout of pop-ups", plain: "Where pop-ups appear" },
+    Plain { key: "option.remoteSlowInput", lg: "Extend Pressing Time on Remote", plain: "Slower hand: longer key press" },
+    Plain { key: "time.noOperationAutoOff", lg: "No Operation Auto Off", plain: "Turn off when nothing is pressed" },
+    Plain { key: "time.autoOff15Min", lg: "No Signal Auto Off", plain: "Turn off with no signal" },
+    Plain { key: "time.autoOff2HourOnTimer", lg: "Auto Power Off after 4 Hours", plain: "Turn off after 4 hours" },
+    Plain { key: "option.quickStartMode", lg: "Quick Start+", plain: "Fast start" },
+    Plain { key: "avreset", lg: "AV reset", plain: "Reset picture and sound" },
+    Plain { key: "deletedata", lg: "Delete My Personal Information", plain: "Delete what LG collected" },
+    Plain { key: "privacy:held", lg: "LG privacy settings kept off", plain: "LG settings LumaTV keeps off" },
+    Plain { key: "privacy:ads", lg: "Block content recognition (ACR) and ads", plain: "Ads and recognition" },
+    Plain { key: "privacy:uploaders", lg: "Block telemetry uploads", plain: "Telemetry" },
+    Plain { key: "privacy:hosts", lg: "Block ad & tracker hosts", plain: "Ad hosts" },
+    Plain { key: "other.simplinkEnable", lg: "HDMI-CEC (SIMPLINK)", plain: "Control connected devices (HDMI-CEC)" },
+    Plain { key: "other.simplinkAutoPowerOn", lg: "Auto power sync", plain: "Switch on with the device" },
+    Plain { key: "general.noSignalScreenSaver", lg: "No signal image", plain: "When there is no signal" },
+    Plain { key: "other.qmsVrr", lg: "Quick Media Switching", plain: "Smooth frame rates (QMS)" },
+    Plain { key: "other.uhdDeepColor", lg: "HDMI Deep Color", plain: "HDMI deep colour" },
+    Plain { key: "other.444BypassHDMI", lg: "4:4:4 Pass Through", plain: "Full colour detail (4:4:4)" },
+];
+
+/// The plain name of the row `key`; a key that is not registered is a mistake in the page.
+pub fn plain(key: &str) -> &'static str {
+    PLAIN.iter().find(|p| p.key == key).map(|p| p.plain).unwrap_or_else(|| panic!("no plain name for {key}"))
+}
+
+/// `help` with LG's name for the row added, so a person who knows LG's menus can find it.
+pub fn help(key: &str, help: &str) -> String {
+    let lg = PLAIN.iter().find(|p| p.key == key).map(|p| p.lg).unwrap_or_else(|| panic!("no plain name for {key}"));
+    format!("{help} LG calls this \u{201c}{lg}\u{201d}.")
+}
+
 /// The name for `value` in `table`; the value itself when the table has none.
 pub fn name(table: Table, value: &str) -> String {
     table.iter().find(|(k, _)| *k == value).map_or_else(|| value.to_string(), |(_, n)| (*n).to_string())
@@ -174,5 +226,21 @@ mod tests {
         assert_eq!(picture_mode("hdrFilmMaker"), "Filmmaker");
         assert_eq!(picture_mode("normal"), "Standard");
         assert_eq!(picture_mode("dolbyHdrNew"), "dolbyHdrNew");
+    }
+}
+
+#[cfg(test)]
+mod plain_tests {
+    use super::*;
+
+    #[test]
+    fn a_plain_name_is_registered_once_and_says_where_lgs_name_went() {
+        let mut keys: Vec<&str> = PLAIN.iter().map(|p| p.key).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), PLAIN.len(), "one entry per key");
+        assert!(PLAIN.iter().all(|p| p.plain != p.lg), "a plain name is a different name");
+        assert_eq!(plain("finetune"), "Fine-tune colours");
+        assert_eq!(help("finetune", "Saturation of each colour."), "Saturation of each colour. LG calls this \u{201c}Fine Tune\u{201d}.");
     }
 }

@@ -1,6 +1,6 @@
 //! The status bar's settings popover (`StatusBar.qml`, `popoverType: "settings"`): a glass panel under the gear with the wallpaper's motion in
 //! live rows. Up and Down move, Left and Right change the value of the row and Home behind shows it at once (the cards and the dock step back so
-//! the wallpaper is seen), OK on a toggle turns it and OK on "TV settings" opens LG's. What was changed is written to the
+//! the wallpaper is seen), OK on a toggle turns it and OK on "TV settings" opens LumaTV's Settings. What was changed is written to the
 //! owner's theme when the popover closes (`wallpaperMotion`, one level deep).
 //!
 //! The rows share their ranges with the GPU wallpaper consumer; changes are previewed live and persisted on close.

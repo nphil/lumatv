@@ -127,6 +127,35 @@ impl Page {
         self
     }
 
+    /// Takes the place of section `id` on the rail: its title, glyph and tabs are the section table's.
+    pub fn section(mut self, id: &str) -> Self {
+        let s = super::pages::sections::get(id).unwrap_or_else(|| panic!("no section {id}"));
+        assert_eq!(self.id, s.id, "a section's page has the section's id");
+        self.title = s.title;
+        self.icon = s.icon;
+        self.tabs = s.tabs;
+        self.rail = true;
+        self
+    }
+
+    /// Takes the title and glyph of section `id` and its place on the rail, and keeps the page's own tabs: a page whose rows have not yet
+    /// moved to the section's tabs (its group slice makes the move and calls [`Page::section`] instead).
+    pub fn section_head(mut self, id: &str) -> Self {
+        let s = super::pages::sections::get(id).unwrap_or_else(|| panic!("no section {id}"));
+        assert_eq!(self.id, s.id, "a section's page has the section's id");
+        self.title = s.title;
+        self.icon = s.icon;
+        self.rail = true;
+        self
+    }
+
+    /// A page that was a section of its own and is now reached from inside another: a child of `parent`, off the rail.
+    pub fn demoted(mut self, parent: &'static str) -> Self {
+        self.rail = false;
+        self.parent = Some(parent);
+        self
+    }
+
     pub fn parent(mut self, parent: &'static str) -> Self {
         self.parent = Some(parent);
         self

@@ -321,7 +321,8 @@ mod tests {
             host.apply(&mut kit, &mut engine, false, 2000, 2_000_000_000).unwrap_or_else(|e| panic!("Settings is drawn in what Home leaves at {scale}: {e}"));
             assert!(!scene.take_overflow(), "no layer was refused at {scale}");
             let used = before - kit.room().groups;
-            assert!(used <= 16, "{used} groups at {scale}");
+            // the nine rail rows are all in view at 200% now (21 groups measured there), within the 32 left
+            assert!(used <= 24, "{used} groups at {scale}");
             let built = host.state()["settings"]["built"].as_u64().unwrap();
             assert!(if scale == 1.0 { built == 7 } else { built >= 4 }, "{built} rows of the page are drawn at {scale}");
         }

@@ -1871,7 +1871,7 @@ impl Home {
             Layer::Picker => self.picker_key(name, dir, out),
             Layer::Menu => self.menu_key(name, out),
             Layer::Confirm => self.confirm_key(name, dir, out),
-            Layer::Popover => self.popover_key(name, dir, out),
+            Layer::Popover => self.popover_key(name, dir),
             Layer::Weather => self.weather_key(name, dir, out),
             Layer::OnHome => self.sheet_key(name, out),
             Layer::None => self.home_key(name, dir, out),
@@ -3103,7 +3103,7 @@ impl Home {
     }
 
     /// A row did something: a value changed (the theme has it now, so Home behind shows it), or an action goes.
-    fn popover_done(&mut self, done: Done, out: &mut Vec<Effect>) {
+    fn popover_done(&mut self, done: Done) {
         match done {
             Done::Nothing => {}
             Done::Changed(key, value) => {
@@ -3115,7 +3115,7 @@ impl Home {
             Done::TvSettings => {
                 self.wallpaper_return_settings = false;
                 self.close_layer();
-                self.start_app("com.palm.app.settings", &json!({}), "Settings", out);
+                self.requests.push(Request::Settings);
             }
         }
     }
@@ -3172,7 +3172,7 @@ impl Home {
         self.motion_reduced = reduced;
     }
 
-    fn popover_key(&mut self, name: &str, dir: Option<Dir>, out: &mut Vec<Effect>) {
+    fn popover_key(&mut self, name: &str, dir: Option<Dir>) {
         let wm = self.theme.get("wallpaperMotion").cloned().unwrap_or(Value::Null);
         let done = match (name, dir) {
             ("back", _) => {
@@ -3191,21 +3191,21 @@ impl Home {
             ("ok", _) => self.popover.as_mut().map_or(Done::Nothing, |p| p.press(&wm)),
             _ => Done::Nothing,
         };
-        self.popover_done(done, out);
+        self.popover_done(done);
         if self.layer == Layer::Popover {
             self.register_popover();
         }
     }
 
     /// A click on a row of the popover: a slider takes a step up, a toggle turns, an action goes (OK on it).
-    fn popover_click(&mut self, id: Id, out: &mut Vec<Effect>) {
+    fn popover_click(&mut self, id: Id) {
         let Some(i) = id.0.checked_sub(popover::ROW_ID).filter(|i| (*i as usize) < popover::ROWS.len()).map(|i| i as usize) else { return };
         let wm = self.theme.get("wallpaperMotion").cloned().unwrap_or(Value::Null);
         let done = self.popover.as_mut().map_or(Done::Nothing, |p| {
             p.index = i;
             if matches!(p.def().kind, popover::Kind::Slider { .. }) { p.adjust(1, &wm) } else { p.press(&wm) }
         });
-        self.popover_done(done, out);
+        self.popover_done(done);
         if self.layer == Layer::Popover {
             self.register_popover();
         }
@@ -3472,7 +3472,7 @@ impl Home {
             // the popover: a click is the row it is on, and a click anywhere else puts it away
             if self.layer == Layer::Popover {
                 match self.focus.click(x, y) {
-                    Some(id) => self.popover_click(id, out),
+                    Some(id) => self.popover_click(id),
                     None => self.close_layer(),
                 }
                 self.redraw(out);
@@ -6161,7 +6161,8 @@ mod tests {
             press(&mut h, "down", 2300 + i * 40);
         }
         let out = press(&mut h, "ok", 2900);
-        assert!(out.iter().any(|e| matches!(e, Effect::Luna { payload, .. } if payload["id"] == "com.palm.app.settings")), "TV settings: LG's");
+        assert!(!out.iter().any(|e| matches!(e, Effect::Luna { .. })), "TV settings never launches LG's app");
+        assert!(h.take_requests().contains(&Request::Settings), "it opens LumaTV's Settings");
         assert!(notes_of(&mut h).is_empty(), "no launch screen for it");
         // the pointer: a click on a slider's row is a step up, on the toggle it turns, away from the panel it closes
         gear(&mut h);

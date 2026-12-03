@@ -713,7 +713,7 @@ impl Shell {
                 for r in self.home.take_requests() {
                     // the Settings and the drawer are other kinds' surfaces: routed to them when they are in the list
                     match r {
-                        crate::home::model::Request::Quick => self.open_panel_or_app(Which::Quick, self.kinds.quick, "com.palm.app.settings", now, acts),
+                        crate::home::model::Request::Quick => self.open_quick(now, acts),
                         crate::home::model::Request::Settings if self.kinds.settings => {
                             for e in self.settings.open(None, now) {
                                 self.carry(e, now, acts);
@@ -1746,7 +1746,7 @@ impl Shell {
                 // a banner's Inputs and Picture buttons: this process's input picker and quick panel when they are kinds of it, else what the
                 // compositor opens for the gear and Input when LumaTV's panels are not up (`system_ui.rs`: the Home Hub, LG's Settings)
                 crate::system::layer::Intent::OpenPicker => self.open_panel_or_app(Which::Picker, self.kinds.picker, "com.webos.app.homeconnect", now, acts),
-                crate::system::layer::Intent::OpenQuick => self.open_panel_or_app(Which::Quick, self.kinds.quick, "com.palm.app.settings", now, acts),
+                crate::system::layer::Intent::OpenQuick => self.open_quick(now, acts),
                 // the channel banner's Guide button: this process's guide, never LG's (the button is LG's OK banner's own, which launches it)
                 crate::system::layer::Intent::OpenGuide if self.kinds.guide => {
                     for e in self.guide.guide_key(now) {
@@ -1756,6 +1756,19 @@ impl Shell {
                 }
                 crate::system::layer::Intent::OpenGuide => acts.push(Act::Log("channel banner: the guide is not this process's".into())),
             }
+        }
+    }
+
+    /// The quick panel, or LumaTV's own Settings when the panel is not a kind of this process; never LG's Settings app.
+    fn open_quick(&mut self, now: u64, acts: &mut Vec<Act>) {
+        if self.kinds.quick {
+            let mut out = Vec::new();
+            self.panels.show(Which::Quick, false, &self.kinds, now, &mut out);
+            for e in out {
+                self.carry(e, now, acts);
+            }
+        } else if self.kinds.settings {
+            self.settings_open(None, now, acts);
         }
     }
 

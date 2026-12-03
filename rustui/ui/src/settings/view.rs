@@ -40,8 +40,6 @@ pub struct RailRow {
     /// The section whose page is in front (its tile in the accent).
     pub selected: bool,
     pub focused: bool,
-    /// "More in LG settings": a label only.
-    pub lg: bool,
 }
 
 /// The picture over a page's rows: the saver as it is drawn (`face`), what the focused row would put on it and how, and the name of the

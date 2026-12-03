@@ -560,10 +560,6 @@ impl Panels {
             };
             opened_settings = true;
             self.events.push(("settings.open".into(), json!({"page": page})));
-            if !kinds.settings {
-                // LumaTV's Settings is not this process's to open (the QML Home has it): LG's Settings is what opens
-                out.push(Effect::Luna { tag: super::env::tags::SETTINGS, uri: "luna://com.webos.applicationManager/launch".into(), payload: json!({"id": "com.palm.app.settings"}), subscribe: false });
-            }
         }
         self.events.extend(o.events);
         self.typed.extend(o.typed);

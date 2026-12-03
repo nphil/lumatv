@@ -8,6 +8,7 @@
 
 use super::ctx::{Ctx, Who};
 use super::page::{Page, Read};
+use super::pages::sections::SECTIONS;
 use super::row::{Arg, Ask, ChoiceSpec, Kind, Op, PageArg, Row, ShellRequest};
 use super::src::{Bag, Owner, Tags, Topics, ours};
 use super::view::{AnswerView, Bar, PageView, RailRow, SheetView, StopView, View, Zone};
@@ -25,8 +26,6 @@ pub const HOLD_MS: u64 = 700;
 const CLOCK_MS: u64 = 15_000;
 /// A page's reads are not asked again within this long of the last time (keys and sections are walked quickly).
 const READ_AGAIN_MS: u64 = 1500;
-/// LG's own Settings app.
-pub const LG_APP: &str = "com.palm.app.settings";
 
 /// A key of the remote, as Settings takes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +57,7 @@ impl K {
 pub enum Target {
     /// The way back in the bar.
     Back,
-    /// A row of the rail (the last is LG's).
+    /// A row of the rail.
     Rail(usize),
     /// A tab of the page.
     Tab(usize),
@@ -186,7 +185,9 @@ fn merge_section(into: &mut Value, patch: &Value) {
 
 impl Model {
     pub fn new(pages: Vec<Page>, theme: Value, layout: Value) -> Self {
-        let sections: Vec<usize> = pages.iter().enumerate().filter(|(_, p)| p.rail).map(|(i, _)| i).collect();
+        let mut sections: Vec<usize> = pages.iter().enumerate().filter(|(_, p)| p.rail).map(|(i, _)| i).collect();
+        // the rail runs in the section table's order whatever the order the pages are listed in
+        sections.sort_by_key(|i| SECTIONS.iter().position(|s| s.id == pages[*i].id).unwrap_or(usize::MAX));
         let current = sections.first().map_or(String::new(), |i| pages[*i].id.to_string());
         Model {
             pages,
@@ -253,9 +254,9 @@ impl Model {
         self.open
     }
 
-    /// The rail's rows are the sections and the last is LG's.
+    /// The rail's rows are the sections.
     pub fn rail_count(&self) -> usize {
-        self.sections.len() + 1
+        self.sections.len()
     }
 
     pub fn current(&self) -> &str {
@@ -536,7 +537,11 @@ impl Model {
     /// the focus. An id this Settings has no page for leaves it where it was.
     fn go_to(&mut self, id: &str, now: u64, out: &mut Vec<Effect>) {
         let Some(page) = self.page(id) else { return };
-        let parent = page.parent.unwrap_or(page.id);
+        let mut parent = page.parent.unwrap_or(page.id);
+        // a page under a page that is itself under a section lights that section
+        while let Some(up) = self.page(parent).and_then(|p| p.parent) {
+            parent = up;
+        }
         if let Some(i) = self.sections.iter().position(|s| self.pages[*s].id == parent) {
             self.rail_index = i;
         }
@@ -911,26 +916,28 @@ impl Model {
         ask.answers.get(i).map(|a| a.then.clone()).unwrap_or_default()
     }
 
-    fn up_ops(&mut self) -> Vec<Op> {
-        let target = match self.trail.last() {
+    /// The page Back returns to: the one this was opened from, else the section in front. The back pill names it, so a renamed section
+    /// is named by its new title everywhere.
+    fn back_target(&self) -> String {
+        match self.trail.last() {
             Some(t) => t.clone(),
             None => self.sections.get(self.rail_index).map(|i| self.pages[*i].id.to_string()).unwrap_or_default(),
-        };
-        vec![Op::Open { page: target, arg: PageArg::None }]
+        }
+    }
+
+    fn up_ops(&mut self) -> Vec<Op> {
+        vec![Op::Open { page: self.back_target(), arg: PageArg::None }]
     }
 
     fn rail_key(&mut self, k: K, now: u64, out: &mut Vec<Effect>) -> Vec<Op> {
-        let last = self.rail_count() - 1;
+        let last = self.rail_count().saturating_sub(1);
         match k {
             K::Up => self.rail_to(self.rail_index.saturating_sub(1), now, out),
             K::Down => self.rail_to((self.rail_index + 1).min(last), now, out),
             K::Back => return vec![Op::Leave],
-            K::Ok if self.rail_index >= self.sections.len() => return vec![Op::Launch { app: LG_APP.into(), params: json!({}) }],
             K::Ok | K::Right => {
-                if self.rail_index < self.sections.len() {
-                    self.zone = Zone::Page;
-                    self.reset_page(now, out);
-                }
+                self.zone = Zone::Page;
+                self.reset_page(now, out);
             }
             K::Left => {}
         }
@@ -1020,10 +1027,6 @@ impl Model {
                     return Vec::new();
                 }
                 self.rail_to(i, now, out);
-                self.zone = Zone::Rail;
-                if i >= self.sections.len() {
-                    return vec![Op::Launch { app: LG_APP.into(), params: json!({}) }];
-                }
                 self.zone = Zone::Page;
                 self.reset_page(now, out);
                 Vec::new()
@@ -1302,20 +1305,10 @@ impl Model {
                     summary: self.summary_of(p),
                     selected: i == self.rail_index,
                     focused: self.zone == Zone::Rail && i == self.rail_index,
-                    lg: false,
                 }
             })
-            .chain(std::iter::once(RailRow {
-                id: "lg".into(),
-                title: "More in LG settings".into(),
-                icon: "square-arrow-out-up-right".into(),
-                summary: String::new(),
-                selected: false,
-                focused: self.zone == Zone::Rail && self.rail_index >= self.sections.len(),
-                lg: true,
-            }))
             .collect();
-        let page = if self.rail_index < self.sections.len() { self.page_view() } else { None };
+        let page = self.page_view();
         let sheet = self.sheet.as_ref().map(|s| match s {
             Sheet::Confirm { ask, index } => SheetView::Confirm {
                 icon: ask.icon.clone(),
@@ -1372,7 +1365,7 @@ impl Model {
             Stop::Tabs => StopView::Tabs,
             Stop::Row(rid) => rows.iter().position(|r| r.id == *rid).map_or(StopView::None, StopView::Row),
         };
-        let back = Some(page.back.to_string()).filter(|b| !b.is_empty());
+        let back = page.parent.map(|_| self.back_target()).and_then(|id| self.page(&id).map(|p| p.title.to_string()));
         let figure = page.figure.and_then(|f| f(&ctx)).map(|mut fig| {
             // what the focused row holds, or the option its picker is on: the picture shows it before it is chosen
             let focused = match stop {
@@ -1922,14 +1915,14 @@ mod tests {
     }
 
     #[test]
-    fn it_opens_on_the_rail_with_the_pages_summaries_and_lgs_row_last() {
+    fn it_opens_on_the_rail_with_the_pages_summaries() {
         let mut m = model();
         let fx = m.open(None, 1000);
         let v = m.view();
         assert!(v.open && v.zone == Zone::Rail);
-        assert_eq!(v.rail.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), vec!["Alpha", "Beta", "More in LG settings"]);
+        assert_eq!(v.rail.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), vec!["Alpha", "Beta"]);
         assert_eq!(v.rail[0].summary, "off", "the rail's second line is the page's own summary");
-        assert!(v.rail[0].focused && v.rail[0].selected && v.rail[2].lg);
+        assert!(v.rail[0].focused && v.rail[0].selected);
         // the first reads go out one at a time: the net subscription and the pointer, then the page's keys
         let luna: Vec<&Effect> = fx.iter().filter(|e| matches!(e, Effect::Luna { .. })).collect();
         assert!(luna.iter().any(|e| matches!(e, Effect::Luna { uri, subscribe: true, .. } if uri.ends_with("connectionmanager/getStatus"))));
@@ -1937,6 +1930,89 @@ mod tests {
             luna.iter().any(|e| matches!(e, Effect::Luna { uri, payload, .. } if uri.ends_with("getSystemSettings") && payload["category"] == "general")),
             "{luna:?}"
         );
+    }
+
+    /// Choosing a section, a tab or a sheet puts nothing in flight from elsewhere: a layer that moves after it starts where it was
+    /// before it, and a layer that is new does not move (the round 1 fly-in fix, `7e509f56`, for every surface of Settings).
+    #[test]
+    fn choosing_a_section_a_tab_or_a_sheet_starts_every_layer_where_it_is() {
+        use ui::reference::flatten;
+        const FAR: u64 = 5_000_000_000;
+        let (mut h, mut kit) = crate::kit::testkit::kit(1.0);
+        kit.refresh_hz = 120.0;
+        let mut engine = crate::kit::Engine::new(&kit).unwrap();
+        let mut surface = crate::settings::surface::SettingsSurface::new(0);
+        let mut m = model();
+        let mut t = 1_000u64;
+        m.open(None, t);
+        let mut settle = |m: &Model, h: &mut ui::testing::Harness, kit: &mut crate::kit::Kit, t: &mut u64| loop {
+            let ns = kit.ui.scene.now_ns();
+            surface.apply(kit, &mut engine, &m.view(), false, *t, ns).unwrap();
+            h.commit();
+            let Some(due) = surface.due_at() else { break };
+            *t = due.max(*t + 1);
+            surface.tick(&mut engine, *t);
+        };
+        settle(&m, &mut h, &mut kit, &mut t);
+        let steps: [(&str, Vec<&str>); 6] = [
+            ("the next section", vec!["down"]),
+            ("back to the first", vec!["up"]),
+            ("into the page", vec!["right"]),
+            ("the next tab", vec!["up", "right"]),
+            ("a sheet by the hold of OK", vec![]),
+            ("a question", vec![]),
+        ];
+        for (what, keys) in steps {
+            let before = h.all();
+            t += 1_000;
+            for k in keys {
+                press(&mut m, k, t);
+                t += 100;
+            }
+            if what.starts_with("a sheet") {
+                press(&mut m, "left", t);
+                press(&mut m, "down", t + 50);
+                m.update(&Input::Key { name: "ok".into(), down: true, repeat: false }, t + 100);
+                m.update(&Input::Tick, t + 100 + HOLD_MS);
+                m.update(&Input::Key { name: "ok".into(), down: false, repeat: false }, t + 200 + HOLD_MS);
+                assert!(m.view().sheet.is_some(), "{what}: a sheet is up");
+                t += 300 + HOLD_MS;
+            } else if what == "a question" {
+                press(&mut m, "back", t);
+                for _ in 0..5 {
+                    t += 100;
+                    press(&mut m, "down", t);
+                }
+                t += 100;
+                press(&mut m, "ok", t);
+                assert!(m.view().sheet.is_some(), "{what}: a sheet is up");
+            }
+            settle(&m, &mut h, &mut kit, &mut t);
+            let after = h.all();
+            let was = flatten(&before, 0, FAR);
+            let (start, rest) = (flatten(&after, 0, 0), flatten(&after, 0, FAR));
+            // a settle of a few pixels is not a flight
+            const SETTLE: f32 = 8.0;
+            for r in &rest {
+                let s = start.iter().find(|l| l.id == r.id).unwrap();
+                let (dx, dy) = ((s.props.x - r.props.x).abs(), (s.props.y - r.props.y).abs());
+                if dx <= 0.5 && dy <= 0.5 {
+                    continue;
+                }
+                match was.iter().find(|l| l.id == r.id) {
+                    None => assert!(dx < SETTLE && dy < SETTLE, "{what}: layer {:?} ({:?}) is new and flies in from ({}, {}) to ({}, {})", r.id, r.content, s.props.x, s.props.y, r.props.x, r.props.y),
+                    Some(w) => assert!(
+                        (s.props.x - w.props.x).abs() < 0.5 && (s.props.y - w.props.y).abs() < 0.5,
+                        "{what}: layer {:?} starts at ({}, {}), not where it was ({}, {})",
+                        r.id,
+                        s.props.x,
+                        s.props.y,
+                        w.props.x,
+                        w.props.y
+                    ),
+                }
+            }
+        }
     }
 
     #[test]
@@ -1948,24 +2024,11 @@ mod tests {
         press(&mut m, "down", 100);
         assert_eq!((m.rail_index(), m.current()), (1, "beta"));
         press(&mut m, "down", 200);
-        press(&mut m, "down", 300);
-        assert_eq!(m.rail_index(), 2, "the last row is LG's");
-        assert!(m.view().page.is_none(), "LG's row has no page");
+        assert_eq!((m.rail_index(), m.current()), (1, "beta"), "the rail stops at its last section");
         press(&mut m, "up", 400);
-        assert_eq!(m.current(), "beta");
-        press(&mut m, "up", 500);
+        assert_eq!(m.current(), "alpha");
         press(&mut m, "back", 600);
         assert_eq!(m.take_requests(), vec![ShellRequest::Close]);
-    }
-
-    #[test]
-    fn ok_on_the_last_rail_row_launches_lgs_settings_and_closes() {
-        let mut m = model();
-        m.open(None, 0);
-        press(&mut m, "down", 10);
-        press(&mut m, "down", 100);
-        press(&mut m, "ok", 200);
-        assert_eq!(m.take_requests(), vec![ShellRequest::Launch { app: "com.palm.app.settings".into(), params: json!({}) }, ShellRequest::Close]);
     }
 
     #[test]

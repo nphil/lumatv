@@ -220,7 +220,8 @@ impl ListArt {
                             *e = e.max(g.value_w);
                         }
                         if self.tight {
-                            g.h = (g.h - sz.s2).max(sz.row);
+                            // the rail never scrolls: at a large text size its rows share the list's height rather than keep a row's floor
+                            g.h = (g.h - sz.s2).max(sz.row).min((self.size.1 / rows.len() as f32).floor());
                         }
                         (g, None, false)
                     }

@@ -31,12 +31,14 @@ pub mod picture;
 pub mod plex;
 pub mod phone_remote;
 pub mod plugin_rows;
+pub mod plugins;
 pub mod prewarm;
 pub mod privacy;
 pub mod profiles;
 pub mod receiver;
 pub mod remote;
 pub mod saver;
+pub mod sections;
 pub mod sound;
 pub mod ssgw;
 pub mod support;
@@ -48,21 +50,25 @@ pub mod voice_assistant;
 pub mod weather_source;
 pub mod widgets;
 
-/// Every page: the rail's sections in the rail's order (Privacy and Profiles first, then LG's order), then the pages that hang under one.
+/// Every page: the nine sections in the table's order (`sections::SECTIONS`), then the pages that hang under one. A section whose page
+/// still has its own tabs takes only the section's title and glyph (`section_head`); its group slice moves the rows to the section's
+/// tabs and the page then calls `section`.
 pub fn all() -> Vec<Page> {
     vec![
-        privacy::page(),
-        profiles::page(),
-        picture::page(),
-        sound::page(),
-        inputs::page(),
+        picture::page().section_head("picture"),
+        sound::page().section("sound"),
+        inputs::page().section_head("inputs"),
+        network::page().section_head("network"),
+        remote::page().section("remote"),
+        home::page().section("look"),
+        profiles::page().section_head("profiles"),
+        plugins::page(),
+        system::page().section_head("system"),
+        // the sections they were are now pages of the section that holds their job
+        privacy::page().demoted("profiles"),
+        ai::page().demoted("profiles"),
+        ambient::page().demoted("picture"),
         game_optimizer::page(),
-        network::page(),
-        ambient::page(),
-        home::page(),
-        remote::page(),
-        ai::page(),
-        system::page(),
         prewarm::page(),
         privacy::held(),
         profiles::person(),

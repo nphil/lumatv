@@ -62,15 +62,21 @@ pub struct Geometry {
 }
 
 impl Geometry {
-    pub fn of(kit: &Kit, sz: &Sizes) -> Self {
+    pub fn of(kit: &mut Kit, sz: &Sizes) -> Self {
         let title = kit.line(TypeRole::Title);
         let glyph = glyph_side(kit, TypeRole::Caption) as f32;
         let bar_h = sz.target.max(title + sz.s2).max(glyph + sz.s2).ceil();
         let bar = Frame::new(64.0, 56.0, 1792.0, bar_h);
         let top = bar.bottom() + 17.0;
         let h = 1020.0 - top;
-        let rail = Frame::new(64.0, top, 446.0, h);
-        let page = Frame::new(536.0, top, 1320.0, h);
+        // nine rows share the rail's height at any text size, so no title may wrap: at a large text size the rail grows to hold the longest
+        // (434-450 px of the four long ones at 200%, which the 446 px rail's 306 px of text leaves no room for)
+        let ty = kit.ty(TypeRole::Label);
+        let widest = crate::settings::pages::sections::SECTIONS.iter().map(|s| kit.ui.fonts.measure(s.title, ty).width).fold(0.0f32, f32::max);
+        let rail_w = (widest.ceil() + sz.s6 * 2.0 + sz.tile + sz.s5 + sz.s3 * 2.0 + 2.0).max(446.0);
+        let rail = Frame::new(64.0, top, rail_w, h);
+        let page_x = 536.0 + (rail_w - 446.0);
+        let page = Frame::new(page_x, top, 1856.0 - page_x, h);
         let rail_list = Frame::new(rail.x + sz.s3, rail.y + sz.s3, rail.w - 2.0 * sz.s3, rail.h - 2.0 * sz.s3);
         let content = Frame::new(page.x + sz.s6, page.y + sz.s5, page.w - 2.0 * sz.s6, page.h - 2.0 * sz.s5);
         Geometry { bar, rail, page, rail_list, content }
@@ -98,6 +104,9 @@ struct Built {
     chevrons: Option<(ImageLayer, ImageLayer)>,
     sheets: Sheets,
     over_video: bool,
+    /// Whether the rail's rows carry no second line: at a large text size nine rows with one do not fit the list, and the rail never scrolls.
+    /// Decided with the first rows the look is given.
+    rail_plain: Option<bool>,
 }
 
 /// What belongs to a page: its head, its tabs, the picture over its rows and its rows. Made for a page and a tab and set in place for what changes
@@ -431,7 +440,7 @@ impl SettingsSurface {
             scene.adopting_view(root, || bar.update(kit, &paint, &sz, &geo, *bz, &view.bar, &view.hints))?;
         }
         // the rail
-        let rail_rows: Vec<super::row::Row> = view
+        let mut rail_rows: Vec<super::row::Row> = view
             .rail
             .iter()
             .map(|r| {
@@ -441,6 +450,16 @@ impl SettingsSurface {
                 row
             })
             .collect();
+        let plain = *b.rail_plain.get_or_insert_with(|| {
+            // the list's rows keep a little less air than a page row (`ListArt::tight`)
+            let tall: f32 = rail_rows.iter().map(|r| (layout::measure_row(kit, r, geo.rail_list.w).h - sz.s2).max(sz.row)).sum();
+            tall > geo.rail_list.h
+        });
+        if plain {
+            for r in &mut rail_rows {
+                r.detail.clear();
+            }
+        }
         let rail_stop = view.rail.iter().position(|r| r.focused).or_else(|| view.rail.iter().position(|r| r.selected));
         let rail_hover = hover.and_then(|h| row_of(RAIL_ID, rail_rows.len(), h)).map(|(i, _)| i);
         if b.rail.is_none() {
@@ -537,6 +556,7 @@ impl SettingsSurface {
             z,
             generation: kit.generation(),
             scale_bits: kit.text_scale.to_bits(),
+            rail_plain: None,
             paint,
             sz,
             geo,
@@ -1071,7 +1091,7 @@ mod tests {
         let mut engine = Engine::new(&kit).unwrap();
         let mut surface = SettingsSurface::new(0);
         let mut screen = view(Zone::Page);
-        screen.rail = (0..9).map(|i| RailRow { id: format!("r{i}"), title: format!("Section {i}"), icon: "settings".into(), summary: "what it holds".into(), selected: i == 0, focused: false, lg: false }).collect();
+        screen.rail = (0..9).map(|i| RailRow { id: format!("r{i}"), title: format!("Section {i}"), icon: "settings".into(), summary: "what it holds".into(), selected: i == 0, focused: false }).collect();
         let mut on = page("system");
         on.rows = (0..14).map(|i| Row::toggle(&format!("t{i}")).label(&format!("Switch {i}"))).collect();
         on.active = true;
@@ -1125,7 +1145,7 @@ mod tests {
     fn screen_of(page_id: &str, rows: usize, stop: usize) -> View {
         use crate::settings::view::RailRow;
         let mut screen = view(Zone::Page);
-        screen.rail = (0..9).map(|i| RailRow { id: format!("r{i}"), title: format!("Section {i}"), icon: "settings".into(), summary: "what it holds".into(), selected: i == 0, focused: false, lg: false }).collect();
+        screen.rail = (0..9).map(|i| RailRow { id: format!("r{i}"), title: format!("Section {i}"), icon: "settings".into(), summary: "what it holds".into(), selected: i == 0, focused: false }).collect();
         let mut on = page(page_id);
         on.title = page_id.into();
         on.rows = rows_of(page_id, rows);
@@ -1147,6 +1167,34 @@ mod tests {
             now = due;
             surface.tick(engine, now);
             assert!(seen.len() < 40, "it ends");
+        }
+    }
+
+    /// The nine sections with a live line each fit the rail's list at 100% and 200% text: the rail never scrolls.
+    #[test]
+    fn the_nine_sections_fit_the_rail_without_scrolling() {
+        use crate::settings::pages::sections::SECTIONS;
+        use crate::settings::view::RailRow;
+        for scale in [1.0, 2.0] {
+            let (_h, mut kit) = crate::kit::testkit::kit(scale);
+            kit.refresh_hz = 120.0;
+            let mut engine = Engine::new(&kit).unwrap();
+            let mut surface = SettingsSurface::new(0);
+            let mut screen = view(Zone::Rail);
+            screen.rail = SECTIONS
+                .iter()
+                .enumerate()
+                .map(|(i, s)| RailRow { id: s.id.into(), title: s.title.into(), icon: s.icon.into(), summary: "Eco, 3 plugins on".into(), selected: i == 0, focused: i == 0 })
+                .collect();
+            open_draws(&mut kit, &mut engine, &mut surface, &screen);
+            let rail = surface.built.as_ref().unwrap().rail.as_ref().unwrap();
+            assert!(rail.total() <= rail.size.1, "{scale}x: the rail's rows are {} tall in a list {} tall", rail.total(), rail.size.1);
+            let sz = Sizes::of(&kit);
+            let list = Geometry::of(&mut kit, &sz).rail_list;
+            for r in &screen.rail {
+                let row = crate::settings::row::Row::link(&r.id).icon(&r.icon).label(&r.title).chevron(false);
+                assert_eq!(layout::measure_row(&mut kit, &row, list.w).label.len(), 1, "{scale}x: {} is one line", r.title);
+            }
         }
     }
 

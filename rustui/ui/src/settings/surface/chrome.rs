@@ -296,7 +296,7 @@ mod tests {
             let (mut h, mut kit) = crate::kit::testkit::kit(scale);
             let mut engine = Engine::new(&kit).unwrap();
             let sz = Sizes::of(&kit);
-            let geo = Geometry::of(&kit, &sz);
+            let geo = Geometry::of(&mut kit, &sz);
             let paint = Paint::of(&kit);
             let page = page(&["one", "two"]);
             for _ in 0..2 {
@@ -321,7 +321,7 @@ mod tests {
         let (mut h, mut kit) = crate::kit::testkit::kit(2.0);
         let mut engine = Engine::new(&kit).unwrap();
         let sz = Sizes::of(&kit);
-        let geo = Geometry::of(&kit, &sz);
+        let geo = Geometry::of(&mut kit, &sz);
         let paint = Paint::of(&kit);
         let names = ["Connection", "Room", "Doorbell", "Presence", "Alerts", "Other things", "And more tabs", "Last"];
         let page = page(&names);
