@@ -143,10 +143,13 @@ impl ClockRingSurface {
         let big = big_line(&v.ring, self.twelve);
         let (title_h, big_h) = (line_height(title_style.ty), line_height(big_style.ty));
         let bh = Button::height(kit);
+        // the sheet grows with larger text so the time never clips
+        let widths: f32 = v.buttons.iter().map(|b| Button::width_for(kit, b, false)).sum::<f32>() + gap * v.buttons.len() as f32;
+        let sheet_w = SHEET_W.max(width_of(kit, big_style, &big) + 2.0 * pad + kit.space(2)).max(widths + 2.0 * pad);
         let h = 2.0 * pad + TILE.max(title_h) + gap + big_h + gap + bh;
-        let sx = ((1920.0 - SHEET_W) / 2.0 + v.drift.0).round();
+        let sx = ((1920.0 - sheet_w) / 2.0 + v.drift.0).round();
         let sy = ((1080.0 - h) / 2.0 + v.drift.1).round();
-        let frame = Frame::new(sx, sy, SHEET_W, h);
+        let frame = Frame::new(sx, sy, sheet_w, h);
         let mut sheet = Sheet::new();
         let scrim = plate::shape(&kit.ui, Frame::new(0.0, 0.0, 1920.0, 1080.0), z, plate::solid(kit.ui.look.colour(PaletteRole::Scrim), 0.0));
         sheet.shape(scrim, (0.0, 0.0));
@@ -156,9 +159,9 @@ impl ClockRingSurface {
         if let Some(g) = glyph {
             sheet.image(g, tile_glyph_at((sx + pad, sy + pad), TILE));
         }
-        let tf = Frame::new(sx + pad + TILE + gap, sy + pad + ((TILE.max(title_h) - title_h) / 2.0).round(), SHEET_W - 2.0 * pad - TILE - gap, title_h);
+        let tf = Frame::new(sx + pad + TILE + gap, sy + pad + ((TILE.max(title_h) - title_h) / 2.0).round(), sheet_w - 2.0 * pad - TILE - gap, title_h);
         sheet.text(Text::new(kit, tf, z + 3, title_style, &title)?);
-        let bf = Frame::new(sx + pad, sy + pad + TILE.max(title_h) + gap, SHEET_W - 2.0 * pad, big_h);
+        let bf = Frame::new(sx + pad, sy + pad + TILE.max(title_h) + gap, sheet_w - pad, big_h);
         sheet.text(Text::new(kit, bf, z + 3, big_style, &big)?);
         engine.focus.open_modal(SCOPE);
         let (mut buttons, mut frames) = (Vec::new(), Vec::new());

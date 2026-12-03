@@ -48,6 +48,7 @@ pub struct ClockSurface {
     reported: Option<Vec<Frame>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn text(kit: &mut Kit, x: f32, y: f32, w: f32, z: i32, role: TypeRole, weight: Option<Weight>, ink: Rgba, align: Align, s: &str) -> std::io::Result<Text> {
     let style = role_style(kit, role, weight, ink, align);
     Text::new(kit, Frame::new(x, y, w, kit.line(role)), z, style, s)
@@ -129,6 +130,7 @@ impl Parts {
         Ok(p)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn button(&mut self, kit: &mut Kit, engine: &mut Engine, at: (f32, f32), w: Option<f32>, label: &str, selected: bool, z: i32) -> std::io::Result<Frame> {
         let (bw, bh) = (w.unwrap_or_else(|| Button::width_for(kit, label, false)), Button::height(kit));
         let frame = Frame::new(at.0, at.1, bw, bh);
@@ -149,7 +151,8 @@ impl Parts {
         let mut y = top + kit.line(TypeRole::Body) + s4;
         let row_h = (kit.line(TypeRole::Display) + 2.0 * s3).ceil();
         let switch_w = Button::width_for(kit, "Off", false).max(Button::width_for(kit, "On", false)) + s4;
-        let main_w = COLUMN_W - switch_w - s4;
+        // a focused row grows about its centre: the gap holds what it grows into so it never covers its switch
+        let main_w = (COLUMN_W - switch_w - s4) / kit.tokens.focus.tile_scale - s4;
         for item in items {
             match *item {
                 Item::Alarm(i) => {
@@ -187,7 +190,7 @@ impl Parts {
                 Item::Switch(i) => {
                     let on = home.clock.alarms[i].on;
                     let bh = Button::height(kit);
-                    self.button(kit, engine, (COLUMN_X + main_w + s4, y + (row_h - bh) / 2.0), Some(switch_w), if on { "On" } else { "Off" }, on, z + 2)?;
+                    self.button(kit, engine, (COLUMN_X + COLUMN_W - switch_w, y + (row_h - bh) / 2.0), Some(switch_w), if on { "On" } else { "Off" }, on, z + 2)?;
                     y += row_h + s3;
                 }
                 Item::NewAlarm => {
