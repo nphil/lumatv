@@ -5,6 +5,9 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
+/// The faces of the clock card (`rustui/ui/src/home/clock_card.rs`); `analog` is the numerals dial and `digital` the big time.
+pub(super) const CLOCK_STYLES: [&str; 7] = ["digital", "split", "minimal", "analog", "world", "words", "flip"];
+
 const MAX_WIDGETS: usize = 64;
 const PLACEMENT: [&str; 4] = ["col", "row", "span", "rows"];
 static SHIPPED: LazyLock<Value> = LazyLock::new(grid::shipped);
@@ -89,7 +92,7 @@ fn public_widget(w: &Value) -> Value {
         out["title"] = title;
     }
     if w["type"] == "clock"
-        && let Some(style @ ("analog" | "digital")) = w.pointer("/settings/style").and_then(Value::as_str)
+        && let Some(style) = w.pointer("/settings/style").and_then(Value::as_str).filter(|s| CLOCK_STYLES.contains(s))
     {
         out["settings"] = json!({"style": style});
     }
@@ -187,7 +190,7 @@ pub(super) fn validate_activation(raw: &Value) -> Result<(), Problem> {
 /// A clock's style, the one widget setting the editor writes.
 fn clock_style<'a>(kind: &str, change: &'a Value) -> Option<&'a str> {
     let settings = change.get("settings")?.as_object().filter(|s| s.len() == 1)?;
-    settings.get("style")?.as_str().filter(|s| kind == "clock" && matches!(*s, "analog" | "digital"))
+    settings.get("style")?.as_str().filter(|s| kind == "clock" && CLOCK_STYLES.contains(s))
 }
 
 pub(super) fn edit(raw: &Value, draft: &Map<String, Value>) -> Result<Value, Problem> {

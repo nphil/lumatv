@@ -72,7 +72,7 @@ pub(super) fn theme(user: &Value, tint: &Value) -> Value {
     let date = one_of(&bar["date"], &["left", "centre", "right", "hidden", "clock"]).unwrap_or("centre");
     let profile = one_of(&bar["profile"], &["left", "right"]).unwrap_or("right");
     out["layout"]["statusBar"] = json!({"date": date, "profile": profile});
-    out["clock"]["style"] = json!(one_of(&user["clock"]["style"], &["analog", "digital"]).unwrap_or("analog"));
+    out["clock"]["style"] = json!(one_of(&user["clock"]["style"], &super::layouts::CLOCK_STYLES).unwrap_or("analog"));
     out
 }
 

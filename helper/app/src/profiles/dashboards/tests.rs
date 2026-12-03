@@ -197,6 +197,10 @@ fn a_clock_style_is_written_on_the_existing_card_and_its_other_settings_stay() {
     assert_eq!(status, 200, "{saved}");
     assert_eq!(rig.working()["widgets"][0]["settings"], json!({"style": "analog", "token": "widget-secret"}));
     assert_eq!(active(&saved["data"])["layout"]["widgets"][0]["settings"], json!({"style": "analog"}));
+    widgets[0]["settings"] = json!({"style": "world"});
+    let (status, saved) = rig.post(&saved["data"], "save", "home", json!({"layout": {"widgets": widgets.clone()}}));
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(active(&saved["data"])["layout"]["widgets"][0]["settings"], json!({"style": "world"}), "every face of the card is a style");
     widgets[0]["settings"] = json!({"style": "analog", "token": "other"});
     let (status, _) = rig.post(&saved["data"], "save", "home", json!({"layout": {"widgets": widgets}}));
     assert_eq!(status, 400, "no other widget setting is written here");

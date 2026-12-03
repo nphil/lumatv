@@ -127,8 +127,6 @@ pub mod receiver_volume;
 pub mod refreshguard;
 pub mod screen;
 pub mod saver;
-#[path = "../../../rustui/ui/src/schedule.rs"]
-pub mod schedule;
 pub mod scrypted;
 pub mod service;
 pub mod settings;

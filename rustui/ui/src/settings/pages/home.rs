@@ -8,7 +8,8 @@ use crate::settings::names;
 use super::util::{SAVER_AFTER_MIN, idle_wait_row};
 use super::weather_source;
 use crate::settings::page::{Page, Read};
-use crate::settings::row::{Arg, Op, Row, ShellRequest, patch_of, settings};
+use crate::home::clock_card::{Face, MAX_PLACES, places_listed};
+use crate::settings::row::{Arg, Ask, ChoiceSpec, Op, Pick, Row, ShellRequest, patch_of, settings};
 use lumatv_tokens::CardGlass;
 use serde_json::{Value, json};
 use std::rc::Rc;
@@ -45,7 +46,6 @@ fn theme_seg(id: &str, tab: usize, icon: &str, label: &str, options: &[&str], in
 }
 
 const MATERIALS: [&str; 3] = ["dark", "light", "auto"];
-const CLOCKS: [&str; 3] = ["analog", "digital", "off"];
 const DEPTHS: [&str; 3] = ["flat", "normal", "deep"];
 const CARD_GLASS: [CardGlass; 4] = [CardGlass::Clear, CardGlass::Frosted, CardGlass::Liquid, CardGlass::Glazed];
 const STYLES: [&str; 3] = ["clock", "art", "off"];
@@ -63,10 +63,8 @@ fn rows(c: &Ctx) -> Vec<Row> {
     }
     rows.push(appearance);
     rows.push(Row::link("themes").tab(0).icon("palette").label("Themes").does(vec![Op::Open { page: "themes".into(), arg: Default::default() }]));
-    let clock = if c.theme_at("clock.enabled").and_then(Value::as_bool) == Some(false) { "off" } else { c.theme_str("clock.style").unwrap_or("analog") };
-    rows.push(theme_seg("clock", 0, "clock", "Clock on Home", &["Analogue", "Digital", "Off"], CLOCKS.iter().position(|m| *m == clock), |i| {
-        if i == 2 { json!({"clock": {"enabled": false}}) } else { json!({"clock": {"enabled": true, "style": CLOCKS[i]}}) }
-    }));
+    let face = if c.theme_at("clock.enabled").and_then(Value::as_bool) == Some(false) { None } else { Some(Face::of(c.theme_str("clock.style"))) };
+    rows.push(clock_row(face));
     rows.push(Row::link("wallpaper").tab(0).icon("wallpaper").label("Wallpaper").does(vec![Op::Shell(ShellRequest::Wallpaper)]));
     let depth = c.theme_str("depth.level").unwrap_or("normal");
     rows.push(theme_seg("depth", 0, "blend", "Glass depth", &["Flat", "Normal", "Deep"], DEPTHS.iter().position(|m| *m == depth), |i| json!({"depth": {"level": DEPTHS[i]}})));
@@ -114,6 +112,12 @@ fn rows(c: &Ctx) -> Vec<Row> {
     rows.push(date);
     rows.push(theme_toggle(c, ("appnames", 1, "eye", "Show app names", "The focused app in the dock shows its name across its tile. The apps library always shows names."), "apps.showNames", false));
     rows.push(theme_toggle(c, ("twelvehour", 1, "clock", "12-hour clock", ""), "clock.twelveHour", true));
+    let places = places_listed(c.theme);
+    rows.push(
+        Row::link("clockplaces").tab(1).icon("globe").label("World clock places").visible(face == Some(Face::World))
+            .value(&if places.is_empty() { "Home only".to_string() } else { places.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(", ") })
+            .does(vec![Op::Open { page: "clockplaces".into(), arg: Default::default() }]),
+    );
     let monday = crate::home::clock::WeekStart::of(c.theme_str("clock.weekStart")) == crate::home::clock::WeekStart::Monday;
     let mut week_start = theme_seg("weekstart", 1, "clock", "Week starts on", &["Monday", "Sunday"], Some(usize::from(!monday)), |i| json!({"clock": {"weekStart": if i == 0 { "monday" } else { "sunday" }}}));
     week_start.help = "The first day of the clock's week and months. Until one is chosen, the TV's region decides.".into();
@@ -208,6 +212,83 @@ fn popups_row(c: &Ctx) -> Row {
     Row::link("popups").tab(0).icon("layout-grid").label(names::plain("popups")).value(if moved == 0 { "Default".to_string() } else { format!("{moved} moved") }.as_str()).does(vec![Op::Open { page: "popups".into(), arg: Default::default() }])
 }
 
+/// The face of the clock on Home, or none: a choice of eight, so a list and not a slider.
+fn clock_row(face: Option<Face>) -> Row {
+    let current = face.map_or("off", Face::id);
+    Row::link("clock").tab(0).icon("clock").label("Clock on Home").value(face.map_or("Off", Face::name)).act(move |_| {
+        let options = Face::ALL.iter().map(|f| Pick::new(f.id(), f.name())).chain([Pick::new("off", "Off")]).collect();
+        vec![Op::Pick(Rc::new(ChoiceSpec {
+            title: "Clock on Home".into(),
+            options,
+            current: current.into(),
+            write: Box::new(|v| vec![Op::Patch(if v == "off" { json!({"clock": {"enabled": false}}) } else { json!({"clock": {"enabled": true, "style": v}}) })]),
+        }))]
+    })
+}
+
+/// The places of the World clocks card: each can be removed, and one added until the card is full.
+pub fn clock_places() -> Page {
+    Page::new("clockplaces", "World clock places", "globe").parent("look").hidden_from_search().rows(place_rows)
+}
+
+fn places_patch(list: &[(String, String)]) -> Value {
+    json!({"clock": {"places": list.iter().map(|(name, zone)| json!({"name": name, "zone": zone})).collect::<Vec<_>>()}})
+}
+
+fn place_rows(c: &Ctx) -> Vec<Row> {
+    let list = places_listed(c.theme);
+    let mut rows = vec![Row::note("Home is always first. The card shows up to three more places.", 0)];
+    for (i, (name, zone)) in list.iter().enumerate() {
+        let (name, rest) = (name.clone(), list.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, p)| p.clone()).collect::<Vec<_>>());
+        rows.push(Row::link(&format!("place:{i}")).icon("globe").label(&name).value(zone).act(move |_| {
+            vec![Op::Ask(Ask::yes_no("globe", &format!("Remove {name}?"), "It leaves the World clocks card.", "Remove", "Keep", true, vec![Op::Patch(places_patch(&rest))]))]
+        }));
+    }
+    if list.len() < MAX_PLACES {
+        rows.push(Row::action("addplace", "Add").icon("plus").label("Add a place").act(move |_| ask_place(list.clone())));
+    }
+    rows
+}
+
+/// The name, then the zone (`Europe/Paris`); a zone the TV does not have asks again.
+fn ask_place(list: Vec<(String, String)>) -> Vec<Op> {
+    vec![Op::Entry {
+        prompt: "Name of the place".into(),
+        text: String::new(),
+        secret: false,
+        purpose: crate::panels::ime::PURPOSE_NAME,
+        then: Rc::new(move |name| {
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                return Vec::new();
+            }
+            ask_zone(list.clone(), name, String::new())
+        }),
+    }]
+}
+
+fn ask_zone(list: Vec<(String, String)>, name: String, tried: String) -> Vec<Op> {
+    let prompt = if tried.is_empty() { "Zone, like Europe/Paris".to_string() } else { format!("{tried} is not a zone here. Try like Europe/Paris") };
+    vec![Op::Entry {
+        prompt,
+        text: tried,
+        secret: false,
+        purpose: crate::panels::ime::PURPOSE_NORMAL,
+        then: Rc::new(move |zone| {
+            let zone = zone.trim().to_string();
+            if zone.is_empty() {
+                return Vec::new();
+            }
+            if crate::home::zones::Zone::load(&zone).is_none() {
+                return ask_zone(list.clone(), name.clone(), zone);
+            }
+            let mut next = list.clone();
+            next.push((name.clone(), zone));
+            vec![Op::Patch(places_patch(&next))]
+        }),
+    }]
+}
+
 pub fn popups() -> Page {
     Page::new("popups", names::plain("popups"), "layout-grid").parent("look").hidden_from_search().rows(popup_rows)
 }
@@ -254,6 +335,13 @@ mod tests {
         rows.iter().find(|r| r.id == id).unwrap_or_else(|| panic!("no row {id}"))
     }
 
+    fn only_patch(ops: Vec<Op>) -> Value {
+        match &ops[..] {
+            [Op::Patch(p)] => p.clone(),
+            other => panic!("one patch: {other:?}"),
+        }
+    }
+
     fn patch_of_row(r: &Row, a: Arg) -> Value {
         match &(r.act.as_ref().unwrap())(a)[..] {
             [Op::Patch(p)] => p.clone(),
@@ -269,12 +357,43 @@ mod tests {
         assert_eq!((look.index, look.detail.as_str()), (Some(2), "Dark now"), "Auto says what it resolved to");
         assert_eq!(patch_of_row(look, Arg::Index(1)), json!({"material": "light"}));
         let clock = by_id(&r, "clock");
-        assert_eq!(clock.index, Some(1));
-        assert_eq!(patch_of_row(clock, Arg::Index(2)), json!({"clock": {"enabled": false}}));
-        assert_eq!(patch_of_row(clock, Arg::Index(0)), json!({"clock": {"enabled": true, "style": "analog"}}));
+        assert_eq!(clock.value, "Big digital");
+        let ops = (clock.act.as_ref().unwrap())(Arg::Press);
+        let [Op::Pick(spec)] = &ops[..] else { panic!("{ops:?}") };
+        assert_eq!(spec.options.len(), 8, "the seven faces and Off");
+        assert_eq!(spec.current, "digital");
+        assert_eq!(only_patch((spec.write)("off")), json!({"clock": {"enabled": false}}));
+        assert_eq!(only_patch((spec.write)("flip")), json!({"clock": {"enabled": true, "style": "flip"}}));
+        assert!(!by_id(&r, "clockplaces").visible, "places are for the World clocks face");
         assert!(matches!(&(by_id(&r, "wallpaper").act.as_ref().unwrap())(Arg::Press)[..], [Op::Shell(ShellRequest::Wallpaper)]));
         assert_eq!(by_id(&r, "depth").index, Some(2));
         assert_eq!(patch_of_row(by_id(&r, "transitions"), Arg::Toggle(true)), json!({"motion": {"transitions": true}}));
+    }
+
+    #[test]
+    fn world_clock_places_start_as_three_cities_and_one_is_removed_or_added_by_name_and_a_real_zone() {
+        let mut w = world();
+        w.theme["clock"]["style"] = json!("world");
+        assert_eq!(by_id(&rows(&w.ctx()), "clockplaces").value, "New York, London, Tokyo");
+        assert!(by_id(&rows(&w.ctx()), "clockplaces").visible);
+        let r = place_rows(&w.ctx());
+        assert!(!r.iter().any(|x| x.id == "addplace"), "three places fill the card");
+        let ops = (by_id(&r, "place:1").act.as_ref().unwrap())(Arg::Press);
+        let [Op::Ask(ask)] = &ops[..] else { panic!("{ops:?}") };
+        assert_eq!(
+            only_patch(ask.answers[1].then.clone()),
+            json!({"clock": {"places": [{"name": "New York", "zone": "America/New_York"}, {"name": "Tokyo", "zone": "Asia/Tokyo"}]}})
+        );
+        w.theme["clock"]["places"] = json!([{"name": "Paris", "zone": "Europe/Paris"}]);
+        let r = place_rows(&w.ctx());
+        let ops = (by_id(&r, "addplace").act.as_ref().unwrap())(Arg::Press);
+        let [Op::Entry { then, .. }] = &ops[..] else { panic!("{ops:?}") };
+        let [Op::Entry { then: zone, .. }] = &then("Rome".into())[..] else { panic!("the zone is asked next") };
+        let [Op::Entry { prompt, text, .. }] = &zone("Nowhere/Land".into())[..] else { panic!("a zone the TV lacks asks again") };
+        assert!(prompt.contains("not a zone") && text == "Nowhere/Land");
+        if std::path::Path::new("/usr/share/zoneinfo/UTC").exists() {
+            assert_eq!(only_patch(zone("UTC".into())), json!({"clock": {"places": [{"name": "Paris", "zone": "Europe/Paris"}, {"name": "Rome", "zone": "UTC"}]}}));
+        }
     }
 
     #[test]
