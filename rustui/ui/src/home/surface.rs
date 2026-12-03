@@ -272,6 +272,8 @@ struct Card {
     /// instead of being drawn again in the new place.
     key: u32,
     holder: ui::group::GroupId,
+    /// The card's own settings as it was made with (a clock's face, a calendar's design): other settings make it again.
+    settings: Value,
 }
 
 /// A dock tile's icon, resampled to the pixels it is drawn in: edge to edge when the picture fills its canvas (the plate then is its own
@@ -800,9 +802,10 @@ impl HomeSurface {
             let r = home.rect(e);
             let frame = Frame::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32);
             let focus_id = home.widget_id(&e.id).unwrap_or(Id(WIDGET_ID + 99));
+            let settings = super::grid::widgets(&home.layout).iter().find(|w| w.get("id").and_then(Value::as_str) == Some(&e.id)).map_or(Value::Null, |w| w.get("settings").cloned().unwrap_or(Value::Null));
             let mut reused = None;
             if let Some(i) = old.iter().position(|c| c.id == e.id && c.kind == e.kind) {
-                if old[i].frame.w == frame.w && old[i].frame.h == frame.h {
+                if old[i].frame.w == frame.w && old[i].frame.h == frame.h && old[i].settings == settings {
                     // the same card in another place: it keeps its layers and slides there
                     let mut c = old.remove(i);
                     if c.frame != frame {
@@ -850,7 +853,7 @@ impl HomeSurface {
                 Content::News(_) => 1,
                 _ => 0,
             };
-            next.push(Card { id: e.id.clone(), kind: e.kind.clone(), focus_id, lift, content, frame, inner_rows, key, holder });
+            next.push(Card { id: e.id.clone(), kind: e.kind.clone(), focus_id, lift, content, frame, inner_rows, key, holder, settings });
         }
         for c in old {
             engine.flow.drop_lift(c.focus_id);
@@ -1404,6 +1407,8 @@ impl HomeSurface {
                 // with the screen off a second hand drew a frame a second; the redraw at wake brings the clock to the time first
                 Content::Clock(cl) if home.screen_on => cl.tick(kit, &t, now, home.clock.next.as_ref().map(|n| n.1)),
                 Content::Clock(_) => {}
+                Content::Calendar(cc) if home.screen_on => cc.tick(kit, &home.cal, now),
+                Content::Calendar(_) => {}
                 Content::Weather(w) => {
                     // the words and the picture of the card, and the sky's sprites, are made inside the card's group, which a lift of its own owns
                     let twelve = home.theme.pointer("/clock/twelveHour").and_then(Value::as_bool) != Some(false);
@@ -2349,6 +2354,39 @@ mod tests {
         apply(&mut s, &mut home, 3350);
         assert_eq!(s.contents_at, 3350, "and when the sheet goes");
         std::mem::forget(h);
+    }
+
+    #[test]
+    fn the_calendar_card_in_each_design_is_linted_clean_at_each_size_and_ok_on_it_opens_the_full_calendar() {
+        let topic: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/calendar.json")).expect("the fixture");
+        let busy_day = 1_796_644_800_000;
+        for design in ["month", "agenda", "week"] {
+            for (span, rows) in [(2, 3), (3, 4), (4, 4)] {
+                for scale in [1.0, 2.0] {
+                    let layout = json!({"grid": {"rows": 16}, "widgets": [
+                        {"id": "cal", "type": "calendar", "col": 0, "row": 0, "span": span, "rows": rows, "settings": {"design": design}},
+                        {"id": "dock", "type": "dock", "col": 0, "row": 9, "span": 12, "rows": 7, "tile": 120, "gap": 16, "padY": 40, "fade": 110}]});
+                    let (h, mut kit) = testkit::kit_in(Mode::Dark, scale);
+                    let mut engine = Engine::new(&kit).expect("an engine");
+                    let mut home = Home::new(lumatv_tokens::Tokens::shipped().json().clone(), super::super::grid::shipped(), layout);
+                    fixtures(&mut home);
+                    home.update(&Input::Helper { topic: "calendar".into(), data: topic.clone() }, busy_day - 1000);
+                    home.update(&Input::Tick, busy_day);
+                    let mut s = HomeSurface::new(1000);
+                    s.dirs(&testkit::module_dir(), std::path::Path::new("/nonexistent"));
+                    s.apply(&mut kit, &mut engine, &mut home, busy_day).expect("Home drawn");
+                    let lint = s.lint(&mut kit, &home);
+                    let bad: Vec<String> = lint.findings().iter().filter(|f| format!("{f:?}").contains("cal")).map(|f| format!("{f:?}")).collect();
+                    assert!(bad.is_empty(), "{design} {span}x{rows} at {scale}: {bad:?}");
+                    assert!(lint.words().iter().any(|w| w.name.starts_with("cal")), "{design} {span}x{rows}: the card's words were linted");
+                    let wid = home.widget_id("cal").expect("the calendar card");
+                    assert!(home.focus.focus(wid));
+                    press(&mut home, "ok", busy_day + 100);
+                    assert_eq!(home.layer, Layer::Calendar, "OK on the card opens the full calendar");
+                    std::mem::forget(h);
+                }
+            }
+        }
     }
 
     #[test]

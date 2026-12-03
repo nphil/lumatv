@@ -48,7 +48,7 @@ fn tint(c: Rgba, a: f32) -> Rgba {
     Rgba(c.0, c.1, c.2, (a * 255.0).round() as u8)
 }
 
-fn calendar_colour(kit: &Kit, i: usize) -> Rgba {
+pub(super) fn calendar_colour(kit: &Kit, i: usize) -> Rgba {
     let role = [PaletteRole::Accent, PaletteRole::Info, PaletteRole::Warning, PaletteRole::Positive][i % 4];
     kit.ui.look.colour(role)
 }

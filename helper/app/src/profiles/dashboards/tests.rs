@@ -208,6 +208,25 @@ fn a_clock_style_is_written_on_the_existing_card_and_its_other_settings_stay() {
 }
 
 #[test]
+fn a_calendar_card_is_added_with_its_design_and_only_a_design_of_its_own_is_written() {
+    let rig = Rig::new();
+    let start = rig.get();
+    let clock = grid::widgets(&active(&start)["layout"])[0].clone();
+    let mut widgets = vec![dock(&start), clock, json!({"id": "calendar", "type": "calendar", "col": 8, "row": 0, "span": 4, "rows": 4, "settings": {"design": "agenda"}})];
+    let (status, saved) = rig.post(&start, "save", "home", json!({"layout": {"widgets": widgets.clone()}}));
+    assert_eq!(status, 200, "{saved}");
+    let at = grid::index_of(&rig.working(), "calendar").expect("the calendar card is in the layout");
+    assert_eq!(grid::widgets(&rig.working())[at]["settings"], json!({"design": "agenda"}));
+    let last = widgets.len() - 1;
+    widgets[last]["settings"] = json!({"design": "nope"});
+    let (status, _) = rig.post(&saved["data"], "save", "home", json!({"layout": {"widgets": widgets.clone()}}));
+    assert_eq!(status, 400, "a design the card does not have");
+    widgets[last]["settings"] = json!({"style": "analog"});
+    let (status, _) = rig.post(&saved["data"], "save", "home", json!({"layout": {"widgets": widgets}}));
+    assert_eq!(status, 400, "a clock's style is not a calendar's setting");
+}
+
+#[test]
 fn a_copy_of_the_dashboard_carries_the_widget_settings_and_becomes_the_active_one() {
     let rig = Rig::new();
     let start = rig.get();
@@ -237,6 +256,7 @@ fn a_dock_only_home_can_add_every_kind_of_native_widget() {
         {"id":"weather","type":"weather","col":4,"row":0,"span":2,"rows":3},
         {"id":"news","type":"news","col":6,"row":0,"span":3,"rows":4},
         {"id":"onhome","type":"onhome","col":0,"row":4,"span":3,"rows":3},
+        {"id":"calendar","type":"calendar","col":9,"row":4,"span":3,"rows":4},
     ]});
     let (status, saved) = rig.post(blank, "save", id, json!({"layout":layout}));
     assert_eq!(status, 200, "{saved}");

@@ -5,6 +5,7 @@
 
 pub mod apps;
 pub mod bar_date;
+pub mod calendar_card;
 pub mod calendar_page;
 pub mod calendar_surface;
 pub mod clock;

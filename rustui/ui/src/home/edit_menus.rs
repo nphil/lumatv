@@ -7,12 +7,15 @@
 //! the profile's side and Wallpaper.
 
 use super::bar_date::Place as DatePlace;
+use super::calendar_card::Design;
 use super::editor::{Popup, Target};
 use super::grid;
 use super::popup::{Ask, Head, Layout, Row, Spec, State};
 use crate::kit::segmented::Label;
 use ui::geometry::Frame;
 
+/// The calendar's designs as its `settings.design` names them, in the order of its slider.
+const CALENDAR_LABELS: [&str; 3] = ["Month", "Agenda", "Week"];
 /// The clock's styles as the widget's `settings.style` names them, in the order of its slider.
 pub const CLOCK_STYLES: [&str; 2] = ["analog", "digital"];
 /// The words of the date's slider: `DatePlace::CHOICES` in order.
@@ -30,6 +33,8 @@ pub struct Facts {
     pub title: String,
     /// The index into [`CLOCK_STYLES`] the chosen clock shows.
     pub clock: usize,
+    /// The index into [`Design::ALL`] the chosen calendar card shows.
+    pub calendar: usize,
     pub date: DatePlace,
     pub profile_left: bool,
     /// Something was changed since editing began: "Undo changes" has something to undo.
@@ -49,6 +54,7 @@ pub enum Act {
     Apps,
     Wallpaper,
     ClockStyle(&'static str),
+    CalendarDesign(&'static str),
     Date(DatePlace),
     ProfileLeft(bool),
     OpenAdd,
@@ -119,6 +125,9 @@ impl Menu {
                 let mut rows = Vec::new();
                 if f.kind == "clock" {
                     rows.push(segments("style", "Style", &["Analogue", "Digital"], f.clock));
+                }
+                if f.kind == "calendar" {
+                    rows.push(segments("design", "Design", &CALENDAR_LABELS, f.calendar));
                 }
                 rows.extend([act_row("move", "Move", false), act_row("resize", "Resize", false), act_row("remove", "Remove", true)]);
                 (ty.map_or("layout-grid", |t| t.icon), name, "Widget", rows)
@@ -196,6 +205,7 @@ impl Menu {
                 "apps" => Act::Apps,
                 "wallpaper" => Act::Wallpaper,
                 "style" => CLOCK_STYLES.get(index).map_or(Act::None, |s| Act::ClockStyle(s)),
+                "design" => Design::ALL.get(index).map_or(Act::None, |d| Act::CalendarDesign(d.id())),
                 "date" => DatePlace::CHOICES.get(index).map_or(Act::None, |p| Act::Date(*p)),
                 "profile" => Act::ProfileLeft(index == 0),
                 "add" => Act::OpenAdd,
@@ -211,7 +221,7 @@ impl Menu {
     }
 }
 
-/// The four tiles of the Add widget grid in `area`, two by two.
+/// The tiles of the Add widget grid in `area`, two by two.
 pub fn tiles(area: Frame) -> Vec<Frame> {
     let n = grid::ADDABLE.len();
     let (w, h) = (((area.w - TILE_GAP) / 2.0).floor(), ((area.h - TILE_GAP * (n.div_ceil(2) - 1) as f32) / n.div_ceil(2) as f32).floor());
@@ -228,7 +238,7 @@ mod tests {
     use crate::home::onhome::layout::Metrics;
 
     fn facts(target: Target, kind: &str) -> Facts {
-        Facts { target, kind: kind.into(), title: String::new(), clock: 1, date: DatePlace::Centre, profile_left: false, dirty: false }
+        Facts { target, kind: kind.into(), title: String::new(), clock: 1, calendar: 0, date: DatePlace::Centre, profile_left: false, dirty: false }
     }
 
     fn ids(m: &Menu, f: &Facts) -> Vec<String> {
@@ -242,6 +252,7 @@ mod tests {
             ids(&Menu::new(Popup::Element, &f).unwrap(), &f)
         };
         assert_eq!(ids_of(Target::Widget("clock".into()), "clock"), ["style", "move", "resize", "remove"]);
+        assert_eq!(ids_of(Target::Widget("calendar".into()), "calendar"), ["design", "move", "resize", "remove"]);
         assert_eq!(ids_of(Target::Widget("news".into()), "news"), ["move", "resize", "remove"]);
         assert_eq!(ids_of(Target::Widget("dock".into()), "dock"), ["move", "resize", "apps"], "the dock is never removed");
         assert_eq!(ids_of(Target::StatusBar, ""), ["date", "profile", "wallpaper"], "the bar has no size and no move");
@@ -275,14 +286,14 @@ mod tests {
         assert_eq!(m.key(&f, "left"), Act::None);
         assert_eq!(m.key(&f, "down"), Act::None);
         assert_eq!(m.key(&f, "right"), Act::None);
-        assert_eq!(m.key(&f, "ok"), Act::Add("onhome"), "bottom right is Smart home");
+        assert_eq!(m.key(&f, "ok"), Act::Add("news"), "the second row's right is News");
         assert_eq!(m.key(&f, "down"), Act::None);
-        assert_eq!(m.tile, 3, "the edge stays");
+        assert_eq!(m.key(&f, "ok"), Act::Add("onhome"), "the odd one out is on the last row, and the edge stays");
         let lay = crate::home::popup::layout(&Metrics::nominal(1.0), &m.spec(&f), 0);
         let area = Menu::add_area(&lay).expect("the grid");
         let t = tiles(area);
         let c = |f: &Frame| (f.x + f.w / 2.0, f.y + f.h / 2.0);
         let (x, y) = c(&t[2]);
-        assert_eq!(m.press(&f, &lay, x, y), Act::Add("news"));
+        assert_eq!(m.press(&f, &lay, x, y), Act::Add("weather"));
     }
 }

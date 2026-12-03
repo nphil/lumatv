@@ -232,6 +232,7 @@ pub(super) fn art(kit: &mut Kit, f: Frame, z: i32) -> std::io::Result<ImageLayer
 #[allow(clippy::large_enum_variant)]
 pub enum Content {
     Clock(super::clock_card::Clock),
+    Calendar(super::calendar_card::CalendarCard),
     Weather(super::weather_card::Weather),
     News(News),
     OnHome(super::onhome::card::Card),
@@ -243,6 +244,7 @@ impl Content {
     pub fn new(kit: &mut Kit, kind: &str, w: f32, h: f32, z: i32, theme: &Value, entry: &Value) -> std::io::Result<Self> {
         Ok(match kind {
             "clock" => Content::Clock(super::clock_card::Clock::new(kit, w, h, z, theme, entry)?),
+            "calendar" => Content::Calendar(super::calendar_card::CalendarCard::new(kit, w, h, z, theme, entry)?),
             "weather" => Content::Weather(super::weather_card::Weather::new(kit, w, h, z, theme)?),
             "news" => Content::News(News::new(kit, w, h, z)?),
             "onhome" => Content::OnHome(super::onhome::card::Card::new(kit, w, h, z, entry)?),
@@ -258,6 +260,7 @@ impl Content {
     pub fn show(&mut self, at: Props) {
         match self {
             Content::Clock(c) => c.show(at),
+            Content::Calendar(c) => c.show(at),
             Content::Weather(c) => c.show(at),
             Content::News(c) => c.show(at),
             Content::OnHome(_) => {}
@@ -268,6 +271,7 @@ impl Content {
     pub fn is_glyph_run(&self) -> bool {
         match self {
             Content::Clock(c) => c.block.is_glyph_run(),
+            Content::Calendar(c) => c.block.is_glyph_run(),
             Content::Weather(c) => c.block.is_glyph_run(),
             Content::News(c) => c.block.is_glyph_run(),
             Content::OnHome(c) => c.is_glyph_run(),
@@ -279,6 +283,7 @@ impl Content {
     pub fn words(&self) -> Option<&Words> {
         match self {
             Content::Clock(c) => Some(&c.block),
+            Content::Calendar(c) => Some(&c.block),
             Content::Weather(c) => Some(&c.block),
             Content::News(c) => Some(&c.block),
             Content::OnHome(_) => None,

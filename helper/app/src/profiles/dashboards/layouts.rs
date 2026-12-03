@@ -8,6 +8,9 @@ use std::sync::LazyLock;
 /// The faces of the clock card (`rustui/ui/src/home/clock_card.rs`); `analog` is the numerals dial and `digital` the big time.
 pub(super) const CLOCK_STYLES: [&str; 7] = ["digital", "split", "minimal", "analog", "world", "words", "flip"];
 
+/// The calendar card's designs (`rustui/ui/src/home/calendar_card.rs`).
+pub(super) const CALENDAR_DESIGNS: [&str; 3] = ["month", "agenda", "week"];
+
 const MAX_WIDGETS: usize = 64;
 const PLACEMENT: [&str; 4] = ["col", "row", "span", "rows"];
 static SHIPPED: LazyLock<Value> = LazyLock::new(grid::shipped);
@@ -91,10 +94,8 @@ fn public_widget(w: &Value) -> Value {
     if let Some(title) = display_text(&w["title"], 96) {
         out["title"] = title;
     }
-    if w["type"] == "clock"
-        && let Some(style) = w.pointer("/settings/style").and_then(Value::as_str).filter(|s| CLOCK_STYLES.contains(s))
-    {
-        out["settings"] = json!({"style": style});
+    if let Some((key, value)) = w.get("settings").and_then(|s| card_setting(w["type"].as_str().unwrap_or(""), s)) {
+        out["settings"] = json!({key: value});
     }
     if w["type"] == "dock" {
         for k in ["tile", "tileMax", "gap", "padY", "padX", "fade"] {
@@ -187,10 +188,20 @@ pub(super) fn validate_activation(raw: &Value) -> Result<(), Problem> {
     geometry(&native, grid::widgets(&native))
 }
 
-/// A clock's style, the one widget setting the editor writes.
-fn clock_style<'a>(kind: &str, change: &'a Value) -> Option<&'a str> {
-    let settings = change.get("settings")?.as_object().filter(|s| s.len() == 1)?;
-    settings.get("style")?.as_str().filter(|s| kind == "clock" && CLOCK_STYLES.contains(s))
+/// The one setting of a card the editor writes: a clock's style or a calendar's design, as the key and the value.
+fn card_setting<'a>(kind: &str, settings: &'a Value) -> Option<(&'static str, &'a str)> {
+    let (key, allowed): (&'static str, &[&str]) = match kind {
+        "clock" => ("style", &CLOCK_STYLES),
+        "calendar" => ("design", &CALENDAR_DESIGNS),
+        _ => return None,
+    };
+    settings.get(key)?.as_str().filter(|v| allowed.contains(v)).map(|v| (key, v))
+}
+
+/// The setting a change asks for: the card's one, alone in its `settings`.
+fn card_change<'a>(kind: &str, change: &'a Value) -> Option<(&'static str, &'a str)> {
+    let settings = change.get("settings").filter(|s| s.as_object().is_some_and(|o| o.len() == 1))?;
+    card_setting(kind, settings)
 }
 
 pub(super) fn edit(raw: &Value, draft: &Map<String, Value>) -> Result<Value, Problem> {
@@ -234,11 +245,11 @@ pub(super) fn edit(raw: &Value, draft: &Map<String, Value>) -> Result<Value, Pro
             }
             fresh
         };
-        let style = clock_style(kind, change);
+        let setting = card_change(kind, change);
         let visible = public_widget(old.unwrap_or(&widget));
         for (k, v) in fields {
             if !matches!(k.as_str(), "hidden" | "id" | "type") && !PLACEMENT.contains(&k.as_str())
-                && !(k == "settings" && style.is_some())
+                && !(k == "settings" && setting.is_some())
                 && visible.get(k) != Some(v)
             {
                 return Err(Problem::Invalid("widget settings cannot be changed here"));
@@ -251,12 +262,12 @@ pub(super) fn edit(raw: &Value, draft: &Map<String, Value>) -> Result<Value, Pro
         for k in PLACEMENT {
             widget[k] = change[k].clone();
         }
-        if let Some(style) = style {
+        if let Some((key, value)) = setting {
             // The token and the rest of the card's settings stay as the file has them.
             if !widget["settings"].is_object() {
                 widget["settings"] = json!({});
             }
-            widget["settings"]["style"] = json!(style);
+            widget["settings"][key] = json!(value);
         }
         let hidden = match fields.get("hidden") {
             None | Some(Value::Bool(false)) => false,
@@ -265,7 +276,7 @@ pub(super) fn edit(raw: &Value, draft: &Map<String, Value>) -> Result<Value, Pro
         };
         unchanged &= index == Some(row) && old.is_some_and(|old| {
             (old["hidden"] == true) == hidden && PLACEMENT.iter().all(|k| old[*k] == change[*k])
-                && style.is_none_or(|s| old.pointer("/settings/style").and_then(Value::as_str) == Some(s))
+                && setting.is_none_or(|(key, v)| old.pointer(&format!("/settings/{key}")).and_then(Value::as_str) == Some(v))
         });
         if kind == "dock" && hidden {
             return Err(Problem::Invalid("the dock cannot be hidden"));

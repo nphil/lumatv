@@ -2814,6 +2814,9 @@ impl Home {
         if kind == "clock" {
             self.open_clock(out);
         }
+        if kind == "calendar" {
+            self.open_calendar(out);
+        }
         out.push(Effect::Log(format!("card {wid} ({kind}) activated")));
     }
 
@@ -3335,6 +3338,7 @@ impl Home {
             kind,
             title,
             clock: usize::from(style != Some("analog")),
+            calendar: super::calendar_card::Design::ALL.iter().position(|d| Some(d.id()) == widget.and_then(|w| w.pointer("/settings/design")).and_then(Value::as_str)).unwrap_or(0),
             date: self.date_place(),
             profile_left: self.theme.pointer("/layout/statusBar/profile").and_then(Value::as_str) == Some("left"),
             dirty: ed.dirty(),
@@ -3414,6 +3418,7 @@ impl Home {
             }
             Act::OpenNewDashboard => Vec::new(),
             Act::ClockStyle(style) => ed.set_option("style", json!(style), now),
+            Act::CalendarDesign(design) => ed.set_option("design", json!(design), now),
             Act::Apps | Act::Wallpaper => {
                 ed.close_popup();
                 Vec::new()

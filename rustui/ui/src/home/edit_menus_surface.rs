@@ -1,5 +1,5 @@
-//! The Add widget grid drawn: four picture tiles, each a small live picture of the widget it adds (the time, the weather, the headlines, the cards of
-//! the smart home), laid over the scaffold's Preview row ([`super::edit_menus`]). The tile in front zooms and has nothing around it, as a picture
+//! The Add widget grid drawn: picture tiles, each a small live picture of the widget it adds (the time, the month and the next event, the weather,
+//! the headlines, the cards of the smart home), laid over the scaffold's Preview row ([`super::edit_menus`]). The tile in front zooms and has nothing around it, as a picture
 //! tile does everywhere.
 //!
 //! Each tile is two layers: a picture (the plate and its shapes) and a block of words. They repaint when the live values change (once a minute for
@@ -30,6 +30,8 @@ const CARDS: usize = 6;
 pub struct Live {
     pub time: String,
     pub date: String,
+    pub month: String,
+    pub next: String,
     pub temp: String,
     pub cond: String,
     pub headlines: Vec<String>,
@@ -46,6 +48,8 @@ impl Live {
         Live {
             time: if ampm.is_empty() { time } else { format!("{time} {ampm}") },
             date: super::bar_date::words(&t),
+            month: format!("{} {}", super::calendar_page::month_name(t.month), t.year),
+            next: super::calendar_card::next_line(&home.cal, now, twelve),
             temp: text(&home.weather, "/doc/display/temp"),
             cond: text(&home.weather, "/doc/display/cond"),
             headlines: home.news_items().iter().take(HEADLINES).map(|i| text(i, "/title")).collect(),
@@ -69,7 +73,7 @@ fn plan(kit: &Kit, kind: &str, f: Frame) -> Plan {
     let mut lines = vec![(Frame::new(12.0, f.h - label_h, f.w - 24.0, label_h - 6.0), Align::Left, TypeRole::Label, Some(Weight::SemiBold), false)];
     let (mut icon, mut cards) = (None, Vec::new());
     match kind {
-        "clock" => {
+        "clock" | "calendar" => {
             let y = body.y + (body.h * 0.18).round().min((body.h - title - line_h - 4.0).max(0.0));
             lines.push((Frame::new(body.x, y, body.w, title), Align::Centre, TypeRole::Title, None, false));
             lines.push((Frame::new(body.x, y + title + 4.0, body.w, line_h), Align::Centre, TypeRole::Caption, None, true));
@@ -111,6 +115,7 @@ fn says(kind: &str, live: &Live) -> Vec<String> {
     let mut out = vec![grid::type_of(kind).map_or(String::new(), |t| t.title.to_owned())];
     match kind {
         "clock" => out.extend([live.time.clone(), live.date.clone()]),
+        "calendar" => out.extend([live.month.clone(), live.next.clone()]),
         "weather" => out.extend([live.temp.clone(), live.cond.clone()]),
         "news" => out.extend((0..HEADLINES).map(|k| live.headlines.get(k).cloned().unwrap_or_default())),
         _ => out.extend((0..CARDS).map(|k| live.cards.get(k).cloned().unwrap_or_default())),
