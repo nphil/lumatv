@@ -69,6 +69,8 @@ pub struct ListArt {
     /// The list has not had every row in reach made yet, and whether rows are waiting for the next `apply`.
     filling: bool,
     pending: bool,
+    /// A row the focus left still holds its plates because its lift is not yet at rest: the list must be drawn again to give them back.
+    lingering: usize,
     /// The layers the last `apply` made.
     made: usize,
     /// The widest each row's value has been while this list stood (by row id): the room beside it is kept at that width ([`measure_row_with`]).
@@ -88,13 +90,18 @@ impl ListArt {
         let viewport = scene.group(parent.map(Group::id), GroupPose { x: origin.0, y: origin.1, clip: rect_clip(Reach::lift(kit, Lift::Row, (size.0, 0.0)), size.0, 0.0, size.1), feather: Edges::NONE, ..GroupPose::IDENTITY }).map_err(other)?;
         let rest = GroupPose::IDENTITY;
         let scroll = scene.group(Some(viewport.id()), rest).map_err(other)?;
-        let mut me = ListArt { region, scope, z, id_base, tight, viewport, scroll, origin, size, zone: 0.0, slots: Vec::new(), col: Column::default(), offset: 0.0, extent: 0.0, key, budget: None, filling: true, pending: false, made: 0, value_reach: Default::default() };
+        let mut me = ListArt { region, scope, z, id_base, tight, viewport, scroll, origin, size, zone: 0.0, slots: Vec::new(), col: Column::default(), offset: 0.0, extent: 0.0, key, budget: None, filling: true, pending: false, lingering: 0, made: 0, value_reach: Default::default() };
         me.rescroll(kit, engine, 0.0)?;
         Ok(me)
     }
 
     pub fn key(&self) -> &str {
         &self.key
+    }
+
+    /// How many rows the focus left still hold their plates: the list is drawn again when its lift is at rest.
+    pub fn lingering(&self) -> usize {
+        self.lingering
     }
 
     /// Whether rows in reach are still to be made: the next `apply` makes them.
@@ -328,12 +335,14 @@ impl ListArt {
         self.filling &= waiting || self.slots.is_empty();
         // the focus plate (a lift group and a lit group) is made for the row the focus is on and given back once its lift is at rest: a page
         // holds two or three, not one for every row it shows
+        self.lingering = 0;
         for i in 0..self.slots.len() {
             let Some(art) = self.slots[i].art.as_mut() else { continue };
             art.follow_card((focused && stop == Some(i)).then_some(seg));
             if stop == Some(i) || !art.at_rest(engine, now_ns) {
                 let mut env = Env { kit, engine, paint, sz, scroll: &self.scroll, z: self.z, region: self.region, scope: self.scope, origin };
                 art.ensure_plates(&mut env, (focused && stop == Some(i)).then_some(seg), now_ns)?;
+                self.lingering += usize::from(stop != Some(i));
             } else {
                 art.drop_plates(engine);
             }

@@ -708,7 +708,13 @@ impl Scene {
             }
             // A refusal arrives after the build it was part of has been checked, so it is no news for the build being made now
             // (`take_overflow`): it is counted for whoever watches theirs (`came_through`).
-            Event::Error { .. } => inner.refusals += 1,
+            Event::Error { message } => {
+                inner.refusals += 1;
+                // the first few only: a refused build asks again at every draw
+                if inner.refusals <= 32 {
+                    eprintln!("compositor refused a request: {message}");
+                }
+            }
             Event::AtlasUploaded {
                 id,
                 slot,

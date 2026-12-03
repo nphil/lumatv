@@ -180,13 +180,21 @@ impl Engine {
         Ok(Self { focus: Focus::new(), flow: Flow::new(&kit.ui.scene, kit.flow_spec(), flow::POOL)? })
     }
 
+    /// A move of the lift the compositor refused (out of tracks or groups) is said in the log: the row would otherwise stay raised and nothing would
+    /// tell why.
+    fn refused(moved: Result<(), ui::error::UiError>) {
+        if let Err(e) = moved {
+            eprintln!("focus lift refused: {e}");
+        }
+    }
+
     /// A D-pad key at `now_ns`: the focus moves by the rules, and the outgoing and incoming focusables flow.
     pub fn step(&mut self, dir: Dir, now_ns: u64) -> Moved {
         let moved = self.focus.step(dir);
         if let Moved::To(from, to) = moved {
-            let _ = self.flow.go(Some(from), Some(to), now_ns);
+            Self::refused(self.flow.go(Some(from), Some(to), now_ns));
         } else if let Moved::Stayed(id) = moved {
-            let _ = self.flow.go(None, Some(id), now_ns);
+            Self::refused(self.flow.go(None, Some(id), now_ns));
         }
         moved
     }
@@ -197,7 +205,7 @@ impl Engine {
         if !self.focus.focus(id) {
             return false;
         }
-        let _ = self.flow.go(from, Some(id), now_ns);
+        Self::refused(self.flow.go(from, Some(id), now_ns));
         true
     }
 
@@ -205,7 +213,7 @@ impl Engine {
     pub fn click(&mut self, x: f32, y: f32, now_ns: u64) -> Option<Id> {
         let from = self.focus.current();
         let id = self.focus.click(x, y)?;
-        let _ = self.flow.go(from, Some(id), now_ns);
+        Self::refused(self.flow.go(from, Some(id), now_ns));
         Some(id)
     }
 
@@ -213,6 +221,6 @@ impl Engine {
     pub fn clear(&mut self, now_ns: u64) {
         let from = self.focus.current();
         self.focus.clear();
-        let _ = self.flow.go(from, None, now_ns);
+        Self::refused(self.flow.go(from, None, now_ns));
     }
 }

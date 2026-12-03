@@ -1945,7 +1945,7 @@ mod tests {
         let mut m = model();
         let mut t = 1_000u64;
         m.open(None, t);
-        let mut settle = |m: &Model, h: &mut ui::testing::Harness, kit: &mut crate::kit::Kit, t: &mut u64| loop {
+        let mut settle = |m: &Model, h: &mut ui::testing::Harness, kit: &mut crate::kit::Kit, t: &mut u64| for _ in 0..60 {
             let ns = kit.ui.scene.now_ns();
             surface.apply(kit, &mut engine, &m.view(), false, *t, ns).unwrap();
             h.commit();

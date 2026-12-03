@@ -180,6 +180,11 @@ impl PageArt {
 const RAIL_RAPID_MS: u64 = 200;
 /// How long the rail rests before the page that waited is made.
 const RAIL_REST_MS: u64 = 120;
+/// How often the rows the focus left are looked at again while their lifts settle (a lift takes about 270 ms): the shell draws Settings only when
+/// something asks, and a plate is given back by the draw that finds its lift at rest.
+const PLATE_POLL_MS: u64 = 80;
+/// A lift that has not come to rest in this long is stuck, not settling: the looking stops, so a refused or frozen lift cannot keep the host drawing.
+const PLATE_POLL_LIMIT_MS: u64 = 1_000;
 /// The layers Settings may make in one draw at 120 Hz while it makes the rail or a page new. A frame's GPU time on the set is about 1.5 ms and 0.085 ms for
 /// each layer it draws (`tests/host_budget.py`) and a refresh is 8.3 ms, so a page of 60 to 120 layers is two or three frames of layers, and the rows it
 /// could not make in one are made in the draws of the frames after. The share follows the refresh and is not asked below [`INSTANT_MODAL_HZ`], where
@@ -233,6 +238,10 @@ pub struct SettingsSurface {
     page_due: Option<u64>,
     /// When the rows that did not fit the budget of a draw are made.
     fill_due: Option<u64>,
+    /// When the rows the focus left are looked at again for their plates (`PLATE_POLL_MS`), while any still holds them.
+    plate_due: Option<u64>,
+    /// When the plates held last changed (how many, and where the focus is), kept while some are still held: the looking stops `PLATE_POLL_LIMIT_MS` after it.
+    plate_since: Option<(u64, (usize, Option<Id>))>,
     /// The scene's room for layers when the draw in hand began (`share_left`).
     room_at: usize,
     saved_scroll: Option<(String, f32)>,
@@ -247,7 +256,7 @@ pub struct SettingsSurface {
 impl SettingsSurface {
     /// `system_z` is where stack 1 begins; Settings draws in its own band over it ([`z::SETTINGS`]).
     pub fn new(system_z: i32) -> Self {
-        SettingsSurface { z: system_z + z::SETTINGS, built: None, pointer: Pointer::new(), hover: None, last_xy: (0.0, 0.0), buttons: 0, closing_at: None, refresh_hz: None, row_ids: Vec::new(), view: None, page_shown: None, page_named: None, page_due: None, fill_due: None, room_at: 0, saved_scroll: None, lift_at_once: false, reveal_wait: false }
+        SettingsSurface { z: system_z + z::SETTINGS, built: None, pointer: Pointer::new(), hover: None, last_xy: (0.0, 0.0), buttons: 0, closing_at: None, refresh_hz: None, row_ids: Vec::new(), view: None, page_shown: None, page_named: None, page_due: None, fill_due: None, plate_due: None, plate_since: None, room_at: 0, saved_scroll: None, lift_at_once: false, reveal_wait: false }
     }
 
     pub fn is_up(&self) -> bool {
@@ -272,7 +281,7 @@ impl SettingsSurface {
 
 
     pub fn due_at(&self) -> Option<u64> {
-        [self.closing_at, self.page_due, self.fill_due, self.reveal_due()].into_iter().flatten().min()
+        [self.closing_at, self.page_due, self.fill_due, self.plate_due, self.reveal_due()].into_iter().flatten().min()
     }
 
     /// When the page made in the dark is whole and has had the time to reach the compositor's textures: the frame that shows it.
@@ -288,12 +297,16 @@ impl SettingsSurface {
             self.drop_all(engine);
             return true;
         }
+        let plates = self.plate_due.is_some_and(|at| now >= at);
+        if plates {
+            self.plate_due = None;
+        }
         let fill = self.fill_due.is_some_and(|at| now >= at);
         if fill {
             self.fill_due = None;
         }
         let reveal = self.reveal_due().is_some_and(|at| now >= at);
-        self.page_tick(now) || fill || reveal
+        self.page_tick(now) || fill || reveal || plates
     }
 
     /// The rail has rested: the frame that makes the page it chose is asked for, once.
@@ -352,6 +365,8 @@ impl SettingsSurface {
         self.page_named = None;
         self.page_due = None;
         self.fill_due = None;
+        self.plate_due = None;
+        self.plate_since = None;
     }
 
     /// The rectangle of the page's pane and the rail's, for the host's checks of the picture.
@@ -516,11 +531,15 @@ impl SettingsSurface {
         let bounds = if matches!(view.sheet, Some(SheetView::Pick { .. })) && b.page.viewport.h > 0.0 { b.page.viewport } else { page_rect };
         b.sheets.apply(kit, engine, paint, view.sheet.as_ref(), anchor, bounds, pick_hover, now_ns)?;
         let waiting = b.rail.as_ref().is_some_and(ListArt::pending) || b.page.list.as_ref().is_some_and(ListArt::pending);
+        let lingering = b.rail.as_ref().map_or(0, ListArt::lingering) + b.page.list.as_ref().map_or(0, ListArt::lingering);
         if self.reveal_wait && !waiting {
             self.reveal_wait = false;
             self.open_fade(kit);
         }
         self.fill_due = waiting.then(|| now + fill_gap_ms(kit));
+        let state = (lingering, engine.focus.current());
+        self.plate_since = (lingering > 0).then(|| self.plate_since.filter(|(_, was)| *was == state).unwrap_or((now, state)));
+        self.plate_due = self.plate_since.filter(|(since, _)| now < since + PLATE_POLL_LIMIT_MS).map(|_| now + PLATE_POLL_MS);
         self.sync_focus(kit, engine, view, now_ns);
         self.view = Some(view.clone());
         Ok(true)
