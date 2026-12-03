@@ -4,7 +4,9 @@
 //! closes; what moves between focusables flows on the shared engine (the cursor of a keyboard glides on the focus spring too).
 
 use super::apps::{self, Apps};
-use super::model::{Home, Layer};
+use super::editor::{self, Editor, State, Target};
+use super::grid;
+use super::model::{DOCK_CARD, Home, Layer};
 use super::picker;
 use super::search;
 use super::surface::{HIDDEN, HomeSurface, Lift, faded};
@@ -22,12 +24,13 @@ use crate::kit::pane::PaneKind;
 use crate::kit::picture::{self};
 use crate::kit::text::{Text, role_style, width_of};
 use crate::kit::{Engine, Id, Kit};
-use compositor_protocol::{Backdrop, Fill, GroupPose, Props, Rgba, Shape};
+use compositor_protocol::{Backdrop, Ease, Fill, GroupPose, PoseBinding, PoseProperties, Props, Rgba, Shape};
 use lumatv_tokens::{Radius, TypeRole};
 use serde_json::Value;
 use ui::components::{Align, Block, plate};
 use ui::geometry::Frame;
-use ui::group::Group;
+use ui::group::{Group, GroupId};
+use ui::motion::{Motion, MotionBounds, MotionToken, Settle, SpringToken, Units};
 use ui::lucent::palette::PaletteRole;
 use ui::scene::{GlassLayer, ImageLayer, ShapeLayer};
 use ui::text::Weight;
@@ -533,19 +536,432 @@ impl SearchSurface {
 }
 
 // ---- the layout editor
-/// The layout editor's layer. The editor's state is `editor::Editor`; nothing of it is drawn yet beyond Home's own preview of the layout.
-pub struct EditorSurface;
+/// How far the widgets shake while editing starts, how far the chosen one sways afterwards and how far a refused step nudges it, in px.
+const WIGGLE_PX: f32 = 3.0;
+const SWAY_PX: f32 = 1.5;
+const BUMP_PX: f32 = 6.0;
+/// The spring's natural period of each: a wiggle is quick, a sway slow, a bump springs out and back.
+const WIGGLE_RESPONSE_MS: f32 = 70.0;
+const SWAY_RESPONSE_MS: f32 = 500.0;
+const BUMP_RESPONSE_MS: f32 = 60.0;
+const BUMP_BACK_MS: f32 = 110.0;
+/// How long the cue takes to arrive and to leave.
+const CUE_FADE_MS: u32 = 220;
+/// The longest side a grip has (lit), and how much smaller a grip that is not lit is drawn.
+const GRIP_LONG: f32 = 120.0;
+const GRIP_THICK: f32 = 14.0;
+const GRIP_REST: f32 = 0.7;
+/// The round handle of a corner, drawn inside the editor's `HANDLE` box.
+const CORNER_DOT: f32 = 34.0;
+
+/// A card the sway track moves: which group, where its box is (the track moves it from there), and along what by how much.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Drive {
+    id: Id,
+    group: GroupId,
+    frame: Frame,
+    dir: (f32, f32),
+    amp: f32,
+}
+
+impl Drive {
+    fn rest(&self) -> GroupPose {
+        GroupPose { x: self.frame.x, y: self.frame.y, pivot_x: self.frame.w / 2.0, pivot_y: self.frame.h / 2.0, ..GroupPose::IDENTITY }
+    }
+}
+
+/// The pencil and "Editing Home", on a glass pill that fades in on a key after idle and out again.
+struct Cue {
+    _group: Group,
+    fade: Motion,
+    on: bool,
+    gone_at: u64,
+    _glass: GlassLayer,
+    _pencil: Option<ImageLayer>,
+    _words: Text,
+}
+
+/// The "+" tile at the first free spot.
+struct PlusTile {
+    key: (grid::Place, (i32, i32)),
+    glass: GlassLayer,
+    glyph: Option<ImageLayer>,
+    label: Option<Text>,
+}
+
+/// The four side grips and four corner handles of a widget being resized.
+struct Grips {
+    sides: [ShapeLayer; 4],
+    corners: [ShapeLayer; 4],
+    goal: Option<grid::Place>,
+    lit: Option<usize>,
+    drawn: Option<(Frame, Option<usize>, bool)>,
+}
+
+/// The chip of keys that opens while a widget is being moved or resized.
+struct Chip {
+    state: State,
+    _glass: GlassLayer,
+    _rows: Vec<HintRow>,
+}
+
+/// The layout editor's layer: the cue of editing, the "+" tile, the lifted widget, the grips and the chip of keys. The widgets themselves are
+/// Home's (it draws the editor's layout); the editor's state is `editor::Editor`. What moves is one spring track the compositor runs, aimed at the
+/// other side every step, so no frame is drawn between steps.
+pub struct EditorSurface {
+    z: i32,
+    track: Motion,
+    drives: Vec<Drive>,
+    /// What the track is aimed at (what kind of aim, and which step or bump), so one aim is sent once.
+    aimed: Option<(u8, u64)>,
+    lifted: Option<(Id, GroupId)>,
+    dipped: bool,
+    cue: Option<Cue>,
+    plus: Option<PlusTile>,
+    bar: Option<GlassLayer>,
+    grips: Option<Grips>,
+    chip: Option<Chip>,
+}
+
+/// The side whose edge moved from `old` to `new`: 0 top, 1 bottom, 2 left, 3 right.
+fn moved_side(old: grid::Place, new: grid::Place) -> Option<usize> {
+    if new.col != old.col {
+        Some(2)
+    } else if new.span != old.span {
+        Some(3)
+    } else if new.row != old.row {
+        Some(0)
+    } else if new.rows != old.rows {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+fn at_once() -> Settle {
+    Settle::Timed(MotionToken { duration_ms: 0, ease: Ease::Linear })
+}
+
+fn glyph_layer(kit: &mut Kit, name: &'static str, side: u32, ink: Rgba, z: i32, at: Props) -> std::io::Result<Option<ImageLayer>> {
+    let Some(pixels) = kit.glyphs.get(name, side, ink).map(<[u8]>::to_vec) else { return Ok(None) };
+    let mut layer = kit.ui.scene.image(side, side, z, at)?;
+    layer.pixels_mut().copy_from_slice(&pixels);
+    layer.damage(None);
+    Ok(Some(layer))
+}
+
+fn frame_of(r: grid::Rect) -> Frame {
+    Frame::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32)
+}
 
 impl EditorSurface {
-    pub fn new(_kit: &mut Kit, _engine: &mut Engine, _home: &Home, _z: i32) -> std::io::Result<Self> {
-        Ok(Self)
+    pub fn new(kit: &mut Kit, _engine: &mut Engine, _home: &Home, z: i32) -> std::io::Result<Self> {
+        let track = kit.ui.scene.motion(0.0, MotionBounds::range(-1.0, 1.0, Units::Progress)).map_err(other)?;
+        Ok(Self { z, track, drives: Vec::new(), aimed: None, lifted: None, dipped: false, cue: None, plus: None, bar: None, grips: None, chip: None })
     }
 
-    pub fn update(&mut self, _kit: &mut Kit, _engine: &mut Engine, _home: &Home, _now: u64) -> std::io::Result<()> {
+    pub fn update(&mut self, kit: &mut Kit, engine: &mut Engine, home: &Home, now: u64) -> std::io::Result<()> {
+        let Some(ed) = home.editor.as_ref() else { return Ok(()) };
+        let now_ns = ui::scene::monotonic_ns();
+        self.cards(kit, engine, home, ed, now, now_ns);
+        self.cue(kit, home, ed, now)?;
+        self.plus(kit, home, ed)?;
+        self.bar(kit, home, ed)?;
+        self.grips(kit, home, ed)?;
+        self.chip(kit, home, ed)
+    }
+
+    fn aim(&mut self, key: (u8, u64), target: f32, response_ms: f32) {
+        if self.aimed != Some(key) {
+            self.aimed = Some(key);
+            let _ = self.track.settle(Some(target), None, Settle::CriticalSpring(SpringToken { response_ms }));
+        }
+    }
+
+    fn release(engine: &Engine, d: &Drive) {
+        if let Some(g) = engine.flow.group(d.id).filter(|g| g.id() == d.group) {
+            g.unbind(PoseProperties::TRANSLATION);
+            g.set_pose(d.rest());
+        }
+    }
+
+    /// The widgets: they shake as editing starts, the chosen one sways while it rests and nudges where a step was refused, and the one being moved
+    /// is lifted on Home's own lift (the glass rises and lights) and dips when a step is refused.
+    fn cards(&mut self, kit: &Kit, engine: &mut Engine, home: &Home, ed: &Editor, now: u64, now_ns: u64) {
+        let reduced = kit.ui.look.reduced_motion;
+        let moving = ed.state() == State::Moving;
+        let selected = match ed.target() {
+            Target::Widget(id) => Some(id.as_str()),
+            Target::StatusBar => None,
+        };
+        let bump = ed.bump().filter(|b| now < b.until);
+        let wiggle = ed.wiggling() && !reduced;
+        let mut want: Vec<Drive> = Vec::new();
+        let mut lift = None;
+        for (n, e) in grid::entries(ed.layout()).into_iter().filter(|e| !e.hidden).enumerate() {
+            let id = if e.is_dock() { Id(DOCK_CARD) } else if let Some(id) = home.widget_id(&e.id) { id } else { continue };
+            let Some(group) = engine.flow.group(id).map(Group::id) else { continue };
+            let chosen = selected == Some(e.id.as_str());
+            if moving && chosen {
+                lift = Some((id, group));
+                continue;
+            }
+            let (dir, amp) = if wiggle {
+                // the dock holds about half of Home's layers: shaking it would put every wiggle frame over the 80-layer budget
+                if e.is_dock() {
+                    continue;
+                }
+                let s = if n % 2 == 0 { 1.0 } else { -1.0 };
+                ((s, -0.5 * s), WIGGLE_PX)
+            } else if chosen && let Some(b) = bump && !reduced {
+                ((b.dir.0 as f32, b.dir.1 as f32), BUMP_PX)
+            } else if chosen && ed.state() == State::On && !reduced {
+                ((1.0, 0.0), SWAY_PX)
+            } else {
+                continue;
+            };
+            // a card the lift is still bringing back is not ours until it rests
+            if !engine.flow.resting(id, now_ns) {
+                continue;
+            }
+            want.push(Drive { id, group, frame: frame_of(home.rect(&e)), dir, amp });
+        }
+        let nudged = self.drives.iter().any(|d| d.amp == BUMP_PX);
+        if nudged && !want.iter().any(|d| d.amp == BUMP_PX) && self.track.value_at(now_ns).abs() > 0.05 {
+            // the nudge springs back before the sway takes the track over: a new binding would put the card at once where the sway has it
+            self.aim((2, 0), 0.0, BUMP_BACK_MS);
+        } else {
+            if want != self.drives {
+                for d in &self.drives {
+                    if !want.contains(d) {
+                        Self::release(engine, d);
+                    }
+                }
+                if !want.is_empty() {
+                    let _ = self.track.settle(Some(0.0), Some(0.0), at_once());
+                    self.aimed = None;
+                }
+                for d in &want {
+                    if !self.drives.contains(d)
+                        && let Some(g) = engine.flow.group(d.id)
+                    {
+                        let at = |s: f32| GroupPose { x: d.rest().x + d.dir.0 * d.amp * s, y: d.rest().y + d.dir.1 * d.amp * s, ..d.rest() };
+                        let _ = g.bind(&self.track, PoseBinding { values: [-1.0, 1.0], from: at(-1.0), to: at(1.0), properties: PoseProperties::TRANSLATION });
+                    }
+                }
+                self.drives = want;
+            }
+            if let Some(b) = bump.filter(|_| self.drives.iter().any(|d| d.amp == BUMP_PX)) {
+                self.aim((0, b.until), 1.0, BUMP_RESPONSE_MS);
+            } else if self.drives.iter().any(|d| d.amp == WIGGLE_PX) {
+                let step = now / editor::WIGGLE_STEP_MS;
+                self.aim((1, step), if step % 2 == 0 { 1.0 } else { -1.0 }, WIGGLE_RESPONSE_MS);
+            } else if !self.drives.is_empty() {
+                let step = now / editor::SWAY_STEP_MS;
+                self.aim((3, step), if step % 2 == 0 { 1.0 } else { -1.0 }, SWAY_RESPONSE_MS);
+            }
+        }
+        match (lift, self.lifted) {
+            (Some((id, group)), Some((held, was))) if id == held => {
+                if group != was {
+                    // the card was drawn again at its new box: its lift starts over, lifted
+                    let _ = engine.flow.snap(id, !self.dipped, now_ns);
+                    self.lifted = Some((id, group));
+                }
+            }
+            (Some((id, group)), prev) => {
+                if let Some((held, _)) = prev {
+                    let _ = engine.flow.go(Some(held), None, now_ns);
+                }
+                let _ = engine.flow.go(None, Some(id), now_ns);
+                self.lifted = Some((id, group));
+                self.dipped = false;
+            }
+            (None, Some((held, _))) => {
+                let _ = engine.flow.go(Some(held), None, now_ns);
+                self.lifted = None;
+                self.dipped = false;
+            }
+            (None, None) => {}
+        }
+        if let Some((id, _)) = self.lifted {
+            let down = bump.is_some();
+            if down != self.dipped {
+                self.dipped = down;
+                let _ = if down { engine.flow.go(Some(id), None, now_ns) } else { engine.flow.go(None, Some(id), now_ns) };
+            }
+        }
+    }
+
+    /// The pencil and "Editing Home": made when a key brings them, kept while they fade out, then dropped (no layers while nothing is cued).
+    fn cue(&mut self, kit: &mut Kit, home: &Home, ed: &Editor, now: u64) -> std::io::Result<()> {
+        let on = ed.cue();
+        if on && self.cue.is_none() {
+            let row = home.status_row();
+            let ink2 = kit.ui.look.ink2();
+            let style = role_style(kit, TypeRole::Label, Some(Weight::SemiBold), ink2, Align::Left);
+            let side = crate::kit::hint::glyph_side(kit, TypeRole::Label);
+            let pad = kit.space(5);
+            let words_w = width_of(kit, style, "Editing Home");
+            let w = (pad + side as f32 + kit.space(3) + words_w + pad).round();
+            let h = row.h;
+            let group = kit.ui.scene.group(None, GroupPose { opacity: 0.0, ..GroupPose::IDENTITY }).map_err(other)?;
+            let fade = kit.ui.scene.motion(0.0, MotionBounds::range(0.0, 1.0, Units::Progress)).map_err(other)?;
+            group.bind(&fade, PoseBinding { values: [0.0, 1.0], from: GroupPose { opacity: 0.0, ..GroupPose::IDENTITY }, to: GroupPose::IDENTITY, properties: PoseProperties::OPACITY }).map_err(other)?;
+            let scene = kit.ui.scene.clone();
+            let z = self.z + 2;
+            let (glass, pencil, words) = scene.adopting(&group, || -> std::io::Result<_> {
+                let glass = kit.ui.scene.glass(w as u32, h as u32, z, glass_of(kit, PaneKind::Pill, h, false, false), Props::at(row.x, row.y));
+                let pencil = glyph_layer(kit, "edit", side, ink2, z + 1, Props::at((row.x + pad).round(), (row.y + (h - side as f32) / 2.0).round()))?;
+                let words = Text::line_at(kit, (row.x + pad + side as f32 + kit.space(3)).round(), row.y + h / 2.0, words_w, z + 1, style, "Editing Home")?;
+                Ok((glass, pencil, words))
+            })?;
+            self.cue = Some(Cue { _group: group, fade, on: false, gone_at: 0, _glass: glass, _pencil: pencil, _words: words });
+        }
+        let Some(cue) = &mut self.cue else { return Ok(()) };
+        if on != cue.on {
+            cue.on = on;
+            cue.gone_at = if on { 0 } else { now + 2 * CUE_FADE_MS as u64 };
+            let ms = if kit.ui.look.reduced_motion { 120 } else { CUE_FADE_MS };
+            let _ = cue.fade.settle(Some(if on { 1.0 } else { 0.0 }), None, Settle::Timed(MotionToken { duration_ms: ms, ease: Ease::Out }));
+        } else if !on && now >= cue.gone_at {
+            self.cue = None;
+        }
         Ok(())
     }
 
-    pub fn destroy(self, _engine: &mut Engine) {}
+    /// The "+" tile: a quiet glass tile at the first free spot (a big one with its words on an empty Home).
+    fn plus(&mut self, kit: &mut Kit, home: &Home, ed: &Editor) -> std::io::Result<()> {
+        let Some(place) = ed.plus_place() else {
+            self.plus = None;
+            return Ok(());
+        };
+        let probe = grid::Entry { id: String::new(), kind: String::new(), col: place.col, row: place.row, span: place.span, rows: place.rows, hidden: false, title: None };
+        let r = frame_of(home.rect(&probe));
+        let key = (place, (r.w as i32, r.h as i32));
+        if self.plus.as_ref().is_none_or(|p| p.key != key) {
+            let ink2 = kit.ui.look.ink2();
+            let big = place.span >= 6;
+            let g = glass_of(kit, PaneKind::Card, r.h, false, false);
+            let glass = kit.ui.scene.glass(r.w as u32, r.h as u32, self.z + 1, g, Props { opacity: 0.55, ..Props::at(r.x, r.y) });
+            let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+            let style = role_style(kit, TypeRole::Label, Some(Weight::SemiBold), ink2, Align::Centre);
+            let line = kit.line(TypeRole::Label);
+            let lift = if big { line / 2.0 + kit.space(2) } else { 0.0 };
+            let glyph = crate::kit::icon::crisp_layer(kit, "plus", ink2, self.z + 2, (cx, cy - lift))?;
+            let label = if big { Some(Text::line_at(kit, r.x, cy + lift + line / 2.0, r.w, self.z + 2, style, "Add widget")?) } else { None };
+            self.plus = Some(PlusTile { key, glass, glyph, label });
+        }
+        if let Some(p) = &self.plus {
+            p.glass.set(Props { opacity: 0.55, ..Props::at(r.x, r.y) });
+            let _ = (&p.glyph, &p.label);
+        }
+        Ok(())
+    }
+
+    /// The status bar chosen: a lit pill over it, as a lifted control is (the bar has no group of its own the surface may move).
+    fn bar(&mut self, kit: &mut Kit, home: &Home, ed: &Editor) -> std::io::Result<()> {
+        if !matches!(ed.target(), Target::StatusBar) {
+            self.bar = None;
+            return Ok(());
+        }
+        let f = home.status_pill();
+        if self.bar.is_none() {
+            let g = glass_of(kit, PaneKind::Pill, f.h, true, false);
+            self.bar = Some(kit.ui.scene.glass(f.w as u32, f.h as u32, self.z, g, Props { opacity: 0.35, ..Props::at(f.x, f.y) }));
+        }
+        if let Some(b) = &self.bar {
+            b.set(Props { opacity: 0.35, ..Props::at(f.x, f.y) });
+        }
+        Ok(())
+    }
+
+    /// The grips of the sides of the widget being resized (the side that last grew or shrank is lit) and, with a pointer, its corner handles.
+    fn grips(&mut self, kit: &mut Kit, home: &Home, ed: &Editor) -> std::io::Result<()> {
+        let Some(entry) = ed.entry().filter(|_| ed.state() == State::Resizing) else {
+            self.grips = None;
+            return Ok(());
+        };
+        let ink = kit.ui.look.ink();
+        let edge = kit.ui.look.colour(PaletteRole::EdgeRaised);
+        if self.grips.is_none() {
+            let make = |kit: &mut Kit, w: f32, h: f32, radius: f32, z: i32| kit.ui.scene.shape(w as u32, h as u32, z, plate::solid(faded(ink, 0.22), radius), HIDDEN);
+            let (zt, zc) = (self.z + 3, self.z + 4);
+            let sides = [make(kit, GRIP_LONG, GRIP_THICK, GRIP_THICK / 2.0, zt), make(kit, GRIP_LONG, GRIP_THICK, GRIP_THICK / 2.0, zt), make(kit, GRIP_THICK, GRIP_LONG, GRIP_THICK / 2.0, zt), make(kit, GRIP_THICK, GRIP_LONG, GRIP_THICK / 2.0, zt)];
+            let corners = [(); 4].map(|()| make(kit, CORNER_DOT, CORNER_DOT, CORNER_DOT / 2.0, zc));
+            self.grips = Some(Grips { sides, corners, goal: ed.goal(), lit: None, drawn: None });
+        }
+        let Some(g) = &mut self.grips else { return Ok(()) };
+        if let (Some(old), Some(new)) = (g.goal, ed.goal())
+            && let Some(side) = moved_side(old, new)
+        {
+            g.lit = Some(side);
+        }
+        g.goal = ed.goal();
+        let r = frame_of(home.rect(&entry));
+        let pointer = home.cursor_visible;
+        if g.drawn != Some((r, g.lit, pointer)) {
+            g.drawn = Some((r, g.lit, pointer));
+            let centres = [(r.x + r.w / 2.0, r.y), (r.x + r.w / 2.0, r.y + r.h), (r.x, r.y + r.h / 2.0), (r.x + r.w, r.y + r.h / 2.0)];
+            for (i, ((cx, cy), shape)) in centres.into_iter().zip(&g.sides).enumerate() {
+                let lit = g.lit == Some(i);
+                let (w, h) = if i < 2 { (GRIP_LONG, GRIP_THICK) } else { (GRIP_THICK, GRIP_LONG) };
+                let room = if i < 2 { r.w } else { r.h } * 0.6;
+                let k = (room / GRIP_LONG).min(1.0) * if lit { 1.0 } else { GRIP_REST };
+                let fill = faded(ink, if lit { 0.55 } else { 0.22 });
+                shape.reshape(Shape { corner_radius: GRIP_THICK / 2.0, fill: Fill::Solid(fill), border_width: 1.0, border: if lit { edge } else { faded(ink, 0.28) } });
+                shape.set(Props { scale: k, ..Props::at(cx - w / 2.0, cy - h / 2.0) });
+            }
+            for (&(sx, sy), dot) in editor::CORNERS.iter().zip(&g.corners) {
+                let (x, y) = (r.x + if sx > 0 { r.w } else { 0.0 }, r.y + if sy > 0 { r.h } else { 0.0 });
+                dot.reshape(Shape { corner_radius: CORNER_DOT / 2.0, fill: Fill::Solid(faded(ink, 0.42)), border_width: 1.0, border: edge });
+                dot.set(if pointer { Props::at(x - CORNER_DOT / 2.0, y - CORNER_DOT / 2.0) } else { HIDDEN });
+            }
+        }
+        Ok(())
+    }
+
+    /// The keys that matter while a widget is held, on a glass pill in the bottom margin: the arrows, OK keeps, Back undoes.
+    fn chip(&mut self, kit: &mut Kit, home: &Home, ed: &Editor) -> std::io::Result<()> {
+        let state = ed.state();
+        if !matches!(state, State::Moving | State::Resizing) {
+            self.chip = None;
+            return Ok(());
+        }
+        if self.chip.as_ref().is_some_and(|c| c.state == state) {
+            return Ok(());
+        }
+        let ink2 = kit.ui.look.ink2();
+        let role = TypeRole::Caption;
+        let arrows = [Key::Up, Key::Down, Key::Left, Key::Right].map(|k| (k, false)).to_vec();
+        let move_hint = if state == State::Moving { Hint { keys: arrows, action: Some(Action::Move), label: None } } else { Hint { keys: arrows, action: None, label: Some("Resize".into()) } };
+        let hints = [move_hint, Hint::labelled(Key::Ok, "Keep"), Hint::labelled(Key::Back, "Undo")];
+        let (gap, pad) = (kit.space(4), kit.space(4));
+        let widths: Vec<f32> = hints.iter().map(|h| HintRow::width_of(kit, h, role)).collect();
+        let h = (kit.line(role) + 2.0 * kit.space(2)).max(crate::kit::hint::glyph_side(kit, role) as f32 + 2.0 * kit.space(2)).round();
+        let w = (widths.iter().sum::<f32>() + gap * (hints.len() as f32 - 1.0) + 2.0 * pad).round();
+        let (sx, sy) = home.safe();
+        let (x, y) = ((1920.0 - sx - w).round(), (1080.0 - sy / 2.0 - h / 2.0).round());
+        let glass = kit.ui.scene.glass(w as u32, h as u32, self.z + 5, glass_of(kit, PaneKind::Pill, h, false, false), Props::at(x, y));
+        let mut pen = x + pad;
+        let mut rows = Vec::new();
+        for (hint, width) in hints.iter().zip(&widths) {
+            rows.push(HintRow::new(kit, hint, role, RowAt { x: pen, y, h, z: self.z + 6 }, ink2)?);
+            pen += width + gap;
+        }
+        self.chip = Some(Chip { state, _glass: glass, _rows: rows });
+        Ok(())
+    }
+
+    pub fn destroy(mut self, engine: &mut Engine) {
+        let now_ns = ui::scene::monotonic_ns();
+        for d in std::mem::take(&mut self.drives) {
+            Self::release(engine, &d);
+        }
+        if let Some((id, _)) = self.lifted.take() {
+            let _ = engine.flow.go(Some(id), None, now_ns);
+        }
+    }
 }
 
 // ---- "Who's watching?"

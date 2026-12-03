@@ -18,6 +18,10 @@ pub const CUE_AFTER_MS: u64 = 5_000;
 pub const CUE_MS: u64 = 2_500;
 /// How long the bump of a refused step lasts.
 pub const BUMP_MS: u64 = 220;
+/// How often the sway of the chosen widget turns, and the wiggle of editing's start: the surface aims the spring at the other side each time, so
+/// the compositor does the moving and a step is the only frame this costs.
+pub const SWAY_STEP_MS: u64 = 700;
+pub const WIGGLE_STEP_MS: u64 = 90;
 /// The size of a corner handle, centred on the corner.
 pub const HANDLE: f32 = 44.0;
 /// The corners, as (-1 left or 1 right, -1 top or 1 bottom).
@@ -103,6 +107,9 @@ pub struct Editor {
     wiggle_until: u64,
     cue_until: u64,
     last_key: u64,
+    /// The time of the last tick and the sway step it was in.
+    seen: u64,
+    stepped: u64,
     scale: f32,
     metrics: Metrics,
     area: Rect,
@@ -139,6 +146,8 @@ impl Editor {
             wiggle_until: now + WIGGLE_MS,
             cue_until: 0,
             last_key: now,
+            seen: now,
+            stepped: now / WIGGLE_STEP_MS,
             scale,
             metrics: Metrics::nominal(scale),
             area: Rect { x: 0, y: 0, w: 0, h: 0 },
@@ -283,7 +292,18 @@ impl Editor {
     // ---- time
     /// The next time anything here changes by itself.
     pub fn due_at(&self) -> Option<u64> {
-        [Some(self.last_key + IDLE_LEAVE_MS), self.bump.map(|b| b.until), Some(self.cue_until).filter(|&t| t > 0), Some(self.wiggle_until).filter(|&t| t > 0)].into_iter().flatten().min()
+        let step = self.step_ms().map(|s| (self.seen / s + 1) * s);
+        [Some(self.last_key + IDLE_LEAVE_MS), self.bump.map(|b| b.until), Some(self.cue_until).filter(|&t| t > 0), Some(self.wiggle_until).filter(|&t| t > 0), step].into_iter().flatten().min()
+    }
+
+    /// The length of a sway step now: the wiggle's while it lasts, then the sway's while the chosen widget rests. None while a step is under way or a
+    /// pop-up is open.
+    pub fn step_ms(&self) -> Option<u64> {
+        if self.wiggle_until > 0 {
+            Some(WIGGLE_STEP_MS)
+        } else {
+            (self.state == State::On).then_some(SWAY_STEP_MS)
+        }
     }
 
     /// Time passed: whether to draw again, and the end of editing after [`IDLE_LEAVE_MS`] with no key (a step in flight is undone first).
@@ -294,7 +314,14 @@ impl Editor {
             outs.push(EditorOut::Leave);
             return (true, outs);
         }
+        self.seen = now;
         let mut redraw = false;
+        if let Some(s) = self.step_ms()
+            && now / s != self.stepped
+        {
+            self.stepped = now / s;
+            redraw = true;
+        }
         if self.bump.is_some_and(|b| now >= b.until) {
             self.bump = None;
             redraw = true;
@@ -773,7 +800,7 @@ mod tests {
         assert!(ed.tick(WIGGLE_MS).0 && !ed.wiggling());
         press(&mut ed, &["right"], 10_000);
         assert!(ed.cue());
-        assert_eq!(ed.due_at(), Some(10_000 + CUE_MS));
+        assert_eq!(ed.due_at(), Some((WIGGLE_MS / SWAY_STEP_MS + 1) * SWAY_STEP_MS), "the sway's next step comes before the cue ends");
         assert!(ed.tick(10_000 + CUE_MS).0 && !ed.cue());
         press(&mut ed, &["right"], 10_500);
         assert!(!ed.cue(), "a key soon after another is not a return from idle");
