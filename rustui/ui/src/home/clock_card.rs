@@ -1,4 +1,4 @@
-//! The clock card: seven faces, each drawn for any size the card is given (`docs`: `round2/SPEC-clock.md`, mock-up `mock/clock/`). A face has
+//! The clock card: eight faces, each drawn for any size the card is given (`docs`: `round2/SPEC-clock.md`, mock-up `mock/clock/`). A face has
 //! three plans, drawn at the mock-up's small, medium and large card (218 by 95, 369 by 152 and 520 by 152 px of content), and a card takes the
 //! richest plan it holds at 85 % of its size or more, scaled to fill it. Where the text is scaled up a part too small to read across a room
 //! (under 14 px as the owner set the text) is left out and the time stays.
@@ -28,11 +28,16 @@ const HOLDS: f32 = 0.85;
 const MOST: f32 = 2.2;
 /// The smallest text the owner reads across a room, in the px of his text size; a part drawn smaller is left out.
 const FLOOR: f32 = 14.0;
+/// The same for the small pictures a face is chosen from.
+/// The least px of a month's numbers, which stand small beside the time.
+const MONTH_FLOOR: f32 = 12.0;
+const PREVIEW_FLOOR: f32 = 4.0;
+const PREVIEW_LEAST_PX: f32 = 5.0;
 /// Digits stand this tall in their em, and a line's lowest strokes hang this far under its baseline.
 const CAP: f32 = 0.72;
 const DESC: f32 = 0.22;
 
-/// The seven faces; each profile keeps its own in `clock.style`.
+/// The eight faces; each profile keeps its own in `clock.style`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Face {
     Big,
@@ -42,10 +47,11 @@ pub enum Face {
     World,
     Words,
     Flip,
+    Month,
 }
 
 impl Face {
-    pub const ALL: [Face; 7] = [Face::Big, Face::Split, Face::Minimal, Face::Numerals, Face::World, Face::Words, Face::Flip];
+    pub const ALL: [Face; 8] = [Face::Big, Face::Split, Face::Minimal, Face::Numerals, Face::World, Face::Words, Face::Flip, Face::Month];
 
     /// What `clock.style` holds; `digital` and `analog` are the two faces the clock had before the others, so a profile that kept either still has it.
     pub fn id(self) -> &'static str {
@@ -57,6 +63,7 @@ impl Face {
             Face::World => "world",
             Face::Words => "words",
             Face::Flip => "flip",
+            Face::Month => "month",
         }
     }
 
@@ -69,6 +76,21 @@ impl Face {
             Face::World => "World clocks",
             Face::Words => "Word clock",
             Face::Flip => "Flip",
+            Face::Month => "Clock and calendar",
+        }
+    }
+
+    /// The name under the face's picture in the editor's menu, which is a few letters wide.
+    pub fn short(self) -> &'static str {
+        match self {
+            Face::Big => "Digital",
+            Face::Split => "Split",
+            Face::Minimal => "Minimal",
+            Face::Numerals => "Numerals",
+            Face::World => "World",
+            Face::Words => "Words",
+            Face::Flip => "Flip",
+            Face::Month => "Calendar",
         }
     }
 
@@ -77,23 +99,22 @@ impl Face {
         Self::ALL.into_iter().find(|f| Some(f.id()) == style).unwrap_or(Face::Big)
     }
 
+    /// The face of a card: the one its own settings name, else (the old card drew a month wherever it had the room for one) the month where `w` by
+    /// `h` px of content at `text_scale` would have held it, else the profile's.
+    pub fn of_card(entry: Option<&str>, profile: Option<&str>, w: f32, h: f32, text_scale: f32) -> Self {
+        let k = text_scale.max(1.0);
+        let (w, h) = (w / k, h / k);
+        let roomy = if w >= 560.0 { h >= 150.0 } else { h >= 300.0 };
+        match entry {
+            Some(_) => Self::of(entry),
+            None if roomy => Face::Month,
+            None => Self::of(profile),
+        }
+    }
+
     /// Whether the face has a dial the second hand can sweep.
     pub fn has_dial(self) -> bool {
         matches!(self, Face::Minimal | Face::Numerals)
-    }
-
-    /// What the plan of this size shows, as the editor's size chooser says it.
-    pub fn shows(self, size: Size) -> &'static str {
-        let words: [&str; 3] = match self {
-            Face::Big => ["Time and date", "Time, weekday and full date", "Time, date and your next alarm"],
-            Face::Split => ["Time and a day tile", "Time and a day tile with month", "Time, week strip and a day tile"],
-            Face::Minimal => ["Dial, weekday and date", "Dial, weekday and date", "Dial, date and your next alarm"],
-            Face::Numerals => ["Dial (12 3 6 9) and digital time", "Dial with all numbers, date window, greeting", "Same, plus your next alarm"],
-            Face::World => ["Two places", "Three places, today or tomorrow", "Four places, each with its own dial"],
-            Face::Words => ["The time in words", "Time in words and the date", "Time in words, weekday and date"],
-            Face::Flip => ["Four flip digits", "Flip digits and the date", "Flip digits, weekday and date"],
-        };
-        words[size as usize]
     }
 }
 
@@ -112,14 +133,6 @@ fn pick(w: f32, h: f32) -> (Size, f32) {
     };
     let size = [Size::Large, Size::Medium].into_iter().find(|s| fit(*s) >= HOLDS).unwrap_or(Size::Small);
     (size, fit(size).min(MOST))
-}
-
-/// The plan a card of this content box takes at this text scale, for the editor's size chooser: `None` where the face cannot show the time at a readable
-/// size in it (the card is smaller than the clock's smallest).
-pub fn describe(face: Face, w: f32, h: f32, text_scale: f32) -> Option<(Size, &'static str)> {
-    let k = text_scale.max(1.0);
-    let (size, u) = pick(w / k, h / k);
-    (u >= 0.5).then(|| (size, face.shows(size)))
 }
 
 // ---- what a face is made of
@@ -151,6 +164,11 @@ enum Slot {
     Month,
     DayNumber,
     Strip(usize),
+    /// A day of the month grid, row by row, and the initial of a column.
+    Cell(usize),
+    Initial(usize),
+    /// `September 2026`.
+    MonthYear,
     Alarm,
     WordsHead,
     WordsHour,
@@ -183,6 +201,8 @@ enum Art {
     /// The sixty minute dots and, when `quarters`, the four hours' bigger ones; in the third ink.
     Ticks((f32, f32), f32),
     Quarters((f32, f32), f32),
+    /// Today's plate in the month grid: the grid's left and top, a column's width, a row's height.
+    TodayCell((f32, f32), f32, f32),
     /// Today's plate in the week strip: the strip's left and top, its cell, its height.
     Today((f32, f32), f32, f32),
     Bell((f32, f32), f32),
@@ -204,6 +224,8 @@ struct Lay {
 struct Env {
     /// Design px to px, over the text scale: how large the owner's text is on this plan.
     s: f32,
+    /// The least px of text, as the owner set it, that a part is drawn at.
+    floor: f32,
     twelve: bool,
     /// Whether the date is the card's to say (`layout.statusBar.date` is "in the clock card"); the top bar says it otherwise.
     date: bool,
@@ -219,7 +241,7 @@ struct Env {
 
 impl Env {
     fn show(&self, px: f32) -> bool {
-        px * self.s >= FLOOR
+        px * self.s >= self.floor
     }
 }
 
@@ -263,6 +285,7 @@ fn lay(face: Face, size: Size, w: f32, h: f32, env: &Env) -> Lay {
         Face::World => world(&mut b, size, w, h, env),
         Face::Words => words(&mut b, size, w, h, env),
         Face::Flip => flip(&mut b, size, w, h, env),
+        Face::Month => month(&mut b, size, w, h, env),
     }
     b.lay
 }
@@ -570,6 +593,74 @@ fn flip(b: &mut Builder, size: Size, w: f32, h: f32, env: &Env) {
     }
 }
 
+/// The time with the month beside it, or under it where the card is not much wider than tall; the grid takes what the time leaves and the rows
+/// stand as tall as it allows. Where the numbers would be under the smallest readable the month gives way to the week under the time.
+fn month(b: &mut Builder, size: Size, w: f32, h: f32, env: &Env) {
+    let (px, ampm): (f32, f32) = match size {
+        Size::Small => (42.0, 15.0),
+        Size::Medium => (56.0, 20.0),
+        Size::Large => (64.0, 22.0),
+    };
+    let date_px = 22.0;
+    let date = env.date && env.show(date_px);
+    let side = w >= 1.25 * h;
+    // the time's column: the time as large as its share of the width lets it be
+    let time_w = |px: f32| px * env.wide + if env.twelve { px * 0.1 + px * 0.34 * 1.9 } else { 0.0 };
+    let px = px.min(w * if side { 0.4 } else { 0.8 } / time_w(1.0));
+    let ampm = ampm.min(px * 0.34);
+    let block = cap(px) + if date { 10.0 + cap(date_px) } else { 0.0 };
+    let (grid_x, grid_y, grid_w, grid_h, time_x, time_y) = if side {
+        let col = time_w(px);
+        (col + 24.0, 4.0, w - col - 24.0, h - 8.0, 0.0, (h - block) / 2.0)
+    } else {
+        let top = 8.0;
+        (0.0, top + block + 14.0, w, h - top - block - 14.0 - 4.0, (w - time_w(px)) / 2.0, top)
+    };
+    // the month's title row is 0.8 of a row, the weekday initials 0.65 and the six weeks a row each
+    let rh = (grid_h / 7.45).min(60.0);
+    let cw = (grid_w / 7.0).min(rh * 4.0);
+    if rh * 0.68 * env.s < env.floor.min(MONTH_FLOOR) || cw < 10.0 {
+        week_under_time(b, w, h, env, px, ampm);
+        return;
+    }
+    let (num_px, init_px, title_px) = (rh * 0.68, rh * 0.42, rh * 0.6);
+    let gx = grid_x + ((grid_w - 7.0 * cw) / 2.0).max(0.0);
+    let gy = grid_y + ((grid_h - 7.45 * rh) / 2.0).max(0.0);
+    b.time(env, time_x, time_y + cap(px), px, ampm);
+    if date {
+        let x = if side { 0.0 } else { time_x };
+        b.text(Slot::DateShort, x, time_y + cap(px) + 10.0 + cap(date_px), time_w(px).max(w * 0.2), date_px, Weight::Medium, Tone::Ink2, Align::Left);
+    }
+    let (title_h, head_h) = (rh * 0.8, rh * 0.65);
+    let mid = |top: f32, h: f32, px: f32| top + h / 2.0 + cap(px) / 2.0;
+    b.text(Slot::MonthYear, gx, mid(gy, title_h, title_px), 7.0 * cw, title_px, Weight::SemiBold, Tone::Ink, Align::Left);
+    let rows_y = gy + title_h + head_h;
+    b.lay.art.push(Art::TodayCell((gx, rows_y), cw, rh));
+    for c in 0..7 {
+        b.text(Slot::Initial(c), gx + c as f32 * cw, mid(gy + title_h, head_h, init_px), cw, init_px, Weight::SemiBold, Tone::Ink3, Align::Centre);
+    }
+    for i in 0..42 {
+        let (r, c) = (i / 7, i % 7);
+        b.text(Slot::Cell(i), gx + c as f32 * cw, mid(rows_y + r as f32 * rh, rh, num_px), cw, num_px, Weight::Medium, Tone::Ink2, Align::Centre);
+    }
+}
+
+/// The month's fallback in a card too small for it: the time, and the days of this week under it.
+fn week_under_time(b: &mut Builder, w: f32, h: f32, env: &Env, px: f32, ampm: f32) {
+    let cell = (w / 7.0).min(34.0);
+    let strip = env.show(20.0) && h >= cap(px) + 12.0 + 32.0 + 4.0;
+    let height = cap(px) + if strip { 12.0 + 32.0 } else { 0.0 };
+    let top = (h - height) / 2.0;
+    b.time(env, 0.0, top + cap(px), px, ampm);
+    if strip {
+        let y = top + cap(px) + 12.0;
+        b.lay.art.push(Art::Today((0.0, y), cell, 32.0));
+        for i in 0..7 {
+            b.text(Slot::Strip(i), i as f32 * cell, y + 16.0 + cap(20.0) / 2.0, cell, 20.0, Weight::Medium, Tone::Ink2, Align::Centre);
+        }
+    }
+}
+
 // ---- the words each minute
 const HOURS: [&str; 12] = ["twelve", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven"];
 const HEADS: [&str; 7] = ["", "five past", "ten past", "quarter past", "twenty past", "twenty-five past", "half past"];
@@ -631,7 +722,9 @@ fn worst(slot: Slot, places: &[Place]) -> Vec<String> {
         Slot::MonthDay => own(&["September 28"]),
         Slot::MonthDayShort => own(&["Sep 28"]),
         Slot::Month => own(&["September"]),
-        Slot::DayNumber | Slot::Strip(_) | Slot::Numeral(_) => own(&["00"]),
+        Slot::DayNumber | Slot::Strip(_) | Slot::Numeral(_) | Slot::Cell(_) => own(&["00"]),
+        Slot::Initial(_) => own(&["W"]),
+        Slot::MonthYear => own(&["September 2026"]),
         Slot::Alarm => own(&["Wed 12:00 PM"]),
         Slot::WordsHead => HEADS[1..].iter().chain(&TAILS).map(|s| (*s).to_owned()).chain(["It\u{2019}s".to_owned()]).collect(),
         Slot::WordsHour => HOURS.iter().map(|s| (*s).to_owned()).collect(),
@@ -682,6 +775,9 @@ impl Now<'_> {
             Slot::Month => t.date_line().split(' ').next().unwrap_or("").to_owned(),
             Slot::DayNumber => t.day.to_string(),
             Slot::Strip(i) => t.week(self.start)[i].0.to_string(),
+            Slot::Cell(i) => t.month(self.start)[i].0.to_string(),
+            Slot::Initial(c) => t.week(self.start)[c].1.to_owned(),
+            Slot::MonthYear => t.month_title(),
             Slot::Alarm => self.alarm.to_owned(),
             Slot::WordsHead => time_in_words(t).0,
             Slot::WordsHour => time_in_words(t).1,
@@ -729,17 +825,26 @@ pub struct Clock {
 
 impl Clock {
     pub(super) fn new(kit: &mut Kit, w: f32, h: f32, z: i32, theme: &Value, entry: &Value) -> std::io::Result<Self> {
-        let style = entry.pointer("/settings/style").or_else(|| theme.pointer("/clock/style")).and_then(Value::as_str);
-        let face = Face::of(style);
+        let face = Face::of_card(entry.pointer("/settings/style").and_then(Value::as_str), theme.pointer("/clock/style").and_then(Value::as_str), w, h, kit.text_scale);
+        Self::build(kit, w, h, z, theme, face, false)
+    }
+
+    /// `face` as a small picture of itself, for choosing from: the date is shown, no second hand sweeps, and parts a card would leave out as too small
+    /// to read stay, because a picture is looked at and not read.
+    pub(super) fn preview(kit: &mut Kit, w: f32, h: f32, z: i32, theme: &Value, face: Face) -> std::io::Result<Self> {
+        Self::build(kit, w, h, z, theme, face, true)
+    }
+
+    fn build(kit: &mut Kit, w: f32, h: f32, z: i32, theme: &Value, face: Face, preview: bool) -> std::io::Result<Self> {
         let twelve = theme.pointer("/clock/twelveHour").and_then(Value::as_bool) != Some(false);
         let start = WeekStart::of(theme.pointer("/clock/weekStart").and_then(Value::as_str));
-        let second = if face.has_dial() { theme.pointer("/clock/secondHand").and_then(Value::as_str).and_then(lumatv_tokens::colour).map(|c| c.premultiply(0.0)) } else { None };
+        let second = if face.has_dial() && !preview { theme.pointer("/clock/secondHand").and_then(Value::as_str).and_then(lumatv_tokens::colour).map(|c| c.premultiply(0.0)) } else { None };
         let places = if face == Face::World { places_of(theme) } else { Vec::new() };
         let k = kit.text_scale.max(1.0);
         let (size, u) = pick(w / k, h / k);
         // `u` above is in the px of the owner's text size; the card's own px per design px is that times the text scale
         let u = u * k;
-        let date = super::bar_date::Place::of(theme.pointer("/layout/statusBar/date").and_then(Value::as_str)) == super::bar_date::Place::Card;
+        let date = preview || super::bar_date::Place::of(theme.pointer("/layout/statusBar/date").and_then(Value::as_str)) == super::bar_date::Place::Card;
         let mut em = |text: &str, weight: Weight| {
             let mut ty = kit.ty(TypeRole::Label);
             ty.px = 100;
@@ -747,7 +852,7 @@ impl Clock {
             kit.ui.fonts.measure(text, ty).width / 100.0
         };
         let semi = Weight::SemiBold;
-        let env = Env { s: u / k, twelve, date, wide: em("00:00", semi), narrow: em("0:00", semi), weekday: em("Wednesday", semi), monthday: em("September 28", Weight::Medium), places: places.len() };
+        let env = Env { s: u / k, floor: if preview { PREVIEW_FLOOR } else { FLOOR }, twelve, date, wide: em("00:00", semi), narrow: em("0:00", semi), weekday: em("Wednesday", semi), monthday: em("September 28", Weight::Medium), places: places.len() };
         let mut lay = lay(face, size, w / u, h / u, &env);
         // a line never runs past its box on the longest thing it can say: where the plan's size would, the line is set smaller
         for t in &mut lay.texts {
@@ -762,7 +867,7 @@ impl Clock {
         let mut types = Vec::new();
         for t in &lay.texts {
             let mut ty = kit.ty(TypeRole::Label);
-            ty.px = (t.px * u).floor().max(8.0) as u32;
+            ty.px = (t.px * u).floor().max(if preview { PREVIEW_LEAST_PX } else { 8.0 }) as u32;
             ty.weight = t.weight;
             types.push(ty);
             let extent = kit.ui.fonts.measure("0", ty);
@@ -807,6 +912,7 @@ impl Clock {
         let n = Now { t, twelve: self.twelve, start: self.start, alarm: &alarm, places, now_ms: now };
         let (ink, ink2, ink3) = (kit.ui.look.ink(), kit.ui.look.ink2(), kit.ui.look.ink3());
         if minute_changed {
+            let month = t.month(self.start);
             let changes: Vec<(usize, String, Rgba)> = self
                 .lay
                 .texts
@@ -815,6 +921,11 @@ impl Clock {
                 .map(|(i, tx)| {
                     let tone = match (tx.slot, tx.tone) {
                         (Slot::Strip(d), _) if t.week(self.start)[d].2 => ink,
+                        (Slot::Cell(i), _) => match month[i].1 {
+                            clock::Day::Today => ink,
+                            clock::Day::This => ink2,
+                            clock::Day::Other => ink3,
+                        },
                         (_, Tone::Ink) => ink,
                         (_, Tone::Ink2) => ink2,
                         (_, Tone::Ink3) => ink3,
@@ -887,6 +998,13 @@ fn paint(mut pix: Pix, art: &[Art], u: f32, c: &Colours, n: &Now, front: bool, s
                 let col = n.start.column(n.t.weekday) as f32;
                 pix.plate(((x + col * cell + 2.0) * u, y * u, (cell - 4.0) * u, h * u), 8.0 * u, alpha(c.ink, 36));
             }
+            (Art::TodayCell((x, y), cw, rh), false) => {
+                if let Some(i) = n.t.month(n.start).iter().position(|c| c.1 == clock::Day::Today) {
+                    let inset = (rh * 0.06).max(1.5);
+                    let (row, col) = ((i / 7) as f32, (i % 7) as f32);
+                    pix.plate(((x + col * cw + inset) * u, (y + row * rh + inset) * u, (cw - 2.0 * inset) * u, (rh - 2.0 * inset) * u), rh * 0.26 * u, alpha(c.ink, 36));
+                }
+            }
             (Art::Bell(ctr, r), false) => {
                 if !n.alarm.is_empty() {
                     pix.bell(p(ctr), r * u, c.ink2);
@@ -940,8 +1058,6 @@ mod tests {
         assert_eq!(pick(369.0, 95.0), (Size::Small, 1.0), "a card too short for the medium plan takes the small one, as wide as the height lets it be");
         assert_eq!(pick(450.0, 152.0).0, Size::Large, "87 % of the large plan");
         assert_eq!(pick(5000.0, 5000.0).1, MOST, "a very big card does not fill itself with one number");
-        assert_eq!(describe(Face::Big, 218.0, 95.0, 1.0).map(|d| d.1), Some("Time and date"));
-        assert_eq!(describe(Face::Big, 100.0, 40.0, 1.0), None, "smaller than the clock's smallest");
     }
 
     #[test]
@@ -952,6 +1068,27 @@ mod tests {
         for f in Face::ALL {
             assert_eq!(Face::of(Some(f.id())), f);
         }
+    }
+
+    #[test]
+    fn the_month_face_draws_the_month_where_its_numbers_read_and_the_week_under_the_time_where_they_do_not() {
+        let env = Env { s: 1.0, floor: FLOOR, twelve: true, date: true, wide: 2.6, narrow: 2.0, weekday: 5.0, monthday: 6.0, places: 1 };
+        let count = |l: &Lay, is: &dyn Fn(Slot) -> bool| l.texts.iter().filter(|t| is(t.slot)).count();
+        let cell = |s: Slot| matches!(s, Slot::Cell(_));
+        let strip = |s: Slot| matches!(s, Slot::Strip(_));
+        assert_eq!(count(&lay(Face::Month, Size::Medium, 433.0, 208.0, &env), &cell), 42, "the month beside the time");
+        assert_eq!(count(&lay(Face::Month, Size::Medium, 300.0, 420.0, &env), &cell), 42, "a tall card has it under the time");
+        let small = lay(Face::Month, Size::Small, 218.0, 95.0, &env);
+        assert_eq!((count(&small, &cell), count(&small, &strip)), (0, 7), "six weeks do not read in 95 px");
+    }
+
+    #[test]
+    fn a_card_that_names_no_face_takes_the_month_where_the_old_card_had_room_for_one() {
+        assert_eq!(Face::of_card(None, Some("analog"), 520.0, 166.0, 1.0), Face::Numerals, "a card too small for a month keeps the profile's face");
+        assert_eq!(Face::of_card(None, Some("analog"), 700.0, 200.0, 1.0), Face::Month);
+        assert_eq!(Face::of_card(None, None, 400.0, 320.0, 1.0), Face::Month, "a tall card takes the month under the time");
+        assert_eq!(Face::of_card(None, None, 700.0, 200.0, 2.0), Face::Big, "the same card at double text has the room of half its size");
+        assert_eq!(Face::of_card(Some("flip"), None, 700.0, 400.0, 1.0), Face::Flip, "a face the card names stays");
     }
 
     #[test]
@@ -970,8 +1107,8 @@ mod tests {
             for face in Face::ALL {
                 // a kit of its own: a card has the atlas to itself, and a run needs room in it
                 let (h, mut kit) = crate::kit::testkit::kit_in(ui::lucent::palette::Mode::Dark, scale);
-                let theme = serde_json::json!({"clock": {"style": face.id(), "twelveHour": twelve}, "layout": {"statusBar": {"date": "clock"}}});
-                let mut c = Clock::new(&mut kit, w, hh, 1, &theme, &serde_json::json!({})).unwrap();
+                let theme = serde_json::json!({"clock": {"twelveHour": twelve}, "layout": {"statusBar": {"date": "clock"}}});
+                let mut c = Clock::new(&mut kit, w, hh, 1, &theme, &serde_json::json!({"settings": {"style": face.id()}})).unwrap();
                 for (hour, minute) in [(12, 58), (23, 35), (4, 5)] {
                     let t = Civil { year: 2026, month: 9, day: 30, hour, minute, second: 0, weekday: 3 };
                     c.tick(&mut kit, &t, 1_790_000_000_000 + u64::from(minute) * 60_000, Some(1_790_100_000_000));

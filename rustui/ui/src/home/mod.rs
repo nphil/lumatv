@@ -16,6 +16,7 @@ mod dashboard_sizes;
 pub mod dock;
 pub mod edit_menus;
 pub mod edit_menus_surface;
+pub mod thumbs_surface;
 pub mod editor;
 pub mod grid;
 pub mod layers;

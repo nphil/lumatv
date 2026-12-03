@@ -8,16 +8,13 @@
 
 use super::bar_date::Place as DatePlace;
 use super::calendar_card::Design;
+use super::clock_card::Face;
 use super::editor::{Popup, Target};
 use super::grid;
 use super::popup::{Ask, Btn, Head, Layout, Row, Spec, State};
 use crate::kit::segmented::Label;
 use ui::geometry::Frame;
 
-/// The calendar's designs as its `settings.design` names them, in the order of its slider.
-const CALENDAR_LABELS: [&str; 3] = ["Month", "Agenda", "Week"];
-/// The clock's styles as the widget's `settings.style` names them, in the order of its slider.
-pub const CLOCK_STYLES: [&str; 2] = ["analog", "digital"];
 /// The words of the date's slider: `DatePlace::CHOICES` in order.
 const DATE_WORDS: [&str; 5] = ["Centre", "Left", "Right", "Off", "Card"];
 /// The room between the tiles of the Add widget grid.
@@ -31,7 +28,7 @@ pub struct Facts {
     pub kind: String,
     /// The widget's own name when it has one (a Smart home card is titled).
     pub title: String,
-    /// The index into [`CLOCK_STYLES`] the chosen clock shows.
+    /// The index into [`Face::ALL`] the chosen clock shows.
     pub clock: usize,
     /// The index into [`Design::ALL`] the chosen calendar card shows.
     pub calendar: usize,
@@ -79,6 +76,14 @@ fn words(w: &[&str]) -> Vec<Label> {
 
 fn segments(id: &str, title: &str, labels: &[&str], chosen: usize) -> Row {
     Row::Segments { id: id.into(), title: title.into(), labels: words(labels), chosen: Some(chosen), on_move: true }
+}
+
+/// The pictures to pick a clock's face or a calendar's design from, in lines of this many.
+const FACE_COLS: usize = 4;
+const DESIGN_COLS: usize = 3;
+
+fn thumbs(id: &str, title: &str, labels: Vec<&str>, chosen: usize, cols: usize) -> Row {
+    Row::Thumbs { id: id.into(), title: title.into(), labels: labels.into_iter().map(str::to_owned).collect(), chosen: Some(chosen), cols }
 }
 
 pub struct Menu {
@@ -129,10 +134,10 @@ impl Menu {
                 let name = if f.title.is_empty() { ty.map_or("Widget", |t| t.title).to_owned() } else { f.title.clone() };
                 let mut rows = Vec::new();
                 if f.kind == "clock" {
-                    rows.push(segments("style", "Style", &["Analogue", "Digital"], f.clock));
+                    rows.push(thumbs("style", "Style", Face::ALL.iter().map(|f| f.short()).collect(), f.clock, FACE_COLS));
                 }
                 if f.kind == "calendar" {
-                    rows.push(segments("design", "Design", &CALENDAR_LABELS, f.calendar));
+                    rows.push(thumbs("design", "Design", Design::ALL.iter().map(|d| d.name()).collect(), f.calendar, DESIGN_COLS));
                 }
                 rows.push(actions(&[("move", "Move"), ("maximize-2", "Resize"), ("trash-2", "Remove")]));
                 (ty.map_or("layout-grid", |t| t.icon), name, "", rows)
@@ -215,7 +220,7 @@ impl Menu {
             Some(Ask::Close) => Act::Close,
             Some(Ask::Pick { id, index }) => match id.as_str() {
                 "acts" => self.action(index, f),
-                "style" => CLOCK_STYLES.get(index).map_or(Act::None, |s| Act::ClockStyle(s)),
+                "style" => Face::ALL.get(index).map_or(Act::None, |f| Act::ClockStyle(f.id())),
                 "design" => Design::ALL.get(index).map_or(Act::None, |d| Act::CalendarDesign(d.id())),
                 "date" => DatePlace::CHOICES.get(index).map_or(Act::None, |p| Act::Date(*p)),
                 "profile" => Act::ProfileLeft(index == 0),
@@ -277,11 +282,14 @@ mod tests {
     }
 
     #[test]
-    fn the_clock_style_applies_as_the_slider_moves_() {
+    fn a_clock_face_is_picked_with_ok_on_its_picture_the_pictures_walk_by_lines_and_remove_is_one_ok_away() {
         let f = facts(Target::Widget("clock".into()), "clock");
         let mut m = Menu::new(Popup::Element, &f).unwrap();
-        assert_eq!(m.key(&f, "left"), Act::ClockStyle("analog"), "the slider opens on the style, which is digital");
-        assert_eq!(m.key(&f, "down"), Act::None);
+        assert_eq!(m.key(&f, "left"), Act::None, "walking over the pictures picks nothing; the cursor opens on the face in use, the second");
+        assert_eq!(m.key(&f, "ok"), Act::ClockStyle("digital"));
+        assert_eq!(m.key(&f, "down"), Act::None, "down is the next line of pictures");
+        assert_eq!(m.key(&f, "ok"), Act::ClockStyle("world"));
+        assert_eq!(m.key(&f, "down"), Act::None, "the last line leaves to the actions row, on Move");
         assert_eq!(m.key(&f, "right"), Act::None);
         assert_eq!(m.key(&f, "right"), Act::None);
         assert_eq!(m.key(&f, "ok"), Act::Remove);

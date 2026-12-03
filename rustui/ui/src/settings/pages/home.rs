@@ -360,7 +360,7 @@ mod tests {
         assert_eq!(clock.value, "Big digital");
         let ops = (clock.act.as_ref().unwrap())(Arg::Press);
         let [Op::Pick(spec)] = &ops[..] else { panic!("{ops:?}") };
-        assert_eq!(spec.options.len(), 8, "the seven faces and Off");
+        assert_eq!(spec.options.len(), 9, "the eight faces and Off");
         assert_eq!(spec.current, "digital");
         assert_eq!(only_patch((spec.write)("off")), json!({"clock": {"enabled": false}}));
         assert_eq!(only_patch((spec.write)("flip")), json!({"clock": {"enabled": true, "style": "flip"}}));

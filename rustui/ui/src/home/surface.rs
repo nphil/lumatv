@@ -442,6 +442,8 @@ pub struct HomeSurface {
     popup: Option<super::popup_surface::PopupSurface>,
     /// The live pictures of the Add widget grid, over the pop-up's Preview row.
     add_tiles: Option<super::edit_menus_surface::AddTiles>,
+    /// The live pictures a clock's faces and a calendar's designs are chosen from, over the pop-up's row of them.
+    thumbs: Option<super::thumbs_surface::ThumbsSurface>,
     veil: Option<ShapeLayer>,
     /// The faint grid of cells behind the widgets while editing.
     cell_grid: Option<super::layers::CellGrid>,
@@ -509,6 +511,7 @@ impl HomeSurface {
             bar_date: None,
             popup: None,
             add_tiles: None,
+            thumbs: None,
             veil: None,
             cell_grid: None,
             generation: 0,
@@ -1752,8 +1755,19 @@ impl HomeSurface {
                     let still = cam.and_then(|c| Some((home.stills.picture(c)?, home.stills.revision_of(c))));
                     p.update(kit, &spec, state, still)?;
                 }
+                if let Some(lay) = self.popup.as_ref().map(|p| &p.layout)
+                    && self.thumbs.as_ref().is_none_or(|t| !t.is_for(&spec, lay))
+                {
+                    self.thumbs = super::thumbs_surface::ThumbsSurface::new(kit, &home.theme, &spec, lay, Z_LAYERS + 50)?;
+                }
+                if let Some(t) = &mut self.thumbs {
+                    t.update(kit, home, now);
+                }
             }
-            None => self.popup = None,
+            None => {
+                self.popup = None;
+                self.thumbs = None;
+            }
         }
         let area = self.popup.as_ref().and_then(|p| super::edit_menus::Menu::add_area(&p.layout)).filter(|_| home.edit_add_tile().is_some());
         match (area, home.edit_add_tile()) {
@@ -2749,7 +2763,7 @@ mod tests {
         let mut engine = Engine::new(&kit).expect("an engine");
         let mut theme = lumatv_tokens::Tokens::shipped().json().clone();
         lumatv_tokens::merge(&mut theme, &json!({"clock": {"style": "analog", "secondHand": "#ff3b30"}}));
-        let layout = json!({"grid": {"rows": 16}, "widgets": [{"id": "clock", "type": "clock", "col": 0, "row": 0, "span": 6, "rows": 4},
+        let layout = json!({"grid": {"rows": 16}, "widgets": [{"id": "clock", "type": "clock", "col": 0, "row": 0, "span": 6, "rows": 4, "settings": {"style": "analog"}},
                                          {"id": "dock", "type": "dock", "col": 0, "row": 9, "span": 12, "rows": 7, "tile": 120, "gap": 16, "padY": 40, "fade": 110}]});
         let mut home = Home::new(theme, super::super::grid::shipped(), layout);
         fixtures(&mut home);

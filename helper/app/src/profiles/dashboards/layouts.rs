@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 /// The faces of the clock card (`rustui/ui/src/home/clock_card.rs`); `analog` is the numerals dial and `digital` the big time.
-pub(super) const CLOCK_STYLES: [&str; 7] = ["digital", "split", "minimal", "analog", "world", "words", "flip"];
+pub(super) const CLOCK_STYLES: [&str; 8] = ["digital", "split", "minimal", "analog", "world", "words", "flip", "month"];
 
 /// The calendar card's designs (`rustui/ui/src/home/calendar_card.rs`).
 pub(super) const CALENDAR_DESIGNS: [&str; 3] = ["month", "agenda", "week"];

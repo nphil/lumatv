@@ -107,6 +107,9 @@ pub enum Row {
     Swatches { id: String, title: String, items: Vec<Swatch>, chosen: Option<usize>, name: String },
     /// The glass slider: `on_move` picks as the cursor moves, else OK picks.
     Segments { id: String, title: String, labels: Vec<Label>, chosen: Option<usize>, on_move: bool },
+    /// Small pictures to pick from, `cols` to a line, each with its name under it; the surface lays a live picture over each of the frames
+    /// (`RowAt::extra`). The cursor stands on one (focus is the lit glass), and OK or a click picks it.
+    Thumbs { id: String, title: String, labels: Vec<String>, chosen: Option<usize>, cols: usize },
     /// A big number between a minus and a plus, a caption over it (a range has two) and a line under the number.
     Stepper { id: String, title: String, text: String, under: String, ends: (bool, bool) },
     /// The ring of hues, `hue` 0 to 1 clockwise from the top.
@@ -129,7 +132,7 @@ pub enum Row {
 impl Row {
     pub fn id(&self) -> Option<&str> {
         match self {
-            Row::Power { id, .. } | Row::Slider { id, .. } | Row::Swatches { id, .. } | Row::Segments { id, .. } | Row::Stepper { id, .. } | Row::Ring { id, .. } | Row::Action { id, .. } | Row::Bar { id, .. } | Row::List { id, .. } => Some(id),
+            Row::Power { id, .. } | Row::Slider { id, .. } | Row::Swatches { id, .. } | Row::Segments { id, .. } | Row::Thumbs { id, .. } | Row::Stepper { id, .. } | Row::Ring { id, .. } | Row::Action { id, .. } | Row::Bar { id, .. } | Row::List { id, .. } => Some(id),
             Row::Chart(_) => Some("chart"),
             _ => None,
         }
@@ -144,6 +147,7 @@ impl Row {
         match self {
             Row::Swatches { items, .. } => items.len(),
             Row::Segments { labels, .. } => labels.len(),
+            Row::Thumbs { labels, .. } => labels.len(),
             Row::Bar { buttons, choice, .. } => buttons.len() + choice.as_ref().map_or(0, |c| c.labels.len()),
             Row::List { items, .. } => items.len(),
             _ => 1,
@@ -153,7 +157,7 @@ impl Row {
     /// Where the cursor stands as the row is entered.
     fn start(&self) -> usize {
         match self {
-            Row::Swatches { chosen, .. } | Row::Segments { chosen, .. } => chosen.unwrap_or(0),
+            Row::Swatches { chosen, .. } | Row::Segments { chosen, .. } | Row::Thumbs { chosen, .. } => chosen.unwrap_or(0),
             _ => 0,
         }
     }
@@ -164,6 +168,7 @@ impl Row {
             Row::Power { id, .. } | Row::Slider { id, .. } | Row::Ring { id, .. } | Row::Stepper { id, .. } | Row::Action { id, .. } => format!("{}:{id}", self.tag()),
             Row::Swatches { id, items, .. } => format!("sw:{id}:{}", items.len()),
             Row::Segments { id, labels, .. } => format!("seg:{id}:{labels:?}"),
+            Row::Thumbs { id, labels, cols, .. } => format!("thumbs:{id}:{labels:?}:{cols}"),
             Row::Bar { id, buttons, choice, rule } => format!("bar:{id}:{}:{:?}:{rule}", buttons.iter().map(|b| format!("{}{}", b.label, b.glyph)).collect::<Vec<_>>().join(","), choice.as_ref().map(|c| (&c.id, &c.labels))),
             Row::Reading { .. } => "reading".into(),
             Row::Facts(f) => format!("facts:{}", f.len()),
@@ -187,7 +192,7 @@ impl Row {
 
     /// A row that is drawn whole or not at all where a scrolling body cuts it: it has layers of its own, not only shapes and words.
     fn atomic(&self) -> bool {
-        matches!(self, Row::Segments { .. } | Row::Chart(_) | Row::Timeline(_) | Row::Preview | Row::Ring { .. } | Row::Bar { .. } | Row::List { .. })
+        matches!(self, Row::Segments { .. } | Row::Thumbs { .. } | Row::Chart(_) | Row::Timeline(_) | Row::Preview | Row::Ring { .. } | Row::Bar { .. } | Row::List { .. })
     }
 }
 
@@ -320,6 +325,13 @@ impl State {
                         return None;
                     }
                 }
+                if let Row::Thumbs { labels, cols, .. } = row {
+                    let to = self.cursor as i32 + dir * *cols as i32;
+                    if (0..labels.len() as i32).contains(&to) {
+                        self.cursor = to as usize;
+                        return None;
+                    }
+                }
                 if let Some(to) = Self::neighbour(spec, i, dir) {
                     self.focus_row(spec, Some(to));
                 }
@@ -330,7 +342,7 @@ impl State {
                 match row {
                     Row::Power { .. } => Some(Ask::Pick { id, index: 0 }),
                     Row::Slider { .. } | Row::Stepper { .. } | Row::Ring { .. } | Row::Chart(_) => Some(Ask::Step { id, dir }),
-                    Row::Swatches { .. } | Row::Segments { .. } | Row::Bar { .. } => {
+                    Row::Swatches { .. } | Row::Segments { .. } | Row::Thumbs { .. } | Row::Bar { .. } => {
                         let to = (self.cursor as i32 + dir).clamp(0, row.cells() as i32 - 1) as usize;
                         if to == self.cursor {
                             return None;
@@ -428,7 +440,8 @@ impl State {
 // ---- where it is
 
 /// A row's frames. What `parts` and `extra` are depends on the row:
-/// power: the switch; slider: the track (`extra`: the caption, the value); swatches: the discs (`extra`: the name, the caption); segments:
+/// power: the switch; slider: the track (`extra`: the caption, the value); thumbs: the cells with the name under each (`extra`: the caption, then each
+/// picture, then each name); swatches: the discs (`extra`: the name, the caption); segments:
 /// the cells of the tray (`extra`: the caption); stepper: minus and plus (`extra`: the caption, the number, the line under it, the band); ring: its square; action: the pill; bar: the buttons then the choice's cells (`extra`: the choice's caption); reading: nothing (`extra`: the big, the small); facts: one cell each; note: nothing; chart: the plot (`extra`: the scale's gutter,
 /// the time row); timeline: the bar (`extra`: the legend, the time row); preview: the picture; list: the entries that show.
 #[derive(Clone, Debug, PartialEq)]
@@ -544,12 +557,20 @@ fn lay_out(m: &Metrics, spec: &Spec, tight: bool, scroll: Option<usize>) -> Layo
     let cap = |t: &str| if t.is_empty() { 0.0 } else { (m.caption + 6.0).ceil() };
     // a button is its glyph over its word
     let btn_h = ((14.0 * u).round() * 2.0 + (28.0 * u).round() + m.caption + 4.0).ceil();
+    // a picture to pick is as wide as its share of the line leaves and about three fifths as tall as it is wide, and its name is under it
+    let thumb_w = |cols: usize| ((inner - gap * cols.saturating_sub(1) as f32) / cols.max(1) as f32).floor();
+    let thumb_h = |cols: usize| (thumb_w(cols) * 0.62).round();
+    let thumb_cell_h = |cols: usize| thumb_h(cols) + 4.0 + m.caption;
     let fixed_h = |row: &Row| -> f32 {
         match row {
             Row::Power { .. } => 0.0,
             Row::Slider { title, .. } => cap(title) + slider_h,
             Row::Swatches { title, .. } => cap(title) + (52.0 * u).round().max(m.label + 12.0),
             Row::Segments { title, .. } => cap(title) + tray,
+            Row::Thumbs { title, labels, cols, .. } => {
+                let lines = labels.len().div_ceil((*cols).max(1));
+                cap(title) + lines as f32 * thumb_cell_h(*cols) + lines.saturating_sub(1) as f32 * gap
+            }
             Row::Stepper { title, under, .. } => cap(title) + stepper_h(m, under),
             Row::Action { .. } => action_h,
             Row::Bar { buttons, choice, rule, .. } => {
@@ -672,6 +693,15 @@ fn lay_out(m: &Metrics, spec: &Spec, tight: bool, scroll: Option<usize>) -> Layo
                 for k in 0..labels.len() {
                     at.parts.push(Frame::new(x0 + k as f32 * cell, y + ct, cell, tray));
                 }
+            }
+            Row::Thumbs { title, labels, cols, .. } => {
+                let ct = cap(title);
+                let (tw, th, cols) = (thumb_w(*cols), thumb_h(*cols), (*cols).max(1));
+                at.extra.push(Frame::new(x0, y, inner, m.caption));
+                let cells: Vec<Frame> = (0..labels.len()).map(|k| Frame::new(x0 + (k % cols) as f32 * (tw + gap), y + ct + (k / cols) as f32 * (thumb_cell_h(cols) + gap), tw, thumb_cell_h(cols))).collect();
+                at.extra.extend(cells.iter().map(|c| Frame::new(c.x, c.y, tw, th)));
+                at.extra.extend(cells.iter().map(|c| Frame::new(c.x, c.y + th + 4.0, tw, m.caption)));
+                at.parts = cells;
             }
             Row::Stepper { title, under, .. } => {
                 let ct = cap(title);

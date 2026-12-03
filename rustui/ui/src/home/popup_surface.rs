@@ -80,6 +80,12 @@ fn lines_of(m: &super::onhome::layout::Metrics, spec: &Spec, lay: &Layout) -> Ve
                 out.push(cap(ex[1], title, Align::Left));
             }
             Row::Segments { title, .. } => out.push(cap(ex[0], title, Align::Left)),
+            Row::Thumbs { title, labels, chosen, .. } => {
+                out.push(cap(ex[0], title, Align::Left));
+                for (k, name) in labels.iter().enumerate() {
+                    out.push(said(rel(ex[1 + labels.len() + k]), TypeRole::Caption, None, Align::Centre, if *chosen == Some(k) { Ink::Main } else { Ink::Quiet }, name));
+                }
+            }
             Row::Stepper { title, text, under, .. } => {
                 out.push(cap(ex[0], title, Align::Left));
                 out.push(said(rel(ex[1]), big_role, Some(Weight::SemiBold), Align::Centre, Ink::Main, text));
@@ -352,6 +358,7 @@ fn pad_of(spec: &Spec, lay: &Layout, state: &State) -> Option<Frame> {
         Row::Power { .. } => Some(by(at.frame, 4.0)),
         Row::Action { .. } => Some(at.parts[0]),
         Row::Swatches { .. } => at.parts.get(state.cursor).map(|f| by(*f, 8.0)),
+        Row::Thumbs { .. } => at.parts.get(state.cursor).map(|f| by(*f, 6.0)),
         Row::Bar { buttons, .. } => (state.cursor < buttons.len()).then(|| at.parts[state.cursor]),
         Row::List { .. } => at.parts.get(state.cursor.saturating_sub(state.window)).copied(),
         _ => None,
@@ -635,6 +642,16 @@ impl PopupSurface {
                                     paint::lay(canvas.px, w, h, &px, side, side, f.x.round() as i32, f.y.round() as i32);
                                 }
                             }
+                        }
+                    }
+                    Row::Thumbs { labels, chosen, .. } => {
+                        // each picture sits on a quiet plate; the chosen one's plate stands out of it in the accent, which is the mark of what is in use
+                        for k in 0..labels.len() {
+                            let f = rel(at.extra[1 + k]);
+                            if *chosen == Some(k) {
+                                canvas.rounded(Frame::new(f.x - 4.0, f.y - 4.0, f.w + 8.0, f.h + 8.0), radius + 4.0, faded_accent(pal.accent));
+                            }
+                            canvas.rounded(f, radius, if hovered(Some(k)) && !(front == Some(i) && state.cursor == k) { pal.wash(0.14) } else { pal.wash(0.08) });
                         }
                     }
                     Row::Stepper { ends, .. } => {
