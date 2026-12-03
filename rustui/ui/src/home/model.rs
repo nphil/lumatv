@@ -71,6 +71,7 @@ pub const SCOPE_MENU: Scope = Scope(6);
 pub const SCOPE_CONFIRM: Scope = Scope(7);
 pub const SCOPE_WEATHER: Scope = Scope(8);
 pub const SCOPE_ONHOME: Scope = Scope(9);
+pub const SCOPE_CALENDAR: Scope = Scope(10);
 
 /// The luna tags Home calls with.
 pub const LP_TAG: u64 = 300;
@@ -129,6 +130,8 @@ pub enum Layer {
     OnHome,
     /// The dashboards sheets ([`super::dashboard_sheet`]): the profile's list, New dashboard and the question before a removal.
     Dashboards,
+    /// The full calendar ([`super::calendar_page`]): reached through [`Home::open_calendar`].
+    Calendar,
 }
 
 /// What a pop-up is made from, owned so that the pop-up can be called while the model is borrowed.
@@ -230,6 +233,8 @@ pub struct Home {
     pub weather: Value,
     /// The helper's `weather.more`: the hours, the details of now and the alerts of the full weather view.
     pub weather_more: Value,
+    /// The full calendar's page: the view, the day, the focus and the events of the helper's `calendar` topic.
+    pub cal: super::calendar_page::Page,
     pub wview: super::weather_view::WeatherView,
     /// The weather view's radar page: the helper's frames, the loop, the scrub.
     pub radar: super::radar_view::Radar,
@@ -410,6 +415,7 @@ impl Home {
             tint: Value::Null,
             weather: Value::Null,
             weather_more: Value::Null,
+            cal: super::calendar_page::Page::default(),
             wview: super::weather_view::WeatherView::default(),
             radar: super::radar_view::Radar::default(),
             motion_reduced: false,
@@ -1192,6 +1198,9 @@ impl Home {
             Input::Pointer { x, y, buttons, visible } => self.pointer(*x, *y, *buttons, *visible, &mut out),
             Input::Tick | Input::Bytes { .. } => {}
         }
+        if self.layer == Layer::Calendar && self.cal.clock(now) {
+            self.redraw(&mut out);
+        }
         // the radar page's answers (the state, the frames, the map) and its loop
         if self.radar.open {
             let loops = self.radar_loops();
@@ -1507,6 +1516,12 @@ impl Home {
             "weather.more" => {
                 self.weather_more = data.clone();
                 if self.layer == Layer::Weather {
+                    self.redraw(out);
+                }
+            }
+            "calendar" => {
+                self.cal.set_topic(data);
+                if self.layer == Layer::Calendar {
                     self.redraw(out);
                 }
             }
@@ -1887,6 +1902,7 @@ impl Home {
             Layer::Confirm => self.confirm_key(name, dir, out),
             Layer::Popover => self.popover_key(name, dir),
             Layer::Weather => self.weather_key(name, dir, out),
+            Layer::Calendar => self.calendar_key(name, dir, out),
             Layer::OnHome => self.sheet_key(name, out),
             Layer::None => self.home_key(name, dir, out),
         }
@@ -2740,6 +2756,35 @@ impl Home {
             self.open_weather(out);
         }
         out.push(Effect::Log(format!("card {wid} ({kind}) activated")));
+    }
+
+    /// The full calendar, over Home: the day, week and month and an event's details ([`super::calendar_page`]). This is the one call that opens
+    /// it; a card that wants it open calls this.
+    pub fn open_calendar(&mut self, out: &mut Vec<Effect>) {
+        let start = super::clock::WeekStart::of(self.theme.pointer("/clock/weekStart").and_then(Value::as_str));
+        let twelve = self.theme.pointer("/clock/twelveHour").and_then(Value::as_bool) != Some(false);
+        self.cal.open(self.now, start, twelve);
+        self.open_layer(Layer::Calendar, SCOPE_CALENDAR);
+        self.redraw(out);
+    }
+
+    /// Whether the channel keys (Page Up and Down) are the calendar's, which the compositor has to be asked for by name.
+    pub fn calendar_takes_keys(&self) -> bool {
+        self.active && self.layer == Layer::Calendar
+    }
+
+    fn calendar_key(&mut self, name: &str, dir: Option<Dir>, out: &mut Vec<Effect>) {
+        let (dx, dy) = match dir {
+            Some(Dir::Left) => (-1, 0),
+            Some(Dir::Right) => (1, 0),
+            Some(Dir::Up) => (0, -1),
+            Some(Dir::Down) => (0, 1),
+            None => (0, 0),
+        };
+        if self.cal.key(name, dx, dy) == super::calendar_page::Done::Close {
+            self.close_layer();
+            self.redraw(out);
+        }
     }
 
     /// The full-screen weather: the reading, the hours and the radar. It is reached from the weather card's header (Up from the first day, then OK).
@@ -4109,7 +4154,7 @@ impl Home {
     pub fn state(&self) -> Value {
         json!({
             "home": self.active,
-            "layer": match self.layer { Layer::None => "", Layer::Apps => "apps", Layer::Search => "search", Layer::Edit => "edit", Layer::Picker => "picker", Layer::Menu => "menu", Layer::Confirm => "confirm", Layer::Popover => "popover", Layer::Weather => "weather", Layer::OnHome => "onhome", Layer::Dashboards => "dashboards" },
+            "layer": match self.layer { Layer::None => "", Layer::Apps => "apps", Layer::Search => "search", Layer::Edit => "edit", Layer::Picker => "picker", Layer::Menu => "menu", Layer::Confirm => "confirm", Layer::Popover => "popover", Layer::Weather => "weather", Layer::OnHome => "onhome", Layer::Dashboards => "dashboards", Layer::Calendar => "calendar" },
             "focus": self.focus.current().map(|i| i.0),
             "focusLayer": self.focus.current().map(|id| if Self::dock_index_of(id).is_some() { "dock" } else if self.widget_of(id).is_some() { if self.inner.is_some() { "widget" } else { "widgets" } } else { "statusbar" }),
             "widgetFocusId": self.focus.current().and_then(|id| self.widget_of(id)),

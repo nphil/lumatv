@@ -380,6 +380,7 @@ pub struct HomeSurface {
     confirm: Option<ConfirmSurface>,
     popover: Option<PopoverSurface>,
     weather_view: Option<super::weather_view::WeatherSurface>,
+    calendar: Option<super::calendar_surface::CalendarSurface>,
     bar_date: Option<BarDate>,
     popup: Option<super::popup_surface::PopupSurface>,
     /// The live pictures of the Add widget grid, over the pop-up's Preview row.
@@ -436,6 +437,7 @@ impl HomeSurface {
             confirm: None,
             popover: None,
             weather_view: None,
+            calendar: None,
             bar_date: None,
             popup: None,
             add_tiles: None,
@@ -700,6 +702,7 @@ impl HomeSurface {
         }
         self.popover = None;
         self.weather_view = None;
+        self.calendar = None;
         self.bar_date = None;
         self.popup = None;
         self.hover = None;
@@ -1530,6 +1533,15 @@ impl HomeSurface {
         } else {
             self.view_art_at = None;
         }
+        // the full calendar
+        match (home.layer == Layer::Calendar, &mut self.calendar) {
+            (true, None) => self.calendar = Some(super::calendar_surface::CalendarSurface::new(kit, home, Z_LAYERS + 30)?),
+            (false, Some(_)) => self.calendar = None,
+            _ => {}
+        }
+        if let Some(c) = &mut self.calendar {
+            c.update(kit, home)?;
+        }
         // the pop-up of a smart-home card and the sheet of a tile: made when it opens and again when its rows change shape (a light that goes off
         // loses its level)
         let sheet = match home.layer {
@@ -1933,6 +1945,35 @@ mod tests {
                     s.apply(&mut kit, &mut engine, &mut home, 2600 + 100 * page).expect("the view drawn");
                     let cut = s.weather_view.as_ref().expect("the view is up").cut_words(&mut kit);
                     assert!(cut.is_empty(), "{mode:?} at {scale}, page {page}: {cut:?}");
+                }
+                std::mem::forget(h);
+            }
+        }
+    }
+
+    #[test]
+    fn the_calendar_cuts_no_words_in_any_view_or_the_sheet_at_either_text_size_in_either_look() {
+        let topic: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/calendar.json")).expect("the fixture");
+        let busy_day = 1_796_644_800_000;
+        for mode in [Mode::Dark, Mode::Light] {
+            for scale in [1.0, 2.0] {
+                let (h, mut kit) = testkit::kit_in(mode, scale);
+                let mut engine = Engine::new(&kit).expect("an engine");
+                for keys in [&[][..], &["up", "right", "down"], &["up", "left", "down"], &["up", "left", "down", "down", "ok"]] {
+                    let theme = lumatv_tokens::Tokens::shipped().json().clone();
+                    let mut home = Home::new(theme, super::super::grid::shipped(), json!({}));
+                    fixtures(&mut home);
+                    home.update(&Input::Helper { topic: "calendar".into(), data: topic.clone() }, busy_day - 1000);
+                    home.update(&Input::Tick, busy_day);
+                    home.open_calendar(&mut Vec::new());
+                    for (i, key) in keys.iter().enumerate() {
+                        press(&mut home, key, busy_day + 100 * i as u64);
+                    }
+                    let mut s = HomeSurface::new(1000);
+                    s.dirs(&testkit::module_dir(), std::path::Path::new("/nonexistent"));
+                    s.apply(&mut kit, &mut engine, &mut home, busy_day + 2000).expect("the calendar drawn");
+                    let cut = s.calendar.as_ref().expect("the calendar is up").cut_words(&mut kit);
+                    assert!(cut.is_empty(), "{mode:?} at {scale}, keys {keys:?}: {cut:?}");
                 }
                 std::mem::forget(h);
             }

@@ -1901,7 +1901,7 @@ impl Shell {
                 takes.extend(["wheelup", "wheeldown"]);
             }
             // the weather view's map zooms with the wheel and steps its loop with the channel keys
-            if self.home.radar_takes_keys() {
+            if self.home.radar_takes_keys() || self.home.calendar_takes_keys() {
                 takes.extend(["chup", "chdown"]);
             }
         }
