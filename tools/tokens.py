@@ -99,8 +99,7 @@ def resolve(shipped_path, user_path):
     radii = theme["radii"]
 
     # The accent: a fixed #rrggbb, or the wallpaper's tint as LumaHome last saved it beside
-    # theme.json (tint.json), or the palette's. "tile" (the shipped mode) means per tile on
-    # Home, which a menu has no equivalent of, so a menu takes the palette's.
+    # theme.json (tint.json), or the palette's.
     accent = dark["accent"]
     mode = theme.get("accent")
     if isinstance(mode, str) and mode.startswith("#"):
