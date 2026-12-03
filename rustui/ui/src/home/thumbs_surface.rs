@@ -12,7 +12,7 @@ use super::calendar_card::{CalendarCard, Design};
 use super::clock::civil;
 use super::clock_card::{Clock, Face};
 use super::model::ADD_SMART;
-use super::popup::{Layout, Row, Spec};
+use super::popup::{Layout, Row, Spec, THUMB_INSET as INSET};
 use super::surface::{Lift, Z_CARDS};
 use super::widgets::{Content, PAD_SIDE, PAD_TOP, Pictures};
 use crate::kit::pane::PaneKind;
@@ -22,8 +22,8 @@ use serde_json::Value;
 use ui::geometry::Frame;
 use ui::group::Group;
 
-/// The room between a picture's edge and the card drawn in it, as a card's own content has from its glass.
-const INSET: f32 = 8.0;
+/// A row of pictures: its index in the spec, its id, the card each is of (if it has one) and the frames.
+type Found<'a> = (usize, &'a str, Option<(f32, f32)>, &'a [Frame]);
 
 /// The focus ids of the gallery's lifts, and the ids its Smart home card registers with the flow: ranges no card on Home uses.
 const MINI_ID: u32 = 25_000;
@@ -111,21 +111,21 @@ pub struct ThumbsSurface {
 
 impl ThumbsSurface {
     /// The row of `spec` that has pictures to show, with their frames.
-    fn row_of<'a>(spec: &'a Spec, lay: &'a Layout) -> Option<(usize, &'a str, &'a [Frame])> {
+    fn row_of<'a>(spec: &'a Spec, lay: &'a Layout) -> Option<Found<'a>> {
         let i = spec.rows.iter().position(|r| matches!(r, Row::Thumbs { .. }))?;
-        let Row::Thumbs { id, labels, .. } = &spec.rows[i] else { return None };
+        let Row::Thumbs { id, labels, like, .. } = &spec.rows[i] else { return None };
         let at = &lay.rows[i];
-        (at.vis == super::popup::Vis::Whole).then(|| (i, id.as_str(), &at.extra[1..=labels.len()]))
+        (at.vis == super::popup::Vis::Whole).then(|| (i, id.as_str(), *like, &at.extra[1..=labels.len()]))
     }
 
     pub fn is_for(&self, spec: &Spec, lay: &Layout) -> bool {
-        Self::row_of(spec, lay).is_some_and(|(i, _, frames)| i == self.row && frames == self.frames)
+        Self::row_of(spec, lay).is_some_and(|(i, _, _, frames)| i == self.row && frames == self.frames)
     }
 
     /// The pictures over the pop-up laid out as `lay`, if it has a row of them.
     pub fn new(kit: &mut Kit, engine: &mut Engine, home: &super::Home, spec: &Spec, lay: &Layout, z: i32) -> std::io::Result<Option<Self>> {
         let theme = &home.theme;
-        let Some((row, id, frames)) = Self::row_of(spec, lay) else { return Ok(None) };
+        let Some((row, id, like, frames)) = Self::row_of(spec, lay) else { return Ok(None) };
         let mut pictures = Vec::with_capacity(frames.len());
         for (k, f) in frames.iter().enumerate() {
             let (w, h) = ((f.w - 2.0 * INSET).max(8.0), (f.h - 2.0 * INSET).max(8.0));
@@ -134,8 +134,16 @@ impl ThumbsSurface {
                     Some(m) => Picture::Card(Box::new(m)),
                     None => continue,
                 },
-                "style" => Picture::Clock(Box::new(Clock::preview(kit, w, h, z, theme, Face::ALL[k])?)),
-                _ => Picture::Calendar(Box::new(CalendarCard::preview(kit, w, h, z, theme, Design::ALL[k])?)),
+                // the card the picture is of, in the picture's proportions
+                "style" | "design" => {
+                    let like = like.map_or((w, h), |(cw, _)| (cw, cw * h / w));
+                    if id == "style" {
+                        Picture::Clock(Box::new(Clock::preview(kit, w, h, z, theme, Face::ALL[k], like)?))
+                    } else {
+                        Picture::Calendar(Box::new(CalendarCard::preview(kit, w, h, z, theme, Design::ALL[k], like)?))
+                    }
+                }
+                _ => unreachable!("no other row of pictures has a card of its own"),
             };
             pictures.push(picture);
         }

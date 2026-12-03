@@ -23,9 +23,8 @@ use ui::text::{Type, Weight};
 
 /// The smallest numeral the month grid is read at; below it the card shows the agenda.
 const MONTH_FLOOR: f32 = 10.0;
-/// How large a design's type is in a small picture of it, over the owner's: the picture is looked at and not read, and the card's own sizes would
-/// leave the month no room.
-const PREVIEW_SIZE: f32 = 0.55;
+/// The least px of type in a picture of a card, which is looked at and not read.
+const PREVIEW_LEAST_PX: u32 = 5;
 /// Most rows an agenda lists, and most events the month's next-up column lists.
 const MOST_ROWS: usize = 6;
 const MOST_NEXT: usize = 3;
@@ -137,6 +136,22 @@ impl Lay {
         self.lines.push(Line { frame, ty, tone, align, slot });
         self.lines.len() - 1
     }
+
+    /// The plan drawn `f` times the size, for a picture of the card it was made for.
+    fn scale(&mut self, f: f32) {
+        let fr = |r: Frame| Frame::new(r.x * f, r.y * f, r.w * f, r.h * f);
+        for l in &mut self.lines {
+            l.frame = fr(l.frame);
+            l.ty.px = ((l.ty.px as f32 * f).round() as u32).max(PREVIEW_LEAST_PX);
+        }
+        for m in &mut self.marks {
+            *m = match *m {
+                Mark::Today(i, r, rad) => Mark::Today(i, fr(r), rad * f),
+                Mark::Dots(i, x, y, r) => Mark::Dots(i, x * f, y * f, r * f),
+                Mark::Dot(i, x, y, r) => Mark::Dot(i, x * f, y * f, r * f),
+            };
+        }
+    }
 }
 
 /// The sizes of the card's type at the owner's text size, in px: the mock-up's (`mock/clock/`, drawn for the card boxes of the grid, which are small
@@ -167,9 +182,9 @@ fn ty(kit: &Kit, weight: Weight, px: f32) -> Type {
 }
 
 /// The plan of `design` in a box of `w` by `h`.
-fn lay(kit: &mut Kit, design: Design, w: f32, h: f32, preview: bool) -> Lay {
+fn lay(kit: &mut Kit, design: Design, w: f32, h: f32) -> Lay {
     let whole = Frame::new(0.0, 0.0, w, h);
-    let z = Sizes::of(kit.text_scale.max(1.0) * if preview { PREVIEW_SIZE } else { 1.0 });
+    let z = Sizes::of(kit.text_scale.max(1.0));
     match design {
         Design::Month => month_plan(kit, whole, z).unwrap_or_else(|| agenda_plan(kit, whole, z)),
         Design::Agenda => agenda_plan(kit, whole, z),
@@ -559,18 +574,23 @@ pub struct CalendarCard {
 impl CalendarCard {
     pub(super) fn new(kit: &mut Kit, w: f32, h: f32, z: i32, theme: &Value, entry: &Value) -> std::io::Result<Self> {
         let design = Design::of(entry.pointer("/settings/design").and_then(Value::as_str));
-        Self::build(kit, w, h, z, theme, design, false)
+        Self::build(kit, w, h, z, theme, design, None)
     }
 
-    /// `design` as a small picture of itself, for choosing from.
-    pub(super) fn preview(kit: &mut Kit, w: f32, h: f32, z: i32, theme: &Value, design: Design) -> std::io::Result<Self> {
-        Self::build(kit, w, h, z, theme, design, true)
+    /// `design` as a picture of the card it would be on, for choosing from: a card of `like` px (its content) drawn small in `w` by `h`, which have its
+    /// proportions, with the plan that card has.
+    pub(super) fn preview(kit: &mut Kit, w: f32, h: f32, z: i32, theme: &Value, design: Design, like: (f32, f32)) -> std::io::Result<Self> {
+        Self::build(kit, w, h, z, theme, design, Some(like))
     }
 
-    fn build(kit: &mut Kit, w: f32, h: f32, z: i32, theme: &Value, design: Design, preview: bool) -> std::io::Result<Self> {
+    fn build(kit: &mut Kit, w: f32, h: f32, z: i32, theme: &Value, design: Design, like: Option<(f32, f32)>) -> std::io::Result<Self> {
         let twelve = theme.pointer("/clock/twelveHour").and_then(Value::as_bool) != Some(false);
         let start = WeekStart::of(theme.pointer("/clock/weekStart").and_then(Value::as_str));
-        let lay = lay(kit, design, w, h, preview);
+        let (cw, ch) = like.unwrap_or((w, h));
+        let mut lay = lay(kit, design, cw, ch);
+        if like.is_some() {
+            lay.scale(w / cw);
+        }
         let mut lines = Vec::with_capacity(lay.lines.len());
         let mut types = Vec::new();
         for l in &lay.lines {
@@ -714,9 +734,9 @@ mod tests {
         assert_eq!(Design::of(Some("agenda")), Design::Agenda);
         assert_eq!(Design::of(Some("nope")), Design::Month);
         let (h, mut kit) = crate::kit::testkit::kit_in(ui::lucent::palette::Mode::Dark, 1.0);
-        assert!(lay(&mut kit, Design::Month, 520.0, 152.0, false).rows >= 1, "the large month lists the next events beside it");
-        assert_eq!(lay(&mut kit, Design::Month, 369.0, 152.0, false).design, Design::Month);
-        assert_eq!(lay(&mut kit, Design::Month, 218.0, 95.0, false).design, Design::Agenda, "six weeks do not fit 95 px at a readable size");
+        assert!(lay(&mut kit, Design::Month, 520.0, 152.0).rows >= 1, "the large month lists the next events beside it");
+        assert_eq!(lay(&mut kit, Design::Month, 369.0, 152.0).design, Design::Month);
+        assert_eq!(lay(&mut kit, Design::Month, 218.0, 95.0).design, Design::Agenda, "six weeks do not fit 95 px at a readable size");
         std::mem::forget(h);
     }
 
@@ -737,6 +757,22 @@ mod tests {
                     assert!(c.block.is_glyph_run(), "{design:?} {w}x{h} at {scale}x text: the words stay one glyph run");
                     std::mem::forget(hh);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_picture_of_a_design_is_the_card_drawn_small_with_the_card_s_own_plan() {
+        for (cw, ch) in [(536.0, 149.0), (218.0, 95.0), (300.0, 300.0)] {
+            for design in Design::ALL {
+                let (h, mut kit) = crate::kit::testkit::kit_in(ui::lucent::palette::Mode::Dark, 1.0);
+                let theme = json!({});
+                let card = CalendarCard::new(&mut kit, cw, ch, 1, &theme, &json!({"settings": {"design": design.id()}})).unwrap();
+                let picture = CalendarCard::preview(&mut kit, 150.0, 150.0 * ch / cw, 10, &theme, design, (cw, ch)).unwrap();
+                let slots = |c: &CalendarCard| c.lay.lines.iter().map(|l| l.slot).collect::<Vec<_>>();
+                assert_eq!(slots(&picture), slots(&card), "{design:?} on a {cw}x{ch} card");
+                assert!(picture.lay.lines.iter().all(|l| l.frame.right() <= 150.5 && l.frame.bottom() <= 150.0 * ch / cw + 0.5), "{design:?}: the picture stays in its box");
+                std::mem::forget(h);
             }
         }
     }

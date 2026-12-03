@@ -31,8 +31,9 @@ pub struct Facts {
     pub kind: String,
     /// The widget's own name when it has one (a Smart home card is titled).
     pub title: String,
-    /// The index into [`Face::ALL`] the chosen clock shows.
+    /// The index into [`Face::ALL`] the chosen clock shows, and the px its content has on Home (the faces and designs are shown as that card).
     pub clock: usize,
+    pub card: Option<(f32, f32)>,
     /// The index into [`Design::ALL`] the chosen calendar card shows.
     pub calendar: usize,
     pub date: DatePlace,
@@ -83,12 +84,18 @@ fn segments(id: &str, title: &str, labels: &[&str], chosen: usize) -> Row {
     Row::Segments { id: id.into(), title: title.into(), labels: words(labels), chosen: Some(chosen), on_move: true }
 }
 
-/// The pictures to pick a clock's face or a calendar's design from, in lines of this many.
-const FACE_COLS: usize = 4;
+/// The pictures to pick a calendar's design from, in lines of this many, each the card it is on.
 const DESIGN_COLS: usize = 3;
 
-fn thumbs(id: &str, title: &str, labels: Vec<&str>, chosen: usize, cols: usize) -> Row {
-    Row::Thumbs { id: id.into(), title: title.into(), labels: labels.into_iter().map(str::to_owned).collect(), chosen: Some(chosen), cols }
+fn thumbs(id: &str, title: &str, labels: Vec<&str>, chosen: usize, cols: usize, like: Option<(f32, f32)>) -> Row {
+    Row::Thumbs { id: id.into(), title: title.into(), labels: labels.into_iter().map(str::to_owned).collect(), chosen: Some(chosen), cols, like }
+}
+
+/// The clock's faces as the card it is on: as wide and as tall as that card, in lines of four, or of three where the card is much wider than tall.
+fn faces(f: &Facts) -> Row {
+    let like = f.card.filter(|(w, h)| *w > 0.0 && *h > 0.0);
+    let cols = if like.is_some_and(|(w, h)| w >= 2.2 * h) { 3 } else { 4 };
+    thumbs("style", "Style", Face::ALL.iter().map(|f| f.short()).collect(), f.clock, cols, like)
 }
 
 pub struct Menu {
@@ -120,7 +127,7 @@ impl Menu {
             }
             Popup::Add => {
                 let labels = grid::ADDABLE.iter().map(|k| grid::type_of(k).map_or(*k, |t| t.title).to_owned()).collect();
-                Spec { head: head("plus", "Add widget", ""), rows: vec![Row::Thumbs { id: "widget".into(), title: String::new(), labels, chosen: None, cols: add_cols(f.scale) }], notice: None }
+                Spec { head: head("plus", "Add widget", ""), rows: vec![Row::Thumbs { id: "widget".into(), title: String::new(), labels, chosen: None, cols: add_cols(f.scale), like: None }], notice: None }
             }
             Popup::NewDashboard => unreachable!("the dashboards' sheet owns it"),
         }
@@ -140,10 +147,10 @@ impl Menu {
                 let name = if f.title.is_empty() { ty.map_or("Widget", |t| t.title).to_owned() } else { f.title.clone() };
                 let mut rows = Vec::new();
                 if f.kind == "clock" {
-                    rows.push(thumbs("style", "Style", Face::ALL.iter().map(|f| f.short()).collect(), f.clock, FACE_COLS));
+                    rows.push(faces(f));
                 }
                 if f.kind == "calendar" {
-                    rows.push(thumbs("design", "Design", Design::ALL.iter().map(|d| d.name()).collect(), f.calendar, DESIGN_COLS));
+                    rows.push(thumbs("design", "Design", Design::ALL.iter().map(|d| d.name()).collect(), f.calendar, DESIGN_COLS, f.card.filter(|(w, h)| *w > 0.0 && *h > 0.0)));
                 }
                 rows.push(actions(&[("move", "Move"), ("maximize-2", "Resize"), ("trash-2", "Remove")]));
                 (ty.map_or("layout-grid", |t| t.icon), name, "", rows)
@@ -209,7 +216,7 @@ mod tests {
     use super::*;
 
     fn facts(target: Target, kind: &str) -> Facts {
-        Facts { target, kind: kind.into(), title: String::new(), clock: 1, calendar: 0, date: DatePlace::Centre, profile_left: false, dirty: false, scale: 1.0 }
+        Facts { target, kind: kind.into(), title: String::new(), clock: 1, card: Some((536.0, 149.0)), calendar: 0, date: DatePlace::Centre, profile_left: false, dirty: false, scale: 1.0 }
     }
 
     fn ids(m: &Menu, f: &Facts) -> Vec<String> {
@@ -242,8 +249,9 @@ mod tests {
         let mut m = Menu::new(Popup::Element, &f).unwrap();
         assert_eq!(m.key(&f, "left"), Act::None, "walking over the pictures picks nothing; the cursor opens on the face in use, the second");
         assert_eq!(m.key(&f, "ok"), Act::ClockStyle("digital"));
-        assert_eq!(m.key(&f, "down"), Act::None, "down is the next line of pictures");
-        assert_eq!(m.key(&f, "ok"), Act::ClockStyle("world"));
+        assert_eq!(m.key(&f, "down"), Act::None, "down is the next line of pictures; a card much wider than tall has three to a line");
+        assert_eq!(m.key(&f, "ok"), Act::ClockStyle("analog"));
+        assert_eq!(m.key(&f, "down"), Act::None);
         assert_eq!(m.key(&f, "down"), Act::None, "the last line leaves to the actions row, on Move");
         assert_eq!(m.key(&f, "right"), Act::None);
         assert_eq!(m.key(&f, "right"), Act::None);

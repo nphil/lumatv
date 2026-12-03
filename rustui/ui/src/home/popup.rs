@@ -20,6 +20,8 @@ const MARGIN: f32 = 54.0;
 pub const LIST_WINDOW: usize = 6;
 /// The least a chart's plot is high: as tall as it is at the normal text size, so that a large one scrolls instead of squeezing it.
 const CHART_MIN: f32 = 230.0;
+/// The room between a picture's edge and the card drawn in it, as a card's own content has from its glass.
+pub const THUMB_INSET: f32 = 8.0;
 
 /// The height of the fade at an edge of a scrolling body that has more beyond it: a line of small type.
 fn band_of(m: &Metrics) -> f32 {
@@ -108,8 +110,9 @@ pub enum Row {
     /// The glass slider: `on_move` picks as the cursor moves, else OK picks.
     Segments { id: String, title: String, labels: Vec<Label>, chosen: Option<usize>, on_move: bool },
     /// Small pictures to pick from, `cols` to a line, each with its name under it; the surface lays a live picture over each of the frames
-    /// (`RowAt::extra`). The cursor stands on one (focus is the lit glass), and OK or a click picks it.
-    Thumbs { id: String, title: String, labels: Vec<String>, chosen: Option<usize>, cols: usize },
+    /// (`RowAt::extra`). The cursor stands on one (focus is the lit glass), and OK or a click picks it. `like` is the px of the card each picture is of, which
+    /// gives the pictures its proportions; with none they are a little wider than tall.
+    Thumbs { id: String, title: String, labels: Vec<String>, chosen: Option<usize>, cols: usize, like: Option<(f32, f32)> },
     /// A big number between a minus and a plus, a caption over it (a range has two) and a line under the number.
     Stepper { id: String, title: String, text: String, under: String, ends: (bool, bool) },
     /// The ring of hues, `hue` 0 to 1 clockwise from the top.
@@ -168,7 +171,7 @@ impl Row {
             Row::Power { id, .. } | Row::Slider { id, .. } | Row::Ring { id, .. } | Row::Stepper { id, .. } | Row::Action { id, .. } => format!("{}:{id}", self.tag()),
             Row::Swatches { id, items, .. } => format!("sw:{id}:{}", items.len()),
             Row::Segments { id, labels, .. } => format!("seg:{id}:{labels:?}"),
-            Row::Thumbs { id, labels, cols, .. } => format!("thumbs:{id}:{labels:?}:{cols}"),
+            Row::Thumbs { id, labels, cols, like, .. } => format!("thumbs:{id}:{labels:?}:{cols}:{like:?}"),
             Row::Bar { id, buttons, choice, rule } => format!("bar:{id}:{}:{:?}:{rule}", buttons.iter().map(|b| format!("{}{}", b.label, b.glyph)).collect::<Vec<_>>().join(","), choice.as_ref().map(|c| (&c.id, &c.labels))),
             Row::Reading { .. } => "reading".into(),
             Row::Facts(f) => format!("facts:{}", f.len()),
@@ -559,17 +562,20 @@ fn lay_out(m: &Metrics, spec: &Spec, tight: bool, scroll: Option<usize>) -> Layo
     let btn_h = ((14.0 * u).round() * 2.0 + (28.0 * u).round() + m.caption + 4.0).ceil();
     // a picture to pick is as wide as its share of the line leaves and about three fifths as tall as it is wide, and its name is under it
     let thumb_w = |cols: usize| ((inner - gap * cols.saturating_sub(1) as f32) / cols.max(1) as f32).floor();
-    let thumb_h = |cols: usize| (thumb_w(cols) * 0.62).round();
-    let thumb_cell_h = |cols: usize| thumb_h(cols) + 4.0 + m.caption;
+    let thumb_h = |cols: usize, like: Option<(f32, f32)>| match like {
+        Some((w, h)) => ((thumb_w(cols) - 2.0 * THUMB_INSET) * (h / w).clamp(0.3, 1.2) + 2.0 * THUMB_INSET).round(),
+        None => (thumb_w(cols) * 0.62).round(),
+    };
+    let thumb_cell_h = |cols: usize, like: Option<(f32, f32)>| thumb_h(cols, like) + 4.0 + m.caption;
     let fixed_h = |row: &Row| -> f32 {
         match row {
             Row::Power { .. } => 0.0,
             Row::Slider { title, .. } => cap(title) + slider_h,
             Row::Swatches { title, .. } => cap(title) + (52.0 * u).round().max(m.label + 12.0),
             Row::Segments { title, .. } => cap(title) + tray,
-            Row::Thumbs { title, labels, cols, .. } => {
+            Row::Thumbs { title, labels, cols, like, .. } => {
                 let lines = labels.len().div_ceil((*cols).max(1));
-                cap(title) + lines as f32 * thumb_cell_h(*cols) + lines.saturating_sub(1) as f32 * gap
+                cap(title) + lines as f32 * thumb_cell_h(*cols, *like) + lines.saturating_sub(1) as f32 * gap
             }
             Row::Stepper { title, under, .. } => cap(title) + stepper_h(m, under),
             Row::Action { .. } => action_h,
@@ -694,14 +700,14 @@ fn lay_out(m: &Metrics, spec: &Spec, tight: bool, scroll: Option<usize>) -> Layo
                     at.parts.push(Frame::new(x0 + k as f32 * cell, y + ct, cell, tray));
                 }
             }
-            Row::Thumbs { title, labels, cols, .. } => {
+            Row::Thumbs { title, labels, cols, like, .. } => {
                 let ct = cap(title);
-                let (tw, th, cols) = (thumb_w(*cols), thumb_h(*cols), (*cols).max(1));
+                let (tw, th, cols, cell_h) = (thumb_w(*cols), thumb_h(*cols, *like), (*cols).max(1), thumb_cell_h(*cols, *like));
                 at.extra.push(Frame::new(x0, y, inner, m.caption));
                 // a last line that is short is centred, not left with a hole beside it
                 let short = labels.len() % cols;
                 let lead = |k: usize| if short > 0 && k >= labels.len() - short { (cols - short) as f32 * (tw + gap) / 2.0 } else { 0.0 };
-                let cells: Vec<Frame> = (0..labels.len()).map(|k| Frame::new(x0 + lead(k) + (k % cols) as f32 * (tw + gap), y + ct + (k / cols) as f32 * (thumb_cell_h(cols) + gap), tw, thumb_cell_h(cols))).collect();
+                let cells: Vec<Frame> = (0..labels.len()).map(|k| Frame::new(x0 + lead(k) + (k % cols) as f32 * (tw + gap), y + ct + (k / cols) as f32 * (cell_h + gap), tw, cell_h)).collect();
                 at.extra.extend(cells.iter().map(|c| Frame::new(c.x, c.y, tw, th)));
                 at.extra.extend(cells.iter().map(|c| Frame::new(c.x, c.y + th + 4.0, tw, m.caption)));
                 at.parts = cells;

@@ -28,14 +28,15 @@ const HOLDS: f32 = 0.85;
 const MOST: f32 = 2.2;
 /// The smallest text the owner reads across a room, in the px of his text size; a part drawn smaller is left out.
 const FLOOR: f32 = 14.0;
-/// The same for the small pictures a face is chosen from.
 /// The least px of a month's numbers, which stand small beside the time.
 const MONTH_FLOOR: f32 = 12.0;
-const PREVIEW_FLOOR: f32 = 4.0;
+/// The least px of text in a picture of a card: it is looked at, and the card's own floor is the card's.
 const PREVIEW_LEAST_PX: f32 = 5.0;
 /// Digits stand this tall in their em, and a line's lowest strokes hang this far under its baseline.
 const CAP: f32 = 0.72;
 const DESC: f32 = 0.22;
+/// The smallest time, in the px of the owner's text size, a face shrinks to to keep its date.
+const LEAST_TIME: f32 = 20.0;
 
 /// The eight faces; each profile keeps its own in `clock.style`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,14 +225,13 @@ struct Lay {
 struct Env {
     /// Design px to px, over the text scale: how large the owner's text is on this plan.
     s: f32,
-    /// The least px of text, as the owner set it, that a part is drawn at.
-    floor: f32,
     twelve: bool,
-    /// Whether the date is the card's to say (`layout.statusBar.date` is "in the clock card"); the top bar says it otherwise.
-    date: bool,
     /// The widths of `00:00` and `0:00` in the card's type, in em.
     wide: f32,
     narrow: f32,
+    /// How far a line's box reaches under its baseline and over its capitals, in em: two lines stacked keep this clear of each other.
+    under: f32,
+    over: f32,
     /// The widest weekday (semibold) and the widest month with its day (medium), in em: what a column of the date has to hold.
     weekday: f32,
     monthday: f32,
@@ -240,8 +240,26 @@ struct Env {
 }
 
 impl Env {
+    /// The least between the baseline of the line `above` and the capitals of the line `below`, so that their boxes do not meet.
+    fn clear(&self, above: f32, below: f32) -> f32 {
+        // a pixel more: the boxes sit on whole pixels
+        self.under * above + self.over * below + 1.0
+    }
+
     fn show(&self, px: f32) -> bool {
-        px * self.s >= self.floor
+        px * self.s >= FLOOR
+    }
+
+    /// A date line's px: its plan's, or the floor where the plan's would be smaller than anyone reads. The time gives way for it, not the date.
+    fn up(&self, px: f32) -> f32 {
+        px.max(FLOOR / self.s)
+    }
+
+    /// The largest time of at most `px` that leaves `rest` of a box `h` high to the lines stacked with it, or `None` where it would be under the
+    /// smallest time a card is worth having: the date goes then, and only then.
+    fn time_in(&self, px: f32, h: f32, rest: f32) -> Option<f32> {
+        let fit = px.min((h - rest) / CAP);
+        (fit * self.s >= LEAST_TIME).then_some(fit)
     }
 }
 
@@ -297,10 +315,10 @@ fn big(b: &mut Builder, size: Size, w: f32, h: f32, env: &Env) {
         Size::Medium => (100.0, 30.0, 27.0, 14.0),
         Size::Large => (118.0, 30.0, 0.0, 0.0),
     };
-    let large_rows = |env: &Env| [(30.0, Weight::SemiBold, Tone::Ink, Slot::Weekday), (24.0, Weight::Medium, Tone::Ink2, Slot::MonthDay)].into_iter().filter(|r| env.date && env.show(r.0)).collect::<Vec<_>>();
+    let large_rows = |env: &Env| [(30.0, Weight::SemiBold, Tone::Ink, Slot::Weekday), (24.0, Weight::Medium, Tone::Ink2, Slot::MonthDay)].into_iter().filter(|r| env.show(r.0)).collect::<Vec<_>>();
     if size == Size::Large {
         // the column holds the widest date at its size, and the time takes what is left of the width
-        let col = if env.date { (30.0 * env.weekday).max(24.0 * env.monthday).max(190.0) } else { 0.0 };
+        let col = (30.0 * env.weekday).max(24.0 * env.monthday).max(190.0);
         let ampm_w = if env.twelve { ampm * 1.9 } else { 0.0 };
         let px = px.min((w - 28.0 - col - ampm_w) / (env.wide + if env.twelve { 0.1 } else { 0.0 }));
         let time_w = px * env.wide + if env.twelve { px * 0.1 + ampm * 1.9 } else { 0.0 };
@@ -323,7 +341,20 @@ fn big(b: &mut Builder, size: Size, w: f32, h: f32, env: &Env) {
         }
         return;
     }
-    let date = env.date && env.show(date_px);
+    let date_px = env.up(date_px);
+    let drawn = px;
+    let (px, gap, date) = {
+        let roomy = gap.max(env.clear(px, date_px));
+        if cap(px) + roomy + cap(date_px) + DESC * date_px <= h {
+            (px, roomy, true)
+        } else {
+            match env.time_in(px, h, env.clear(px, date_px) + cap(date_px) + DESC * date_px) {
+                Some(fit) => (fit, env.clear(fit, date_px), true),
+                None => (px, gap, false),
+            }
+        }
+    };
+    let ampm = ampm * px / drawn;
     let height = cap(px) + if date { gap + cap(date_px) + DESC * date_px } else { 0.0 };
     let top = (h - height) / 2.0;
     b.time(env, 0.0, top + cap(px), px, ampm);
@@ -418,16 +449,29 @@ fn dial_face(b: &mut Builder, size: Size, w: f32, h: f32, env: &Env, numerals: b
         (false, Size::Medium) => rows.extend([(Slot::Weekday, 34.0, Weight::SemiBold, Tone::Ink), (Slot::MonthDay, 24.0, Weight::Medium, Tone::Ink2)]),
         (false, Size::Large) => rows.extend([(Slot::Weekday, 38.0, Weight::SemiBold, Tone::Ink), (Slot::MonthDay, 26.0, Weight::Medium, Tone::Ink2)]),
     }
-    // the numerals plan's time is the one line that must stay: it is the hero beside a dial at the small plan
-    rows.retain(|r| (env.show(r.1) && (env.date || r.0 == Slot::Time)) || (numerals && r.0 == Slot::Time));
+    // the date keeps the floor's size and gives up its second line, then itself, before the time does
+    for r in rows.iter_mut().filter(|r| r.0 != Slot::Time) {
+        r.1 = env.up(r.1);
+    }
+    let between = |a: f32, b: f32| 8.0f32.max(env.clear(a, b));
+    let stack = |rows: &[(Slot, f32, Weight, Tone)]| rows.iter().map(|r| cap(r.1)).sum::<f32>() + rows.windows(2).map(|p| between(p[0].1, p[1].1)).sum::<f32>();
+    if stack(&rows) > h && rows.iter().filter(|r| r.0 != Slot::Time).count() == 2 {
+        let one = (Slot::DateShort, env.up(22.0), Weight::Medium, Tone::Ink2);
+        rows.retain(|r| r.0 == Slot::Time);
+        rows.push(one);
+    }
+    if stack(&rows) > h {
+        rows.retain(|r| r.0 == Slot::Time);
+    }
     let alarm = size == Size::Large && env.show(22.0);
     let greet_px = 20.0;
-    let height = rows.iter().map(|r| cap(r.1)).sum::<f32>() + 8.0 * rows.len().saturating_sub(1) as f32 + if greet { cap(greet_px) + 8.0 } else { 0.0 } + if alarm { 14.0 + cap(22.0) } else { 0.0 };
+    let first = rows.first().map_or(0.0, |r| r.1);
+    let height = stack(&rows) + if greet { cap(greet_px) + between(greet_px, first) } else { 0.0 } + if alarm { 14.0 + cap(22.0) } else { 0.0 };
     let mut y = (h - height) / 2.0;
     if greet {
         y += cap(greet_px);
         b.text(Slot::Greeting, x, y, wide, greet_px, Weight::Medium, Tone::Ink2, Align::Left);
-        y += 8.0;
+        y += between(greet_px, first);
     }
     for (i, (slot, px, weight, tone)) in rows.iter().copied().enumerate() {
         y += cap(px);
@@ -436,8 +480,8 @@ fn dial_face(b: &mut Builder, size: Size, w: f32, h: f32, env: &Env, numerals: b
         } else {
             b.text(slot, x, y, wide, px, weight, tone, Align::Left);
         }
-        if i + 1 < rows.len() {
-            y += 8.0;
+        if let Some(next) = rows.get(i + 1) {
+            y += between(px, next.1);
         }
     }
     if alarm {
@@ -502,14 +546,17 @@ fn world(b: &mut Builder, size: Size, w: f32, h: f32, env: &Env) {
 
 /// The time in words, the largest the card holds: the quarter or the minutes first and the hour under it.
 fn words(b: &mut Builder, size: Size, w: f32, h: f32, env: &Env) {
-    let (px, head_k) = match size {
+    let (px, head_k): (f32, f32) = match size {
         Size::Small => (28.0, 0.66),
         Size::Medium => (48.0, 0.66),
         Size::Large => (64.0, 0.62),
     };
+    let date_px = env.up(if size == Size::Small { 20.0 } else { 23.0 });
+    // the words' two lines take what the date under them leaves; the date goes only where they would be unreadable
+    let fit = px.min((h - 6.0 - 8.0 - cap(date_px)) / (CAP * head_k + CAP + DESC));
+    let date = size != Size::Large && fit * env.s >= LEAST_TIME;
+    let px = if date { fit } else { px };
     let head_px = px * head_k;
-    let date_px = 23.0;
-    let date = env.date && size == Size::Medium && env.show(date_px);
     let height = cap(head_px) + 6.0 + cap(px) + DESC * px + if date { 8.0 + cap(date_px) } else { 0.0 };
     let top = (h - height) / 2.0;
     let col = if size == Size::Large { w - 230.0 } else { w };
@@ -518,11 +565,12 @@ fn words(b: &mut Builder, size: Size, w: f32, h: f32, env: &Env) {
     let hour_base = head_base + 6.0 + cap(px);
     b.text(Slot::WordsHour, 0.0, hour_base, col, px, Weight::SemiBold, Tone::Ink, Align::Left);
     if date {
-        b.text(Slot::DateLong, 0.0, hour_base + DESC * px + 8.0 + cap(date_px), w, date_px, Weight::Medium, Tone::Ink3, Align::Left);
+        let slot = if size == Size::Small { Slot::DateShort } else { Slot::DateLong };
+        b.text(slot, 0.0, hour_base + DESC * px + 8.0 + cap(date_px), w, date_px, Weight::Medium, Tone::Ink3, Align::Left);
     }
     if size == Size::Large {
         let rows = [(28.0, Weight::SemiBold, Tone::Ink, Slot::Weekday), (23.0, Weight::Medium, Tone::Ink2, Slot::MonthDay)];
-        let shown: Vec<_> = rows.iter().filter(|r| env.date && env.show(r.0)).copied().collect();
+        let shown: Vec<_> = rows.iter().filter(|r| env.show(r.0)).copied().collect();
         let height = shown.iter().map(|r| cap(r.0)).sum::<f32>() + 6.0 * shown.len().saturating_sub(1) as f32;
         let mut y = (h - height) / 2.0;
         for (i, (px, weight, tone, slot)) in shown.iter().copied().enumerate() {
@@ -542,11 +590,15 @@ fn flip(b: &mut Builder, size: Size, w: f32, h: f32, env: &Env) {
         Size::Medium => (68.0, 100.0, 8.0),
         Size::Large => (70.0, 124.0, 10.0),
     };
+    let date_px = env.up(23.0);
+    // under the digits at the small and medium plans, which shrink to leave it room, and are drawn without it only where they would be tiny
+    let k = ((h - 12.0 - cap(date_px)) / ch).min(1.0);
+    let under = size != Size::Large && ch * k * env.s >= LEAST_TIME * 1.25;
+    let k = if under { k } else { 1.0 };
+    let (cw, ch, gap) = (cw * k, ch * k, gap * k);
     let dot = ch * 0.09;
     let colon = dot + gap * 1.2;
     let row_w = 4.0 * cw + 2.0 * gap + colon + gap;
-    let date_px = 23.0;
-    let under = env.date && size == Size::Medium && env.show(date_px);
     let height = ch + if under { 12.0 + cap(date_px) } else { 0.0 };
     let top = (h - height) / 2.0;
     let digit_px = (ch * 0.8).round();
@@ -560,7 +612,7 @@ fn flip(b: &mut Builder, size: Size, w: f32, h: f32, env: &Env) {
             x += colon - gap;
         }
     }
-    let ampm_px = match size {
+    let ampm_px = k * match size {
         Size::Small => 14.0,
         Size::Medium => 22.0,
         Size::Large => 26.0,
@@ -579,7 +631,7 @@ fn flip(b: &mut Builder, size: Size, w: f32, h: f32, env: &Env) {
         let x = row_w + 28.0;
         let rows: Vec<(Slot, f32, Weight, Tone)> = [(Slot::AmPm, 26.0, Weight::SemiBold, Tone::Ink2), (Slot::Weekday, 24.0, Weight::SemiBold, Tone::Ink), (Slot::MonthDay, 23.0, Weight::Medium, Tone::Ink2)]
             .into_iter()
-            .filter(|r| env.show(r.1) && (env.twelve || r.0 != Slot::AmPm) && (env.date || r.0 == Slot::AmPm))
+            .filter(|r| env.show(r.1) && (env.twelve || r.0 != Slot::AmPm))
             .collect();
         let height = rows.iter().map(|r| cap(r.1)).sum::<f32>() + 8.0 * rows.len().saturating_sub(1) as f32;
         let mut y = (h - height) / 2.0;
@@ -602,13 +654,14 @@ fn month(b: &mut Builder, size: Size, w: f32, h: f32, env: &Env) {
         Size::Large => (64.0, 22.0),
     };
     let date_px = 22.0;
-    let date = env.date && env.show(date_px);
+    let date = env.show(date_px);
     let side = w >= 1.25 * h;
     // the time's column: the time as large as its share of the width lets it be
     let time_w = |px: f32| px * env.wide + if env.twelve { px * 0.1 + px * 0.34 * 1.9 } else { 0.0 };
     let px = px.min(w * if side { 0.4 } else { 0.8 } / time_w(1.0));
     let ampm = ampm.min(px * 0.34);
-    let block = cap(px) + if date { 10.0 + cap(date_px) } else { 0.0 };
+    let gap = 10.0f32.max(env.clear(px, date_px));
+    let block = cap(px) + if date { gap + cap(date_px) } else { 0.0 };
     let (grid_x, grid_y, grid_w, grid_h, time_x, time_y) = if side {
         let col = time_w(px);
         (col + 24.0, 4.0, w - col - 24.0, h - 8.0, 0.0, (h - block) / 2.0)
@@ -619,7 +672,7 @@ fn month(b: &mut Builder, size: Size, w: f32, h: f32, env: &Env) {
     // the month's title row is 0.8 of a row, the weekday initials 0.65 and the six weeks a row each
     let rh = (grid_h / 7.45).min(60.0);
     let cw = (grid_w / 7.0).min(rh * 4.0);
-    if rh * 0.68 * env.s < env.floor.min(MONTH_FLOOR) || cw < 10.0 {
+    if rh * 0.68 * env.s < MONTH_FLOOR || cw < 10.0 {
         week_under_time(b, w, h, env, px, ampm);
         return;
     }
@@ -629,7 +682,7 @@ fn month(b: &mut Builder, size: Size, w: f32, h: f32, env: &Env) {
     b.time(env, time_x, time_y + cap(px), px, ampm);
     if date {
         let x = if side { 0.0 } else { time_x };
-        b.text(Slot::DateShort, x, time_y + cap(px) + 10.0 + cap(date_px), time_w(px).max(w * 0.2), date_px, Weight::Medium, Tone::Ink2, Align::Left);
+        b.text(Slot::DateShort, x, time_y + cap(px) + gap + cap(date_px), time_w(px).max(w * 0.2), date_px, Weight::Medium, Tone::Ink2, Align::Left);
     }
     let (title_h, head_h) = (rh * 0.8, rh * 0.65);
     let mid = |top: f32, h: f32, px: f32| top + h / 2.0 + cap(px) / 2.0;
@@ -649,9 +702,19 @@ fn month(b: &mut Builder, size: Size, w: f32, h: f32, env: &Env) {
 fn week_under_time(b: &mut Builder, w: f32, h: f32, env: &Env, px: f32, ampm: f32) {
     let cell = (w / 7.0).min(34.0);
     let strip = env.show(20.0) && h >= cap(px) + 12.0 + 32.0 + 4.0;
-    let height = cap(px) + if strip { 12.0 + 32.0 } else { 0.0 };
+    // the week where it fits, else the day alone: the time shrinks for it and the day is kept at the floor
+    let date_px = env.up(20.0);
+    let (px, ampm, line) = match (strip, env.time_in(px, h, 10.0f32.max(env.clear(px, date_px)) + cap(date_px) + DESC * date_px)) {
+        (false, Some(fit)) => (fit, ampm * fit / px, true),
+        _ => (px, ampm, false),
+    };
+    let gap = 10.0f32.max(env.clear(px, date_px));
+    let height = cap(px) + if strip { 12.0 + 32.0 } else if line { gap + cap(date_px) + DESC * date_px } else { 0.0 };
     let top = (h - height) / 2.0;
     b.time(env, 0.0, top + cap(px), px, ampm);
+    if line {
+        b.text(Slot::DateShort, 0.0, top + cap(px) + gap + cap(date_px), w, date_px, Weight::Medium, Tone::Ink2, Align::Left);
+    }
     if strip {
         let y = top + cap(px) + 12.0;
         b.lay.art.push(Art::Today((0.0, y), cell, 32.0));
@@ -826,25 +889,33 @@ pub struct Clock {
 impl Clock {
     pub(super) fn new(kit: &mut Kit, w: f32, h: f32, z: i32, theme: &Value, entry: &Value) -> std::io::Result<Self> {
         let face = Face::of_card(entry.pointer("/settings/style").and_then(Value::as_str), theme.pointer("/clock/style").and_then(Value::as_str), w, h, kit.text_scale);
-        Self::build(kit, w, h, z, theme, face, false)
+        Self::build(kit, w, h, z, theme, face, None)
     }
 
-    /// `face` as a small picture of itself, for choosing from: the date is shown, no second hand sweeps, and parts a card would leave out as too small
-    /// to read stay, because a picture is looked at and not read.
-    pub(super) fn preview(kit: &mut Kit, w: f32, h: f32, z: i32, theme: &Value, face: Face) -> std::io::Result<Self> {
-        Self::build(kit, w, h, z, theme, face, true)
+    /// `face` as a picture of the card it would be on, for choosing from: a card of `like` px (its content) drawn small in `w` by `h`, which have its
+    /// proportions, with the plan, the parts and the date that card has and no second hand.
+    pub(super) fn preview(kit: &mut Kit, w: f32, h: f32, z: i32, theme: &Value, face: Face, like: (f32, f32)) -> std::io::Result<Self> {
+        Self::build(kit, w, h, z, theme, face, Some(like))
     }
 
-    fn build(kit: &mut Kit, w: f32, h: f32, z: i32, theme: &Value, face: Face, preview: bool) -> std::io::Result<Self> {
+    fn build(kit: &mut Kit, w: f32, h: f32, z: i32, theme: &Value, face: Face, like: Option<(f32, f32)>) -> std::io::Result<Self> {
+        let preview = like.is_some();
         let twelve = theme.pointer("/clock/twelveHour").and_then(Value::as_bool) != Some(false);
         let start = WeekStart::of(theme.pointer("/clock/weekStart").and_then(Value::as_str));
         let second = if face.has_dial() && !preview { theme.pointer("/clock/secondHand").and_then(Value::as_str).and_then(lumatv_tokens::colour).map(|c| c.premultiply(0.0)) } else { None };
         let places = if face == Face::World { places_of(theme) } else { Vec::new() };
         let k = kit.text_scale.max(1.0);
-        let (size, u) = pick(w / k, h / k);
+        let (cw, ch) = like.unwrap_or((w, h));
+        let (size, u) = pick(cw / k, ch / k);
         // `u` above is in the px of the owner's text size; the card's own px per design px is that times the text scale
-        let u = u * k;
-        let date = preview || super::bar_date::Place::of(theme.pointer("/layout/statusBar/date").and_then(Value::as_str)) == super::bar_date::Place::Card;
+        let card_u = u * k;
+        let u = card_u * w / cw;
+        let (under, over) = {
+            let mut ty = kit.ty(TypeRole::Label);
+            ty.px = 100;
+            let e = kit.ui.fonts.measure("0", ty);
+            ((e.height() - e.ascent) / 100.0, (e.ascent / 100.0 - CAP).max(0.0))
+        };
         let mut em = |text: &str, weight: Weight| {
             let mut ty = kit.ty(TypeRole::Label);
             ty.px = 100;
@@ -852,8 +923,8 @@ impl Clock {
             kit.ui.fonts.measure(text, ty).width / 100.0
         };
         let semi = Weight::SemiBold;
-        let env = Env { s: u / k, floor: if preview { PREVIEW_FLOOR } else { FLOOR }, twelve, date, wide: em("00:00", semi), narrow: em("0:00", semi), weekday: em("Wednesday", semi), monthday: em("September 28", Weight::Medium), places: places.len() };
-        let mut lay = lay(face, size, w / u, h / u, &env);
+        let env = Env { s: card_u / k, twelve, wide: em("00:00", semi), narrow: em("0:00", semi), under, over, weekday: em("Wednesday", semi), monthday: em("September 28", Weight::Medium), places: places.len() };
+        let mut lay = lay(face, size, cw / card_u, ch / card_u, &env);
         // a line never runs past its box on the longest thing it can say: where the plan's size would, the line is set smaller
         for t in &mut lay.texts {
             let widest = worst(t.slot, &places).iter().map(|s| em(s, t.weight)).fold(0.0, f32::max);
@@ -1072,7 +1143,7 @@ mod tests {
 
     #[test]
     fn the_month_face_draws_the_month_where_its_numbers_read_and_the_week_under_the_time_where_they_do_not() {
-        let env = Env { s: 1.0, floor: FLOOR, twelve: true, date: true, wide: 2.6, narrow: 2.0, weekday: 5.0, monthday: 6.0, places: 1 };
+        let env = Env { s: 1.0, twelve: true, wide: 2.6, narrow: 2.0, under: 0.3, over: 0.3, weekday: 5.0, monthday: 6.0, places: 1 };
         let count = |l: &Lay, is: &dyn Fn(Slot) -> bool| l.texts.iter().filter(|t| is(t.slot)).count();
         let cell = |s: Slot| matches!(s, Slot::Cell(_));
         let strip = |s: Slot| matches!(s, Slot::Strip(_));
@@ -1107,7 +1178,7 @@ mod tests {
             for face in Face::ALL {
                 // a kit of its own: a card has the atlas to itself, and a run needs room in it
                 let (h, mut kit) = crate::kit::testkit::kit_in(ui::lucent::palette::Mode::Dark, scale);
-                let theme = serde_json::json!({"clock": {"twelveHour": twelve}, "layout": {"statusBar": {"date": "clock"}}});
+                let theme = serde_json::json!({"clock": {"twelveHour": twelve}});
                 let mut c = Clock::new(&mut kit, w, hh, 1, &theme, &serde_json::json!({"settings": {"style": face.id()}})).unwrap();
                 for (hour, minute) in [(12, 58), (23, 35), (4, 5)] {
                     let t = Civil { year: 2026, month: 9, day: 30, hour, minute, second: 0, weekday: 3 };
@@ -1115,6 +1186,35 @@ mod tests {
                     assert_eq!(c.block.cut(&mut kit), Vec::<String>::new(), "{face:?} {w}x{hh} at {scale}x text, {hour}:{minute}");
                 }
                 assert!(c.block.is_glyph_run(), "{face:?} {w}x{hh} at {scale}x text: the words stay one glyph run");
+                std::mem::forget(h);
+            }
+        }
+    }
+
+    #[test]
+    fn every_face_keeps_its_date_down_to_the_smallest_card() {
+        // the smallest card a clock can be (two columns by three rows) holds 218 by 95 px
+        let dated = |l: &Lay| l.texts.iter().any(|t| matches!(t.slot, Slot::Weekday | Slot::WeekdayShort | Slot::WeekdayCaps | Slot::DateShort | Slot::DateLong | Slot::MonthDay | Slot::MonthDayShort | Slot::Month | Slot::DayNumber | Slot::Strip(_)));
+        for face in Face::ALL.into_iter().filter(|f| *f != Face::World) {
+            for (w, h) in [(218.0f32, 95.0f32), (300.0, 95.0), (520.0, 152.0), (1100.0, 95.0), (218.0, 400.0), (1100.0, 400.0)] {
+                let (size, u) = pick(w, h);
+                let env = Env { s: u, twelve: true, wide: 2.6, narrow: 2.0, under: 0.3, over: 0.3, weekday: 5.0, monthday: 6.0, places: 1 };
+                assert!(dated(&lay(face, size, w / u, h / u, &env)), "{face:?} at {w} by {h} px has lost its date");
+            }
+        }
+    }
+
+    #[test]
+    fn the_picture_of_a_face_says_what_the_card_says_whatever_the_picture_is_drawn_at() {
+        // the card Home draws first, the smallest a clock can be, and one at double text
+        for ((cw, ch), scale) in [((536.0, 149.0), 1.0), ((218.0, 95.0), 1.0), ((380.0, 120.0), 2.0)] {
+            for face in Face::ALL {
+                let (h, mut kit) = crate::kit::testkit::kit_in(ui::lucent::palette::Mode::Dark, scale);
+                let theme = serde_json::json!({});
+                let card = Clock::new(&mut kit, cw, ch, 1, &theme, &serde_json::json!({"settings": {"style": face.id()}})).unwrap();
+                let picture = Clock::preview(&mut kit, 150.0, 150.0 * ch / cw, 10, &theme, face, (cw, ch)).unwrap();
+                let slots = |c: &Clock| c.lay.texts.iter().map(|t| t.slot).collect::<Vec<_>>();
+                assert_eq!(slots(&picture), slots(&card), "{face:?} on a {cw}x{ch} card at {scale}x text");
                 std::mem::forget(h);
             }
         }

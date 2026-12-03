@@ -3368,21 +3368,19 @@ impl Home {
         };
         let kind = widget.and_then(|w| w.get("type").and_then(Value::as_str)).unwrap_or("").to_owned();
         let title = widget.and_then(|w| w.get("title").and_then(Value::as_str)).unwrap_or("").to_owned();
-        let face = widget.and_then(grid::entry_of).map(|e| {
+        let card = widget.and_then(grid::entry_of).map(|e| {
             let r = self.rect(&e);
-            super::clock_card::Face::of_card(
-                widget.and_then(|w| w.pointer("/settings/style")).and_then(Value::as_str),
-                self.theme.pointer("/clock/style").and_then(Value::as_str),
-                r.w as f32 - 2.0 * super::widgets::PAD_SIDE,
-                r.h as f32 - 2.0 * super::widgets::PAD_TOP,
-                self.text_scale,
-            )
+            (r.w as f32 - 2.0 * super::widgets::PAD_SIDE, r.h as f32 - 2.0 * super::widgets::PAD_TOP)
+        });
+        let face = card.map(|(w, h)| {
+            super::clock_card::Face::of_card(widget.and_then(|w| w.pointer("/settings/style")).and_then(Value::as_str), self.theme.pointer("/clock/style").and_then(Value::as_str), w, h, self.text_scale)
         });
         Some(super::edit_menus::Facts {
             target,
             kind,
             title,
             clock: face.and_then(|f| super::clock_card::Face::ALL.iter().position(|x| *x == f)).unwrap_or(0),
+            card,
             calendar: super::calendar_card::Design::ALL.iter().position(|d| Some(d.id()) == widget.and_then(|w| w.pointer("/settings/design")).and_then(Value::as_str)).unwrap_or(0),
             date: self.date_place(),
             profile_left: self.theme.pointer("/layout/statusBar/profile").and_then(Value::as_str) == Some("left"),
