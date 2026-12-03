@@ -8,6 +8,8 @@
 
 use super::ai::AiPrompt;
 use super::ai_surface::AiSurface;
+use super::clock_ring::ClockRing;
+use super::clock_ring_surface::ClockRingSurface;
 use super::banner::{self, Banner};
 use super::banner_surface::BannerSurface;
 use super::alert::{Alerts, Target};
@@ -42,6 +44,7 @@ pub mod z {
     pub const POPUP: i32 = 90;
     pub const ALERT: i32 = 110;
     pub const AI: i32 = 150;
+    pub const CLOCK: i32 = 120;
     pub const BANNER: i32 = 35;
     pub const CAPTURE: i32 = 180;
 }
@@ -114,6 +117,9 @@ pub struct Layer {
     /// The AI access prompt (kind `ai`): shown over everything, and no way to answer it ([`super::ai`]).
     ai: AiPrompt,
     ai_surface: AiSurface,
+    /// The ring sheet and the running-timer pill (kind `clock`).
+    ring: ClockRing,
+    ring_surface: ClockRingSurface,
     /// The input banners (kind `banner`): the pill of an input that came to the front, the one with buttons, no signal, the channel banner.
     banner: Banner,
     banner_surface: BannerSurface,
@@ -179,6 +185,8 @@ impl Layer {
             popup_surface: PopupSurface::new(base + z::POPUP, theme, layout),
             ai: AiPrompt::new(),
             ai_surface: AiSurface::new(base + z::AI),
+            ring: ClockRing::new(),
+            ring_surface: ClockRingSurface::new(base + z::CLOCK),
             banner: Banner::new(theme),
             banner_surface: BannerSurface::new(base + z::BANNER),
             layout: None,
@@ -218,7 +226,7 @@ impl Layer {
     /// Something has the screen that the cards and the pop-up must wait for: an alert, the input popup, a PIN prompt, the keyboard, the
     /// screen off.
     pub fn busy(&self) -> bool {
-        self.alerts.wants() || self.ai.wants() || self.banner.wants() || self.keyboard_up || !self.screen_on
+        self.alerts.wants() || self.ai.wants() || self.ring.wants() || self.banner.wants() || self.keyboard_up || !self.screen_on
     }
 
     /// Something that is not the layer's has the screen: a panel or Settings is up (`host_busy`), the Cameras app's viewer is up (`viewer_up`).
@@ -274,7 +282,7 @@ impl Layer {
     /// A question of the system layer that is not Home's (an alert, the AI access prompt) is up: the extras of Home are not to be opened by any key
     /// while it is (the QML's `!aiPrompt.up`), and nothing the extras draw may answer it.
     pub fn questions_up(&self, kinds: &Kinds) -> bool {
-        (kinds.alert && self.alerts.wants()) || (kinds.ai && self.ai.wants())
+        (kinds.alert && self.alerts.wants()) || (kinds.ai && self.ai.wants()) || (kinds.clock && self.ring.wants())
     }
 
     /// The voice key went down or up (the compositor sends it when the helper says voice search is ready).
@@ -351,6 +359,7 @@ impl Layer {
 
     /// The owner's theme changed: the saver may have been turned off, given another brightness or its own time back.
     pub fn set_theme(&mut self, theme: &Value, now: u64) -> Vec<Effect> {
+        self.ring_surface.set_twelve(theme.pointer("/clock/twelveHour").and_then(Value::as_bool) != Some(false));
         self.capture.set_reduced(theme.pointer("/motion/reduced").and_then(Value::as_bool) == Some(true));
         self.overlay.set_config(theme.get("overlays").unwrap_or(&Value::Null));
         let mut out = self.banner.set_theme(theme, now);
@@ -396,13 +405,20 @@ impl Layer {
             }
         }
         // an alert that has the keys takes them: the saver never sees a key that was meant to answer it
-        let alert_has_keys = (kinds.alert && self.alerts.wants()) || (kinds.ai && self.ai.wants());
+        let alert_has_keys = (kinds.alert && self.alerts.wants()) || (kinds.ai && self.ai.wants()) || (kinds.clock && self.ring.wants());
         let saver_has_keys = kinds.saver && self.saver.wants_keys();
         if kinds.alert {
             out.extend(self.alerts.update(input, now));
         }
         if kinds.ai {
             out.extend(self.ai.update(input, now));
+        }
+        if kinds.clock {
+            self.ring.set_app_front(self.app_front());
+            out.extend(self.ring.update(input, now));
+            if matches!(input, Input::Topic { topic, .. } if topic == "foreground" || topic == "screen") {
+                out.push(Effect::Redraw);
+            }
         }
         if kinds.banner {
             // its keys are its while it has buttons, unless a question of the alerts (or the editor) is the one that has them
@@ -513,7 +529,7 @@ impl Layer {
         if !*down || *repeat {
             return false;
         }
-        let yes = !self.layout_open() && !(self.alerts.wants() && kinds.alert) && !(kinds.ai && self.ai.wants()) && !(kinds.saver && self.saver.wants_keys()) && ((kinds.popup && self.popup.up()) || (kinds.cards && self.overlay.armed()));
+        let yes = !self.layout_open() && !(self.alerts.wants() && kinds.alert) && !(kinds.ai && self.ai.wants()) && !(kinds.clock && self.ring.wants()) && !(kinds.saver && self.saver.wants_keys()) && ((kinds.popup && self.popup.up()) || (kinds.cards && self.overlay.armed()));
         if yes {
             self.taken.push(name.clone());
         }
@@ -672,6 +688,13 @@ impl Layer {
                 Err(e) => { self.interactive_visible |= interactive; return Err(format!("banner: {e}")); },
             }
         }
+        if kinds.clock {
+            let (sheet, pill) = (self.ring.sheet(now_ms), self.ring.pill(now_ms));
+            match self.ring_surface.apply(kit, engine, sheet.as_ref(), pill.as_ref(), now_ms, now_ns) {
+                Ok(on) => { live |= on; interactive |= sheet.is_some(); },
+                Err(e) => { self.interactive_visible |= interactive; return Err(format!("clock ring: {e}")); },
+            }
+        }
         if kinds.ai {
             let view = self.ai.view(now_ms);
             match self.ai_surface.apply(kit, view.as_ref(), self.app_front(), now_ms) {
@@ -801,6 +824,9 @@ impl Layer {
         if kinds.ai {
             redraw |= self.ai_surface.tick(now_ms);
         }
+        if kinds.clock {
+            redraw |= self.ring_surface.tick(now_ms);
+        }
         if kinds.capture {
             redraw |= self.capture_surface.tick(now_ms);
         }
@@ -820,6 +846,9 @@ impl Layer {
         let mut due = None;
         if kinds.banner {
             due = [due, self.banner.due_at(), self.banner_surface.due_at()].into_iter().flatten().min();
+        }
+        if kinds.clock {
+            due = [due, self.ring.due_at(self.now_ms), self.ring_surface.due_at()].into_iter().flatten().min();
         }
         if kinds.ai {
             due = [due, self.ai.due_at(), self.ai_surface.due_at()].into_iter().flatten().min();
@@ -850,14 +879,14 @@ impl Layer {
 
     /// Whether the layer wants every key: an alert, the input popup or a PIN prompt is up, or the saver is (any key wakes it).
     pub fn wants(&self, kinds: &Kinds) -> bool {
-        (kinds.alert && self.alerts.wants()) || (kinds.ai && self.ai.wants()) || (kinds.banner && self.banner.wants()) || (kinds.saver && self.saver.wants_keys()) || (kinds.layout && self.layout_open()) || (kinds.home && self.extras.wants())
+        (kinds.alert && self.alerts.wants()) || (kinds.ai && self.ai.wants()) || (kinds.clock && self.ring.wants()) || (kinds.banner && self.banner.wants()) || (kinds.saver && self.saver.wants_keys()) || (kinds.layout && self.layout_open()) || (kinds.home && self.extras.wants())
     }
 
     /// The keys the layer takes by name while an app has the focus: the cards' OK and Back, and INFO, OK and the digits (Back too while the INFO
     /// banner is up, the dash while a number is typed) while the channel banner follows Live TV. The banner's own stay listed while its buttons or
     /// its number entry are up: INFO then is its Details.
     pub fn takes(&self, kinds: &Kinds) -> Vec<&'static str> {
-        let others_quiet = !(kinds.alert && self.alerts.wants()) && !(kinds.ai && self.ai.wants()) && !(kinds.saver && self.saver.wants_keys());
+        let others_quiet = !(kinds.alert && self.alerts.wants()) && !(kinds.ai && self.ai.wants()) && !(kinds.clock && self.ring.wants()) && !(kinds.saver && self.saver.wants_keys());
         let quiet = others_quiet && !(kinds.banner && self.banner.wants());
         let mut keys = if quiet && !self.layout_open() && self.cards_ok(kinds) { vec!["ok", "back"] } else { Vec::new() };
         if kinds.banner && others_quiet {
@@ -928,6 +957,9 @@ impl Layer {
         }
         if kinds.ai {
             s["ai"] = self.ai.state();
+        }
+        if kinds.clock {
+            s["clock"] = self.ring.state(self.now_ms);
         }
         if kinds.alert {
             for (k, v) in self.alerts.state().as_object().into_iter().flatten() {
@@ -1025,6 +1057,7 @@ impl Layer {
         self.alert_surface.restyle(engine);
         self.saver_surface.restyle();
         self.ai_surface.restyle();
+        self.ring_surface.restyle();
         self.banner_surface.restyle(engine);
         self.capture_surface.restyle();
         self.popup_surface.restyle();

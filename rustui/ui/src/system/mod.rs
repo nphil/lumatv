@@ -2,6 +2,8 @@
 //! surface that draws its view with the kit.
 
 pub mod ai;
+pub mod clock_ring;
+pub mod clock_ring_surface;
 pub mod ai_surface;
 pub mod alert;
 pub mod alert_surface;

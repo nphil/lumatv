@@ -143,6 +143,8 @@ pub struct Kinds {
     pub entry: bool,
     /// The AI access prompt: the question the helper asks on the TV, shown over everything with no way to answer it.
     pub ai: bool,
+    /// The ring sheet of an alarm or a timer and the pill of a running timer.
+    pub clock: bool,
     /// The input banners: the pill of an input that came to the front, the one with buttons, the no-signal screen and the channel banner.
     pub banner: bool,
     pub keyboard: bool,
@@ -177,6 +179,7 @@ impl Kinds {
                 "switcher" => k.switcher = true,
                 "entry" => k.entry = true,
                 "ai" => k.ai = true,
+                "clock" => k.clock = true,
                 "banner" => k.banner = true,
                 "keyboard" => k.keyboard = true,
                 "displaylab" => k.displaylab = true,
@@ -208,6 +211,7 @@ impl Kinds {
             (self.switcher, "switcher"),
             (self.entry, "entry"),
             (self.ai, "ai"),
+            (self.clock, "clock"),
             (self.banner, "banner"),
             (self.keyboard, "keyboard"),
             (self.displaylab, "displaylab"),
