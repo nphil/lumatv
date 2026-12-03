@@ -10,7 +10,7 @@ use crate::settings::row::{Arg, Op, Row};
 use serde_json::{Value, json};
 
 pub fn page() -> Page {
-    Page::new("capture", "Screenshots & recording", "camera").parent("system").back("System").hidden_from_search().reads(reads).rows(rows).summary(summary).answered(answered).opened(opened)
+    Page::new("capture", "Screenshots & recording", "camera").parent("system").hidden_from_search().reads(reads).rows(rows).summary(summary).answered(answered).opened(opened)
 }
 
 fn reads(_: &Ctx) -> Vec<Read> {

@@ -3,7 +3,6 @@
 
 use super::page::Page;
 
-pub mod about;
 pub mod access;
 pub mod ai;
 pub mod ambient;
@@ -63,7 +62,7 @@ pub fn all() -> Vec<Page> {
         home::page().section("look"),
         profiles::page().section_head("profiles"),
         plugins::page(),
-        system::page().section_head("system"),
+        system::page(),
         // the sections they were are now pages of the section that holds their job
         privacy::page().demoted("profiles"),
         ai::page().demoted("profiles"),
@@ -89,13 +88,11 @@ pub fn all() -> Vec<Page> {
         system::clock(),
         system::timer_on(),
         system::timer_off(),
-        language::page(),
         access::safety(),
         access::audio_guide(),
         access::audio_options(),
         access::emergency(),
         access::captions(),
-        about::page(),
         logging::page(),
         beszel::page(),
         ssgw::page(),
@@ -103,7 +100,6 @@ pub fn all() -> Vec<Page> {
         multi_link::page(),
         audio_passthrough::page(),
         voice_assistant::page(),
-        support::page(),
         support::delete_data(),
         support::permissions(),
         capture::page(),

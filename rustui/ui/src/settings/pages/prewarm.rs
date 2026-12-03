@@ -17,7 +17,7 @@ const APPS: [(&str, &str, &str); 5] = [
 ];
 
 pub fn page() -> Page {
-    Page::new("prewarm", "Keep apps ready", "zap").parent("system").back("System").hidden_from_search().rows(rows).summary(summary)
+    Page::new("prewarm", "Keep apps ready", "zap").parent("system").hidden_from_search().rows(rows).summary(summary)
 }
 
 /// On unless the theme says `false`.

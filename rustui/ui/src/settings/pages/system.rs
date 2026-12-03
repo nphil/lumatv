@@ -1,22 +1,32 @@
-//! System (`settings/PageSystem.qml`, `docs/mocks/30-settings-system`): the handful of TV-wide settings a person reaches for, and where the
-//! rest of LG's Settings is; five tabs. Keys and categories are the ones LG's own Settings app uses. TV information, the software update,
-//! privacy, self-diagnosis and reset are the Support page, the locks' state the Safety page; what is left in LG's app (the account, the
-//! apps, the channel lists) is behind the one row that opens it. The OLED care tab holds LG's own panel care and, under a head of its own,
-//! LumaTV's (the theme's `oledcare` keys, read by the compositor within two seconds; the care and the panel dim are on, the rest are off until their TV checks have passed),
-//! with when an idle Home dims. The screensaver's wait is on Home & look's Screensaver tab; LG's auto power off stays on Time & power.
+//! System: the TV-wide settings in six tabs (`settings/pages/sections.rs`). Power & speed holds the timers and what makes the TV start
+//! and stop quickly; Panel care shows the panel protections LumaTV keeps on (state only: the repo's panel rule) and LumaTV's own, with
+//! when an idle Home dims (the theme's `oledcare` keys, read by the compositor within two seconds; the care and the panel dim are on,
+//! the rest are off until their TV checks have passed); Language & time folds in the language page and the clock; About & updates is
+//! the TV's information and its update state (`support.rs`); Tools & reset has the screenshot page, the memory clean-up, the picture and
+//! sound reset and, for the owner only, logging. Keys and categories are the ones LG's own Settings app uses. The screensaver's wait is
+//! on Home & look's Screensaver tab.
 
 use super::util::{DIM_AFTER_MIN, atsc3, atsc3_read, idle_wait, idle_wait_row, idle_wait_text, panel_hours, panel_reads, panel_shown, saver_wait, waits};
+use super::{language, support};
 use crate::host::power::SLEEP_LABELS;
 use crate::settings::calendar::{self, Field, MONTHS};
-use crate::settings::ctx::{Ctx, Spec, lg_launch, toast};
+use crate::settings::ctx::{Ctx, Spec};
 use crate::settings::names;
 use crate::settings::page::{Page, Read};
 use crate::settings::row::{Arg, Op, PageArg, Pick, Row, ChoiceSpec, patch_of, settings};
 use serde_json::{Value, json};
 use std::rc::Rc;
 
+/// The tabs of the section, by the index a row names.
+const POWER: usize = 0;
+const PANEL: usize = 1;
+const LANGUAGE: usize = 2;
+const ACCESS: usize = 3;
+const ABOUT: usize = 4;
+const TOOLS: usize = 5;
+
 pub fn page() -> Page {
-    Page::new("system", "System", "settings").rail().tabs(&["General", "Time & power", "OLED care", "Accessibility", "About"]).reads(reads).rows(rows).summary(summary)
+    Page::new("system", "System", "settings").section("system").reads(reads).rows(rows).answered(language::answered).summary(summary)
 }
 
 fn summary(c: &Ctx) -> String {
@@ -25,7 +35,6 @@ fn summary(c: &Ctx) -> String {
 
 fn reads(_: &Ctx) -> Vec<Read> {
     let mut r = vec![
-        Read::lg("", &["localeInfo"]),
         Read::lg(
             "time",
             &["timeZone", "noOperationAutoOff", "autoOff15Min", "autoOff2HourOnTimer", "automaticStandBy", "onTimerEnable", "onTimerHour", "onTimerMinute", "offTimerEnable", "offTimerHour", "offTimerMinute"],
@@ -38,18 +47,29 @@ fn reads(_: &Ctx) -> Vec<Read> {
         Read::lg("other", &["oledCareMode", "oledCareRecommendation"]),
         Read::lg("caption", &["captionEnable"]),
         Read::lg("sound", &["audioDescription"]),
-        Read::lg("network", &["deviceName"]),
         Read::Sleep,
         atsc3_read(),
     ];
     r.extend(panel_reads());
-    r
+    r.extend(language::reads());
+    r.extend(support::reads());
+    merged(r)
 }
 
-const LOCALES: [(&str, &str); 4] = [("en-US", "English (US)"), ("en-GB", "English (UK)"), ("es-US", "Spanish (US)"), ("fr-FR", "French")];
-
-fn ui_locale(c: &Ctx) -> String {
-    c.lg.get("localeInfo").and_then(|v| v.pointer("/locales/UI")).and_then(Value::as_str).unwrap_or("").to_string()
+/// One call per LG category: the tabs read overlapping categories, and a category asked twice is two round trips.
+fn merged(reads: Vec<Read>) -> Vec<Read> {
+    let mut out: Vec<Read> = Vec::with_capacity(reads.len());
+    for read in reads {
+        if let Read::Lg { category, keys, app: None } = &read {
+            if let Some(Read::Lg { keys: have, .. }) = out.iter_mut().find(|o| matches!(o, Read::Lg { category: c, app: None, .. } if c == category)) {
+                let add: Vec<&'static str> = keys.iter().copied().filter(|k| !have.contains(k)).collect();
+                have.extend(add);
+                continue;
+            }
+        }
+        out.push(read);
+    }
+    out
 }
 
 /// The time of a timer as its row shows it: "Off" or "7:30 AM".
@@ -72,7 +92,7 @@ fn care_on(c: &Ctx, key: &str) -> bool {
 fn care(c: &Ctx, key: &str, icon: &str, label: &str, help: &str) -> Row {
     let on = care_on(c, key);
     let key = key.to_string();
-    Row::toggle(&format!("care:{key}")).tab(2).icon(icon).label(label).help(help).on(on).admin().act(move |a| match a {
+    Row::toggle(&format!("care:{key}")).tab(PANEL).icon(icon).label(label).help(help).on(on).admin().act(move |a| match a {
         Arg::Toggle(v) => vec![Op::Patch(patch_of(&format!("oledcare.{key}"), json!(v)))],
         _ => Vec::new(),
     })
@@ -82,7 +102,7 @@ fn care(c: &Ctx, key: &str, icon: &str, label: &str, help: &str) -> Row {
 /// the screensaver comes first and Home does not dim.
 fn dim_after(c: &Ctx) -> Row {
     let help = "An idle Home dims a little after this long without a key. Any key brings it back.";
-    let row = idle_wait_row(c, ("care:dimAfterMin", 2, "timer", "Dim the screen after", help), "oledcare.dimAfterMin", DIM_AFTER_MIN);
+    let row = idle_wait_row(c, ("care:dimAfterMin", PANEL, "timer", "Dim the screen after", help), "oledcare.dimAfterMin", DIM_AFTER_MIN);
     let mut row = waits(row, care_on(c, "enabled"), "Turn Protect LumaTV screens on");
     let (dim, saver) = (idle_wait(c, "oledcare.dimAfterMin", DIM_AFTER_MIN), saver_wait(c));
     if row.enabled && dim > 0 && saver > 0 && dim >= saver {
@@ -111,76 +131,71 @@ fn go(page: &str) -> Vec<Op> {
     vec![Op::Open { page: page.into(), arg: PageArg::None }]
 }
 
+/// A panel protection LumaTV keeps on: the TV's own state, no switch (a bright still picture wears an OLED, and the owner keeps this panel
+/// for years). `on` is what LG's setting says now.
+fn kept_on(id: &str, icon: &str, label: &str, help: &str, on: bool) -> Row {
+    let mut r = Row::info(id).tab(PANEL).icon(icon).label(label).help(help).value(if on { "On, kept on" } else { "Off" });
+    r.chevron = false;
+    r
+}
+
 fn rows(c: &Ctx) -> Vec<Row> {
     let mut rows = Vec::new();
-    // ---- General
-    let ui = ui_locale(c);
-    rows.push(
-        Row::link("language")
-            .tab(0)
-            .icon("languages")
-            .label("Language & location")
-            .help("Menu, audio and keyboard languages, the zip code and the LG services country.")
-            .value(&names::name_or(&LOCALES, &ui, ""))
-            .enabled(c.lg.has("localeInfo"))
-            .does(go("language")),
-    );
-    rows.push(c.seg(Spec::new("time.noOperationAutoOff").tab(0).icon("power").label("No Operation Auto Off").help("No key for this long turns the TV off.").options(&["Off", "3 h", "6 h", "12 h", "24 h"]).values(&["off", "3", "6", "12", "24"]).lg_shown()));
-    rows.push(Row::link("safety").tab(0).icon("shield").label("Safety").help("Which locks are on. A lock changes only with the PIN, in LG's screen.").does(go("safety")));
-    rows.push(Row::link("capture").tab(0).icon("camera").label("Screenshots & recording").does(go("capture")));
+    // ---- Power & speed
+    let labels: Vec<String> = SLEEP_LABELS.iter().map(|s| (*s).to_string()).collect();
+    let mut sleep = Row::stepper("sleep", &labels).tab(POWER).icon("hourglass").label("Sleep Timer").help("The TV turns itself off after this long.").detail(&c.power.sleep_left()).index(Some(c.power.sleep_index()));
+    sleep = sleep.act(|a| match a {
+        Arg::Index(i) => vec![Op::Sleep(i)],
+        _ => Vec::new(),
+    });
+    rows.push(sleep);
+    rows.push(Row::link("poweron").tab(POWER).icon("power").label("Power On Timer").enabled(c.lg.has("time.onTimerEnable")).value(&timer_text(c, "on")).does(go("poweron")));
+    rows.push(Row::link("poweroff").tab(POWER).icon("power").label("Power Off Timer").enabled(c.lg.has("time.offTimerEnable")).value(&timer_text(c, "off")).does(go("poweroff")));
+    let key = "time.noOperationAutoOff";
+    rows.push(c.seg(Spec::new(key).tab(POWER).icon("power").label(names::plain(key)).help(&names::help(key, "No key for this long turns the TV off.")).options(&["Off", "3 h", "6 h", "12 h", "24 h"]).values(&["off", "3", "6", "12", "24"]).lg_shown()));
+    let key = "time.autoOff15Min";
+    rows.push(c.toggle(Spec::new(key).tab(POWER).icon("power").label(names::plain(key)).help(&names::help(key, "Switches off after 15 minutes without a picture.")).lg_shown()));
+    let key = "time.autoOff2HourOnTimer";
+    rows.push(c.toggle(Spec::new(key).tab(POWER).icon("hourglass").label(names::plain(key)).help(&names::help(key, "Turns the TV off after 4 hours without a key press when it was turned on by a timer.")).lg_shown()));
+    rows.push(c.choice(Spec::new("time.automaticStandBy").tab(POWER).icon("hourglass").label("Auto Power Off").names(names::AUTOMATIC_STAND_BY)));
+    let mut off = Row::action("screenoff", "Turn off").tab(POWER).icon("monitor").label("Screen Off").help("Turns the picture off and keeps the sound. Any key brings it back.");
+    off.enabled = c.lg.usable("option.screenOff");
+    off.visible = c.lg.shown("option.screenOff");
+    rows.push(off.does(vec![Op::Lg { ds: "option.screenOff".into(), value: json!("on"), app: None }]));
+    let key = "option.quickStartMode";
+    rows.push(c.toggle(Spec::new(key).tab(POWER).icon("zap").label(names::plain(key)).help(&names::help(key, "Wakes in about 2 s from standby. Uses a little power while off."))));
     rows.push(game_mode(c));
     rows.push(
         Row::link("prewarm")
-            .tab(0)
+            .tab(POWER)
             .icon("zap")
             .label("Keep apps ready")
             .help("Marquee, Netflix, Prime Video, Apple TV and Live TV wait in the background so they open faster, in the order you pick.")
             .value(&super::prewarm::page_summary(c))
             .does(go("prewarm")),
     );
-    rows.push(lg_launch("lg", "Open LG settings", "", "").tab(0).help("LG's full Settings app, themed. For what LumaTV does not cover: the account, apps and channel lists."));
 
-    // ---- Time & power
-    let labels: Vec<String> = SLEEP_LABELS.iter().map(|s| (*s).to_string()).collect();
-    let mut sleep = Row::stepper("sleep", &labels).tab(1).icon("hourglass").label("Sleep Timer").help("The TV turns itself off after this long.").detail(&c.power.sleep_left()).index(Some(c.power.sleep_index()));
-    sleep = sleep.act(|a| match a {
-        Arg::Index(i) => vec![Op::Sleep(i)],
-        _ => Vec::new(),
-    });
-    rows.push(sleep);
-    let now = calendar::local((c.now / 1000) as i64);
-    rows.push(Row::link("clock").tab(1).icon("clock").label("Time & Date").value(&calendar::clock_text(now.hour, now.minute)).does(go("clock")));
-    rows.push(Row::link("poweron").tab(1).icon("power").label("Power On Timer").enabled(c.lg.has("time.onTimerEnable")).value(&timer_text(c, "on")).does(go("poweron")));
-    rows.push(Row::link("poweroff").tab(1).icon("power").label("Power Off Timer").enabled(c.lg.has("time.offTimerEnable")).value(&timer_text(c, "off")).does(go("poweroff")));
-    rows.push(c.toggle(Spec::new("time.autoOff15Min").tab(1).icon("power").label("No Signal Auto Off").help("Switches off after 15 minutes without a picture.").lg_shown()));
-    rows.push(c.toggle(Spec::new("time.autoOff2HourOnTimer").tab(1).icon("hourglass").label("Auto Power Off after 4 Hours").help("Turns the TV off after 4 hours without a key press when it was turned on by a timer.").lg_shown()));
-    rows.push(c.choice(Spec::new("time.automaticStandBy").tab(1).icon("hourglass").label("Auto Power Off").names(names::AUTOMATIC_STAND_BY)));
-    let mut off = Row::action("screenoff", "Turn off").tab(1).icon("monitor").label("Screen Off").help("Turns the picture off and keeps the sound. Any key brings it back.");
-    off.enabled = c.lg.usable("option.screenOff");
-    off.visible = c.lg.shown("option.screenOff");
-    rows.push(off.does(vec![Op::Lg { ds: "option.screenOff".into(), value: json!("on"), app: None }]));
-    rows.push(c.toggle(Spec::new("option.quickStartMode").tab(1).icon("zap").label("Quick Start+").help("Wakes in about 2 s from standby. Uses a little power while off.")));
-
-    // ---- OLED care
+    // ---- Panel care
     let hours = panel_hours(c);
-    let mut panel = Row::info("panelhours").tab(2).icon("clock").label("Panel hours").help("How long the panel has been on, as LG counts it. It does not reset.").value(if hours.is_empty() { "Not read" } else { &hours });
+    let mut panel = Row::info("panelhours").tab(PANEL).icon("clock").label("Panel hours").help("How long the panel has been on, as LG counts it. It does not reset.").value(if hours.is_empty() { "Not read" } else { &hours });
     panel.chevron = false;
     panel.visible = panel_shown(c);
     rows.push(panel);
-    rows.push(c.toggle(Spec::new("picture.screenShift").tab(2).icon("scan-eye").label("Shift the picture slightly").help("Moves the picture a pixel now and then so the panel wears evenly.")));
-    rows.push(c.seg(Spec::new("picture.logoLuminanceAdjust").tab(2).icon("contrast").label("Dim logos and subtitles").help("Lowers the brightness of static logos and subtitles so they do not burn in.").options(&["Off", "Light", "Strong"]).values(&["off", "light", "strong"])));
-    rows.push(c.choice(Spec::new("other.oledCareMode").tab(2).icon("shield-check").label("Care Picture Settings").names(names::OLED_CARE).help("A picture set for the eyes or for the room: comfort, theater or kids. It replaces the energy saving step.")));
-    let mut pixel = Row::toggle("pixelcleaning").tab(2).icon("sparkles").label("Clean pixels when the TV is turned off").help("The panel runs a cleaning the next time the TV is turned off, and the TV stays off for about an hour.").on(c.lg.is("picture.scheduledPixelCleaning", "on"));
-    pixel.detail = c.unavailable("picture.scheduledPixelCleaning", "");
-    pixel.enabled = c.lg.usable("picture.scheduledPixelCleaning");
+    rows.push(Row::head("Always on", PANEL));
+    rows.push(kept_on("picture.screenShift", "scan-eye", "Shift the picture slightly", "Moves the picture a pixel now and then so the panel wears evenly. LumaTV keeps it on.", !c.lg.is("picture.screenShift", "off")));
+    rows.push(kept_on("picture.logoLuminanceAdjust", "contrast", "Dim logos and subtitles", "Lowers the brightness of static logos and subtitles so they do not burn in. LumaTV keeps it on.", !c.lg.is("picture.logoLuminanceAdjust", "off")));
+    let mut pixel = kept_on("pixelcleaning", "sparkles", "Clean pixels when the TV is turned off", "The panel runs a cleaning the next time the TV is turned off, and the TV stays off for about an hour. LumaTV keeps it on.", !c.lg.is("picture.scheduledPixelCleaning", "off"));
     pixel.visible = c.lg.shown("picture.scheduledPixelCleaning");
-    rows.push(pixel.act(|a| match a {
-        Arg::Toggle(false) => vec![Op::Lg { ds: "picture.scheduledPixelCleaning".into(), value: json!("off"), app: None }],
-        Arg::Toggle(true) => vec![Op::Lg { ds: "picture.scheduledPixelCleaning".into(), value: json!("on"), app: None }, toast("Pixel cleaning runs when the TV is turned off, and takes about an hour")],
-        _ => Vec::new(),
-    }));
-    rows.push(c.toggle(Spec::new("other.oledCareRecommendation").tab(2).icon("lightbulb").label("Suggest picture care settings").help("Suggests a picture setting for eye strain or the room, from how the TV is watched.").lg_shown()));
-    rows.push(Row::head("LumaTV panel care", 2));
+    rows.push(pixel);
+    let refresh = panel_refresh(c);
+    let mut pr = Row::info("panelrefresh").tab(PANEL).icon("history").label("Panel refresh").help("LG refreshes the panel by itself, about 10 minutes after the TV is turned off, each time the panel has run a few hours. Turning the TV on in that time cuts it short.").value(&refresh);
+    pr.chevron = false;
+    pr.visible = !refresh.is_empty();
+    rows.push(pr);
+    rows.push(Row::head("Picture", PANEL));
+    rows.push(c.choice(Spec::new("other.oledCareMode").tab(PANEL).icon("shield-check").label("Care Picture Settings").names(names::OLED_CARE).help("A picture set for the eyes or for the room: comfort, theater or kids. It replaces the energy saving step.")));
+    rows.push(c.toggle(Spec::new("other.oledCareRecommendation").tab(PANEL).icon("lightbulb").label("Suggest picture care settings").help("Suggests a picture setting for eye strain or the room, from how the TV is watched.").lg_shown()));
+    rows.push(Row::head("LumaTV panel care", PANEL));
     rows.push(care(c, "enabled", "shield-check", "Protect LumaTV screens", "Moves LumaTV's own screens a pixel now and then and dims Home when it sits idle."));
     rows.push(dim_after(c));
     rows.push(care(c, "appDim", "sun-medium", "Dim still apps", "Dims an app a little when its picture has not changed for a few minutes. Video and any key bring it back."));
@@ -188,44 +203,50 @@ fn rows(c: &Ctx) -> Vec<Row> {
     rows.push(care(c, "boxDim", "sun-dim", "Dim bright still areas", "Dims only the bright parts of a picture that stays still, such as menu boxes. Video is never touched."));
     rows.push(care(c, "panelDim", "sun", "Dim with the panel", "The screensaver and an idle Home dim the panel's own light instead of drawing darker. Any key puts it back."));
     rows.push(care(c, "refreshGuard", "rotate-ccw", "Protect panel refresh", "Keeps LG's panel refresh from being cut short when the TV is turned on just after it turns off."));
-    let refresh = panel_refresh(c);
-    let mut pr = Row::info("panelrefresh").tab(2).icon("history").label("Panel refresh").help("LG refreshes the panel by itself, about 10 minutes after the TV is turned off, each time the panel has run a few hours. Turning the TV on in that time cuts it short.").value(&refresh);
-    pr.chevron = false;
-    pr.visible = !refresh.is_empty();
-    rows.push(pr);
+
+    // ---- Language & time
+    rows.push(Row::head("Time", LANGUAGE));
+    let now = calendar::local((c.now / 1000) as i64);
+    rows.push(Row::link("clock").tab(LANGUAGE).icon("clock").label("Time & Date").value(&calendar::clock_text(now.hour, now.minute)).does(go("clock")));
+    rows.extend(language::rows_in(c, LANGUAGE));
 
     // ---- Accessibility
-    rows.push(Row::head("Vision", 3));
+    rows.push(Row::head("Vision", ACCESS));
     let guide = c.lg.opt_text("option.audioGuidance").map(|v| names::name_or(names::ONOFF, &v, "")).unwrap_or_default();
-    rows.push(Row::link("audioguide").tab(3).icon("audio-lines").label("Audio Guidance").enabled(c.lg.has("option.audioGuidance")).value(&guide).does(go("audioguide")));
-    rows.push(c.display("highContrast", Spec::new("").tab(3).icon("contrast").label("Text with High Contrast").help("Shows the menus' text in a stronger colour.")));
-    rows.push(c.display("focusEmphasis", Spec::new("").tab(3).icon("scan-eye").label("Focus with High Contrast").help("Marks the selected item more strongly.")));
-    rows.push(c.display("blackAndWhite", Spec::new("").tab(3).icon("moon").label("Grayscale").help("Turns every screen black and white.")));
-    rows.push(c.display("colorInversion", Spec::new("").tab(3).icon("blend").label("Invert Colors").help("Inverts the colour of every screen.")));
-    rows.push(c.display("screenMagnification", Spec::new("").tab(3).icon("search").label("Screen Zoom").help("Zooms the whole screen.")));
-    rows.push(Row::head("Hearing", 3));
+    rows.push(Row::link("audioguide").tab(ACCESS).icon("audio-lines").label("Audio Guidance").enabled(c.lg.has("option.audioGuidance")).value(&guide).does(go("audioguide")));
+    rows.push(c.display("highContrast", Spec::new("").tab(ACCESS).icon("contrast").label("Text with High Contrast").help("Shows the menus' text in a stronger colour.")));
+    rows.push(c.display("focusEmphasis", Spec::new("").tab(ACCESS).icon("scan-eye").label("Focus with High Contrast").help("Marks the selected item more strongly.")));
+    rows.push(c.display("blackAndWhite", Spec::new("").tab(ACCESS).icon("moon").label("Grayscale").help("Turns every screen black and white.")));
+    rows.push(c.display("colorInversion", Spec::new("").tab(ACCESS).icon("blend").label("Invert Colors").help("Inverts the colour of every screen.")));
+    rows.push(c.display("screenMagnification", Spec::new("").tab(ACCESS).icon("search").label("Screen Zoom").help("Zooms the whole screen.")));
+    rows.push(Row::head("Hearing", ACCESS));
     let cc = c.lg.opt_text("caption.captionEnable").map(|v| names::name_or(names::ONOFF, &v, "")).unwrap_or_default();
-    rows.push(Row::link("captions").tab(3).icon("type").label("Closed Caption").enabled(c.lg.has("caption.captionEnable")).value(&cc).does(go("captions")));
-    rows.push(c.toggle(Spec::new("sound.audioDescription").tab(3).icon("audio-lines").label("Audio Description").lg_shown()));
-    rows.push(Row::link("audiooptions").tab(3).icon("headphones").label("Audio options").does(go("audiooptions")));
-    let mut emergency = Row::link("emergency").tab(3).icon("octagon-alert").label("Emergency Information").help("The emergency alert of NEXTGEN TV, and the language it is spoken in.").does(go("emergency"));
+    rows.push(Row::link("captions").tab(ACCESS).icon("type").label("Closed Caption").enabled(c.lg.has("caption.captionEnable")).value(&cc).does(go("captions")));
+    rows.push(c.toggle(Spec::new("sound.audioDescription").tab(ACCESS).icon("audio-lines").label("Audio Description").lg_shown()));
+    rows.push(Row::link("audiooptions").tab(ACCESS).icon("headphones").label("Audio options").does(go("audiooptions")));
+    let mut emergency = Row::link("emergency").tab(ACCESS).icon("octagon-alert").label("Emergency Information").help("The emergency alert of NEXTGEN TV, and the language it is spoken in.").does(go("emergency"));
     emergency.visible = atsc3(c) && (c.lg.shown("option.emergencyInformationAtsc30") || c.lg.shown("option.emergencyInformationLanguageAtsc30"));
     rows.push(emergency);
 
-    // ---- About
+    // ---- About & updates
     let name = if c.lg.has("network.deviceName") { c.lg.opt_text("network.deviceName").unwrap_or_default() } else { "This TV".into() };
-    let mut tv = Row::info("tvname").tab(4).icon("tv").label(&name).help("The name on the network and in Home Assistant.");
+    let mut tv = Row::info("tvname").tab(ABOUT).icon("tv").label(&name).help("The name on the network and in Home Assistant.");
     tv.chevron = false;
     rows.push(tv);
-    let mut helper = Row::info("helper").tab(4).icon("sparkles").label("LumaTV").value(if c.topics.helper_up { "Helper running" } else { "Helper stopped" });
+    let mut helper = Row::info("helper").tab(ABOUT).icon("sparkles").label("LumaTV").value(if c.topics.helper_up { "Helper running" } else { "Helper stopped" });
     helper.chevron = false;
     rows.push(helper);
-    rows.push(Row::link("about").tab(4).icon("tv").label("About this TV").help("Model, serial number, platform and software version.").does(go("about")));
-    rows.push(Row::link("logging").tab(4).icon("server").label("Logging").help("Send TV logs to a server.").does(go("logging")));
-    rows.push(Row::link("beszel").tab(4).icon("gauge").label("Beszel").help("Let a Beszel hub watch this TV.").value(&super::beszel::summary(c)).does(go("beszel")));
-    rows.push(Row::link("ssgw").tab(4).icon("router").label("Home Assistant gateway").help("Serve Home Assistant's LG integration with LumaTV's gateway.").value(&super::ssgw::summary(c)).does(go("ssgw")));
-    rows.push(Row::link("gaming").tab(4).icon("gamepad-2").label("Gaming").help("Let the gaming apps use the TV's game controls and Game stats.").value(&super::gaming::summary(c)).does(go("gaming")));
-    rows.push(Row::link("support").tab(4).icon("circle-help").label("Support").help("TV information, software update, privacy, self-diagnosis and reset.").does(go("support")));
+    rows.extend(support::about_rows(c, ABOUT));
+
+    // ---- Tools & reset
+    rows.push(Row::head("Tools", TOOLS));
+    rows.push(Row::link("capture").tab(TOOLS).icon("camera").label("Screenshots & recording").does(go("capture")));
+    rows.extend(support::tool_rows(c, TOOLS));
+    // owner only, and hidden rather than locked from everyone else
+    if c.who().can_admin {
+        rows.push(Row::head("Developer", TOOLS));
+        rows.push(Row::link("logging").tab(TOOLS).icon("server").label("Logging").help("Send TV logs to a server.").does(go("logging")));
+    }
     rows
 }
 
@@ -241,7 +262,7 @@ fn panel_refresh(c: &Ctx) -> String {
 // ------------------------------------------------------------------------------------------------------------ Time & Date
 
 pub fn clock() -> Page {
-    Page::new("clock", "Time & Date", "clock").parent("system").back("System").hidden_from_search().reads(clock_reads).rows(clock_rows).summary(clock_summary)
+    Page::new("clock", "Time & Date", "clock").parent("system").hidden_from_search().reads(clock_reads).rows(clock_rows).summary(clock_summary)
 }
 
 fn clock_reads(_: &Ctx) -> Vec<Read> {
@@ -342,11 +363,11 @@ fn clock_rows(c: &Ctx) -> Vec<Row> {
 // ------------------------------------------------------------------------------------------------------------ the timers
 
 pub fn timer_on() -> Page {
-    Page::new("poweron", "Power On Timer", "power").parent("system").back("System").hidden_from_search().tabs(&["Time", "Days"]).reads(|_| timer_reads("on")).rows(|c| timer_rows(c, "on"))
+    Page::new("poweron", "Power On Timer", "power").parent("system").hidden_from_search().tabs(&["Time", "Days"]).reads(|_| timer_reads("on")).rows(|c| timer_rows(c, "on"))
 }
 
 pub fn timer_off() -> Page {
-    Page::new("poweroff", "Power Off Timer", "power").parent("system").back("System").hidden_from_search().tabs(&["Time", "Days"]).reads(|_| timer_reads("off")).rows(|c| timer_rows(c, "off"))
+    Page::new("poweroff", "Power Off Timer", "power").parent("system").hidden_from_search().tabs(&["Time", "Days"]).reads(|_| timer_reads("off")).rows(|c| timer_rows(c, "off"))
 }
 
 fn timer_reads(which: &'static str) -> Vec<Read> {
@@ -407,7 +428,7 @@ mod tests {
             &[
                 ("time", json!({"settings": {"noOperationAutoOff": "off", "onTimerEnable": "on", "onTimerHour": 18, "onTimerMinute": 5, "offTimerEnable": "off", "autoOff15Min": "on", "autoOff2HourOnTimer": "off", "automaticStandBy": "4", "onTimerWeekday": 5, "onTimerSource": "hdmi2", "onTimerVolume": 20}})),
                 ("option", json!({"settings": {"quickStartMode": "on", "audioGuidance": "off", "screenOff": "off", "highContrast": "off", "focusEmphasis": "off", "screenMagnification": "off", "adjustments": {"blackAndWhite": "on", "colorInversion": "off"}}})),
-                ("picture", json!({"settings": {"screenShift": "on", "logoLuminanceAdjust": "light", "scheduledPixelCleaning": "off"}})),
+                ("picture", json!({"settings": {"screenShift": "on", "logoLuminanceAdjust": "light", "scheduledPixelCleaning": "on"}})),
                 ("other", json!({"settings": {"oledCareMode": "off", "oledCareRecommendation": "on"}})),
                 ("caption", json!({"settings": {"captionEnable": "on"}})),
                 ("sound", json!({"settings": {"audioDescription": "off"}})),
@@ -426,15 +447,38 @@ mod tests {
     }
 
     #[test]
-    fn the_general_tab_reads_the_tvs_language_and_opens_its_children() {
+    fn power_and_speed_wears_plain_names_with_lgs_in_the_help_and_nothing_hands_over_to_lg() {
         let w = world();
         let r = rows(&w.ctx());
-        assert_eq!(by_id(&r, "language").value, "English (US)");
-        assert!(by_id(&r, "language").enabled);
-        assert!(matches!(&(by_id(&r, "language").act.as_ref().unwrap())(Arg::Press)[..], [Op::Open { page, .. }] if page == "language"));
-        assert_eq!(by_id(&r, "lg").label, "Open LG settings");
-        assert!(matches!(&(by_id(&r, "lg").act.as_ref().unwrap())(Arg::Press)[..], [Op::Launch { app, .. }] if app == "com.palm.app.settings"));
-        assert_eq!(by_id(&r, "time.noOperationAutoOff").index, Some(0));
+        let row = by_id(&r, "time.noOperationAutoOff");
+        assert_eq!((row.label.as_str(), row.tab, row.index), ("Turn off when nothing is pressed", 0, Some(0)));
+        assert!(row.help.contains("LG calls this \u{201c}No Operation Auto Off\u{201d}"));
+        assert_eq!(by_id(&r, "option.quickStartMode").label, "Fast start");
+        for gone in ["lg", "safety", "support", "about", "language", "beszel", "ssgw", "gaming"] {
+            assert!(r.iter().all(|x| x.id != gone), "{gone} is not a row of System");
+        }
+        assert!(by_id(&r, "poweron").tab == 0 && by_id(&r, "prewarm").tab == 0 && by_id(&r, "clock").tab == 2);
+    }
+
+    #[test]
+    fn language_and_location_is_groups_of_one_tab_with_the_clock_first() {
+        let w = world();
+        let r = rows(&w.ctx());
+        let tab: Vec<&str> = r.iter().filter(|x| x.tab == 2 && x.id.starts_with("head:")).map(|x| x.id.as_str()).collect();
+        assert_eq!(tab, ["head:Time", "head:Language", "head:Location"], "Keyboards waits for the TV's list");
+        assert!(r.iter().position(|x| x.id == "clock") < r.iter().position(|x| x.id == "head:Language"));
+        assert!(r.iter().any(|x| x.tab == 2 && x.id == "country" && x.kind == crate::settings::row::Kind::Value));
+    }
+
+    #[test]
+    fn the_tabs_read_one_call_per_lg_category() {
+        let w = world();
+        let reads = reads(&w.ctx());
+        let option: Vec<&Vec<&str>> = reads.iter().filter_map(|r| if let Read::Lg { category: "option", keys, app: None } = r { Some(keys) } else { None }).collect();
+        assert_eq!(option.len(), 1);
+        for key in ["quickStartMode", "country", "vsn"] {
+            assert!(option[0].contains(&key), "{key}");
+        }
     }
 
     #[test]
@@ -464,11 +508,11 @@ mod tests {
     }
 
     #[test]
-    fn oled_care_has_lgs_own_rows_then_lumatvs_under_a_head_each_writing_one_key_of_the_theme() {
+    fn panel_care_has_the_always_on_state_then_lumatvs_under_a_head_each_writing_one_key_of_the_theme() {
         let mut w = world();
         let r = rows(&w.ctx());
-        let tab2: Vec<&str> = r.iter().filter(|x| x.tab == 2).map(|x| x.id.as_str()).collect();
-        assert_eq!(tab2, vec!["panelhours", "picture.screenShift", "picture.logoLuminanceAdjust", "other.oledCareMode", "pixelcleaning", "other.oledCareRecommendation", "head:LumaTV panel care", "care:enabled", "care:dimAfterMin", "care:appDim", "care:appShift", "care:boxDim", "care:panelDim", "care:refreshGuard", "panelrefresh"]);
+        let tab1: Vec<&str> = r.iter().filter(|x| x.tab == 1).map(|x| x.id.as_str()).collect();
+        assert_eq!(tab1, vec!["panelhours", "head:Always on", "picture.screenShift", "picture.logoLuminanceAdjust", "pixelcleaning", "panelrefresh", "head:Picture", "other.oledCareMode", "other.oledCareRecommendation", "head:LumaTV panel care", "care:enabled", "care:dimAfterMin", "care:appDim", "care:appShift", "care:boxDim", "care:panelDim", "care:refreshGuard"]);
         assert!(by_id(&r, "care:enabled").on && !by_id(&r, "care:appDim").on && !by_id(&r, "care:appShift").on, "an absent key is off");
         assert!(by_id(&r, "care:panelDim").on, "but the panel dim is on while the theme says nothing: the compositor's own default");
         let ops = (by_id(&r, "care:panelDim").act.as_ref().unwrap())(Arg::Toggle(false));
@@ -494,8 +538,8 @@ mod tests {
         let ops = (dim.act.as_ref().unwrap())(Arg::Press);
         let [Op::Pick(spec)] = &ops[..] else { panic!("{ops:?}") };
         assert!(matches!(&(spec.write)("10")[..], [Op::Patch(p)] if p == &json!({"oledcare": {"dimAfterMin": 10}})));
-        // LG's auto power off is Time & power's, on LG's keys; the idle timers write the theme only
-        assert_eq!((by_id(&r, "time.automaticStandBy").tab, by_id(&r, "time.noOperationAutoOff").tab), (1, 0));
+        // LG's auto power off is Power & speed's, on LG's keys; the idle timers write the theme only
+        assert_eq!((by_id(&r, "time.automaticStandBy").tab, by_id(&r, "care:dimAfterMin").tab), (0, 1));
         w.theme = json!({"oledcare": {"enabled": true, "dimAfterMin": 10}, "screensaver": {"afterMin": 5}});
         assert_eq!(by_id(&rows(&w.ctx()), "care:dimAfterMin").detail, "The screensaver comes first, after 5 minutes");
         for saver in [json!({"afterMin": 0}), json!({"afterMin": 5, "style": "off"})] {
@@ -511,14 +555,16 @@ mod tests {
     }
 
     #[test]
-    fn pixel_cleaning_flips_in_place_and_says_what_it_will_do() {
-        let w = world();
+    fn the_panel_protections_are_state_only_so_nothing_here_can_switch_them_off() {
+        let mut w = world();
         let r = rows(&w.ctx());
-        let pixel = by_id(&r, "pixelcleaning");
-        let on = (pixel.act.as_ref().unwrap())(Arg::Toggle(true));
-        assert!(matches!(&on[..], [Op::Lg { value, .. }, Op::Act { .. }] if value == "on"), "{on:?}");
-        assert_eq!(pixel.label, "Clean pixels when the TV is turned off");
-        assert!(matches!(&(pixel.act.as_ref().unwrap())(Arg::Toggle(false))[..], [Op::Lg { value, .. }] if value == "off"));
+        for id in ["picture.screenShift", "picture.logoLuminanceAdjust", "pixelcleaning"] {
+            let row = by_id(&r, id);
+            assert!(row.kind == crate::settings::row::Kind::Value && !row.chevron && row.act.is_none() && row.tab == 1, "{id}");
+        }
+        assert_eq!(by_id(&r, "pixelcleaning").value, "On, kept on");
+        w.lg.learn("picture", &json!({"settings": {"screenShift": "off"}}));
+        assert_eq!(by_id(&rows(&w.ctx()), "picture.screenShift").value, "Off", "the state is LG's, as it is");
     }
 
     #[test]
@@ -537,14 +583,26 @@ mod tests {
     }
 
     #[test]
-    fn the_about_tab_names_the_tv_and_the_helper() {
+    fn the_about_tab_names_the_tv_and_the_helper_and_holds_the_information_and_the_update_state() {
         let mut w = world();
         let r = rows(&w.ctx());
         assert_eq!(by_id(&r, "tvname").label, "Living room");
         assert_eq!(by_id(&r, "helper").value, "Helper stopped");
         w.topics.helper_up = true;
         assert_eq!(by_id(&rows(&w.ctx()), "helper").value, "Helper running");
-        assert!(matches!(&(by_id(&r, "support").act.as_ref().unwrap())(Arg::Press)[..], [Op::Open { page, .. }] if page == "support"));
+        assert!(["i:Model", "updatestate", "blockupdates", "openapps"].iter().all(|id| by_id(&r, id).tab == 4));
+    }
+
+    #[test]
+    fn tools_and_reset_has_logging_for_the_owner_only_and_no_factory_reset() {
+        let mut w = world();
+        let r = rows(&w.ctx());
+        assert!(["capture", "memory", "avreset", "logging"].iter().all(|id| by_id(&r, id).tab == 5));
+        assert!(r.iter().all(|x| x.id != "resetall" && x.id != "screentest" && x.id != "soundtest"));
+        w.topics.set_helper("profiles", json!({"active": "isabel", "owner": "nitin", "canAdmin": false, "profiles": [{"id": "nitin", "name": "Nitin", "owner": true}, {"id": "isabel", "name": "Isabel"}]}));
+        let r = rows(&w.ctx());
+        assert!(r.iter().all(|x| x.id != "logging" && x.id != "head:Developer"), "hidden, not locked, for everyone else");
+        assert!(r.iter().any(|x| x.id == "avreset"));
     }
 
     #[test]

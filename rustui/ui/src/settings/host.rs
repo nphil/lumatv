@@ -270,17 +270,17 @@ mod tests {
                 let (h, mut kit) = testkit::kit_in(mode, scale);
                 let mut engine = Engine::new(&kit).unwrap();
                 for (page, tab, label) in [
-                    ("about", 0, "about:serial label"),
+                    ("system", 4, "i:Model Code label"),
                     ("remote", 1, "gearhold label"),
                     ("privacy", 1, "privacy:remoteservice label"),
-                    ("support", 4, "avreset label"),
+                    ("system", 5, "avreset label"),
                     ("inputs", 1, "general.noSignalScreenSaver label"),
                     ("channels", 0, "autotuning label"),
                     ("look", 3, "other.lgLogoDisplay label"),
                 ] {
                     let mut host = SettingsHost::new(1000, &lumatv_tokens::Tokens::shipped().json().clone(), &json!({}));
                     host.model.docs.set("privacy", privacy.clone());
-                    host.model.docs.set("factory", json!({"returnValue": true, "modelName": "WEBOS22.SKJY", "serialNumber": "403RMDV12345"}));
+                    host.model.docs.set("device", json!({"returnValue": true, "product_id": "WEBOS22.SKJY", "serial_number": "403RMDV12345"}));
                     host.model.docs.set("os", json!({"returnValue": true, "core_os_release": "9.1.0-12345"}));
                     host.model.docs.set("firmware", json!({"returnValue": true, "configs": {"tv.nyx.firmwareVersion": "04.30.25"}}));
                     host.open(Some(page), 1000);

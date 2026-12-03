@@ -8,16 +8,32 @@
 //! the country by itself; the zip code is `option.zipcode`. Changing the menu language reloads LG's menus, so it asks first.
 
 use crate::settings::ctx::{Ctx, ask, toast};
-use crate::settings::page::{Page, Read};
+use crate::settings::page::Read;
 use crate::settings::row::{Arg, ChoiceSpec, Op, Pick, Row, settings};
 use serde_json::{Value, json};
 use std::rc::Rc;
 
-pub fn page() -> Page {
-    Page::new("language", "Language & location", "languages").parent("system").back("System").hidden_from_search().tabs(&["Language", "Keyboards", "Location"]).reads(reads).rows(rows).answered(answered)
+/// The groups the page's rows fall in, by the tab each was written for.
+const GROUPS: [&str; 3] = ["Language", "Keyboards", "Location"];
+
+/// The rows as groups of one tab of System: a head for each of what were the page's tabs.
+pub fn rows_in(c: &Ctx, tab: usize) -> Vec<Row> {
+    let mut all = rows(c);
+    all.sort_by_key(|r| r.tab);
+    let mut out = Vec::with_capacity(all.len() + GROUPS.len());
+    let mut group = usize::MAX;
+    for mut r in all {
+        if r.tab != group {
+            group = r.tab;
+            out.push(Row::head(GROUPS[group], tab));
+        }
+        r.tab = tab;
+        out.push(r);
+    }
+    out
 }
 
-fn reads(_: &Ctx) -> Vec<Read> {
+pub fn reads() -> Vec<Read> {
     vec![
         Read::lg("", &["localeInfo"]),
         Read::lg("option", &["country", "autoSmartServiceCountry", "zipcode"]),
@@ -181,7 +197,7 @@ fn rows(c: &Ctx) -> Vec<Row> {
     }
     // the location
     let country = c.lg.opt_text("option.country").unwrap_or_default();
-    let mut bc = Row::info("country").tab(2).icon("globe").label("Broadcast Country").help("Changing it resets the TV and erases its channels. That is done in LG's settings.").value(&crate::settings::names::name_or(&COUNTRIES, &country, &country));
+    let mut bc = Row::info("country").tab(2).icon("globe").label("Broadcast Country").help("Changing it resets the TV and erases its channels, so it is shown here and not changed.").value(&crate::settings::names::name_or(&COUNTRIES, &country, &country));
     bc.chevron = false;
     bc.visible = c.lg.has("option.country");
     out.push(bc);
@@ -223,7 +239,7 @@ fn rows(c: &Ctx) -> Vec<Row> {
 }
 
 /// LG sets the services country first and turns it back off when the TV's service does not find a country.
-fn answered(_: &Ctx, name: &str, doc: &Value) -> Vec<Op> {
+pub fn answered(_: &Ctx, name: &str, doc: &Value) -> Vec<Op> {
     if name != "country" {
         return Vec::new();
     }

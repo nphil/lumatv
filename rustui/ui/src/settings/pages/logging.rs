@@ -10,7 +10,7 @@ use std::rc::Rc;
 const PATH: &str = "/v1/settings/base.logging";
 
 pub fn page() -> Page {
-    Page::new("logging", "Logging", "server").parent("system").back("System").reads(reads).opened(opened).answered(answered).rows(rows)
+    Page::new("logging", "Logging", "server").parent("system").reads(reads).opened(opened).answered(answered).rows(rows)
 }
 
 fn reads(_: &Ctx) -> Vec<Read> {
