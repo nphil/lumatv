@@ -7,7 +7,7 @@
 use super::apps::Apps;
 use super::dashboard;
 use super::dock::{APPS_TILE, Dock};
-use super::editor::{Editor, EditorOut, Target};
+use super::editor::{Editor, EditorOut, Popup, Target};
 use super::grid::{self, Entry, Rect};
 use super::picker::{Picker, PickerOut};
 use super::radar_zoom::{KEY_STEP, WHEEL_STEP};
@@ -101,6 +101,8 @@ pub const ACT_TAG: u64 = 3_300_000;
 pub const KEPT_PROFILE_TAG: u64 = 322;
 /// The write of Quick Access's choice (`remote.quickAccess`).
 pub const ACCESS_TAG: u64 = 313;
+/// The write of the top bar's choices made in the editor's pop-up (`layout.statusBar`).
+pub const EDIT_THEME_TAG: u64 = 315;
 const DASHBOARD_TAG_START: u64 = 0x4442_0000;
 
 const POLL_MS: u64 = 2000;
@@ -290,6 +292,8 @@ pub struct Home {
     pub apps: Apps,
     pub search: Search,
     pub editor: Option<Editor>,
+    /// The pop-up the editor has open (an element's menu, "+", Add widget, New dashboard) and where its cursor is.
+    edit_menu: Option<super::edit_menus::Menu>,
     dashboard_open: Option<dashboard::Open>,
     dashboard_edit: Option<dashboard::Edit>,
     dashboard_tag: u64,
@@ -456,6 +460,7 @@ impl Home {
             apps: Apps::default(),
             search: Search::default(),
             editor: None,
+            edit_menu: None,
             dashboard_open: None,
             dashboard_edit: None,
             dashboard_tag: DASHBOARD_TAG_START,
@@ -3104,6 +3109,7 @@ impl Home {
 
     fn edit_end(&mut self, out: &mut Vec<Effect>) {
         let Some(ed) = self.editor.take() else { return };
+        self.edit_menu = None;
         self.dashboard_edit = None;
         self.close_layer();
         self.apply_layout(ed.kept().clone());
@@ -3125,9 +3131,154 @@ impl Home {
     }
 
     fn edit_key(&mut self, name: &str, dir: Option<Dir>, out: &mut Vec<Effect>) {
+        if self.edit_menu.is_some() {
+            self.edit_menu_key(name, out);
+            return;
+        }
         let Some(ed) = &mut self.editor else { return };
         let outs = ed.key(name, dir, self.now);
         self.edit_outs(outs, out);
+        self.sync_edit_menu();
+    }
+
+    // ---- the editor's pop-ups ([`super::edit_menus`])
+    /// What the menus need to know of Home and of the element the editor has chosen.
+    fn edit_facts(&self) -> Option<super::edit_menus::Facts> {
+        let ed = self.editor.as_ref()?;
+        let target = ed.target().clone();
+        let widget = match &target {
+            Target::Widget(id) => grid::widgets(&ed.work).iter().find(|w| w.get("id").and_then(Value::as_str) == Some(id)),
+            Target::StatusBar => None,
+        };
+        let kind = widget.and_then(|w| w.get("type").and_then(Value::as_str)).unwrap_or("").to_owned();
+        let title = widget.and_then(|w| w.get("title").and_then(Value::as_str)).unwrap_or("").to_owned();
+        let style = widget.and_then(|w| w.pointer("/settings/style")).or_else(|| self.theme.pointer("/clock/style")).and_then(Value::as_str);
+        Some(super::edit_menus::Facts {
+            target,
+            kind,
+            title,
+            clock: usize::from(style != Some("analog")),
+            date: self.date_place(),
+            profile_left: self.theme.pointer("/layout/statusBar/profile").and_then(Value::as_str) == Some("left"),
+            dirty: ed.dirty(),
+            next_name: "Dashboard".into(),
+        })
+    }
+
+    /// The menu follows the editor's pop-up: made when one opens (or changes to another), gone when it closes.
+    fn sync_edit_menu(&mut self) {
+        let want = self.editor.as_ref().and_then(Editor::popup);
+        match (want, self.edit_menu.as_ref().map(|m| m.which)) {
+            (Some(w), have) if have != Some(w) => {
+                self.edit_menu = self.edit_facts().map(|f| super::edit_menus::Menu::new(w, &f));
+            }
+            (None, Some(_)) => self.edit_menu = None,
+            _ => {}
+        }
+    }
+
+    /// The open pop-up's spec and its cursor.
+    pub fn edit_menu_view(&self) -> Option<(super::popup::Spec, &super::popup::State)> {
+        let m = self.edit_menu.as_ref()?;
+        Some((m.spec(&self.edit_facts()?), &m.state))
+    }
+
+    /// The tile the Add widget grid has its cursor on, while that sheet is open.
+    pub fn edit_add_tile(&self) -> Option<usize> {
+        self.edit_menu.as_ref().filter(|m| m.which == Popup::Add).map(|m| m.tile)
+    }
+
+    fn edit_menu_key(&mut self, name: &str, out: &mut Vec<Effect>) {
+        let Some(f) = self.edit_facts() else { return };
+        let Some(act) = self.edit_menu.as_mut().map(|m| m.key(&f, name)) else { return };
+        self.edit_act(act, out);
+    }
+
+    fn edit_menu_pressed(&mut self, x: f32, y: f32, out: &mut Vec<Effect>) {
+        let Some((f, spec)) = self.edit_facts().zip(self.edit_menu_view().map(|v| v.0)) else { return };
+        let lay = super::popup::layout(&self.onhome_metrics, &spec, self.edit_menu.as_ref().map_or(0, |m| m.state.top));
+        let Some(act) = self.edit_menu.as_mut().map(|m| m.press(&f, &lay, x, y)) else { return };
+        self.edit_act(act, out);
+    }
+
+    fn edit_menu_moved(&mut self, x: f32, y: f32, out: &mut Vec<Effect>) {
+        let Some((f, spec)) = self.edit_facts().zip(self.edit_menu_view().map(|v| v.0)) else { return };
+        let lay = super::popup::layout(&self.onhome_metrics, &spec, self.edit_menu.as_ref().map_or(0, |m| m.state.top));
+        if self.edit_menu.as_mut().is_some_and(|m| m.hover(&f, &lay, x, y)) {
+            self.redraw(out);
+        }
+    }
+
+    /// What a pop-up asked for: the editor's step, a theme change of the top bar, or another layer.
+    fn edit_act(&mut self, act: super::edit_menus::Act, out: &mut Vec<Effect>) {
+        use super::edit_menus::Act;
+        let now = self.now;
+        let Some(ed) = self.editor.as_mut() else { return };
+        ed.poke(now);
+        let outs = match act {
+            Act::None => Vec::new(),
+            Act::Close => {
+                ed.close_popup();
+                Vec::new()
+            }
+            Act::Move => {
+                ed.begin_move();
+                Vec::new()
+            }
+            Act::Resize => {
+                ed.begin_resize();
+                Vec::new()
+            }
+            Act::Remove => ed.remove(now),
+            Act::Undo => ed.undo_changes(),
+            Act::Add(kind) => ed.add(kind, now),
+            Act::OpenAdd => {
+                ed.open(Popup::Add);
+                Vec::new()
+            }
+            Act::OpenNewDashboard => {
+                ed.open(Popup::NewDashboard);
+                Vec::new()
+            }
+            Act::ClockStyle(style) => ed.set_option("style", json!(style), now),
+            Act::Apps | Act::Wallpaper => {
+                ed.close_popup();
+                Vec::new()
+            }
+            Act::Date(_) | Act::ProfileLeft(_) | Act::Dashboard(_) => Vec::new(),
+        };
+        match act {
+            Act::Apps => {
+                self.sync_edit_menu();
+                self.open_apps(out);
+            }
+            Act::Wallpaper => {
+                self.sync_edit_menu();
+                let item = self.status_index("settings").unwrap_or(0);
+                self.open_popover(item, out);
+            }
+            Act::Date(place) => self.bar_option(super::bar_date::Place::KEY, json!(place.key()), out),
+            Act::ProfileLeft(left) => self.bar_option("profile", json!(if left { "left" } else { "right" }), out),
+            // `Act::Dashboard` (the New dashboard sheet's name and Create) is the dashboards' (`home/dashboard.rs`): the list and the helper's copy
+            _ => {}
+        }
+        self.edit_outs(outs, out);
+        self.sync_edit_menu();
+        if let Some(spec) = self.edit_menu_view().map(|v| v.0)
+            && let Some(m) = self.edit_menu.as_mut()
+        {
+            m.state.reveal(&self.onhome_metrics, &spec);
+        }
+        self.redraw(out);
+    }
+
+    /// A key of the top bar's own choices (`layout.statusBar`, a profile's key): the theme shows it at once and the host writes it. The whole bar
+    /// object goes in the patch, as the host merges one level deep and would drop its other keys.
+    fn bar_option(&mut self, key: &str, value: Value, out: &mut Vec<Effect>) {
+        let mut bar = self.theme.pointer("/layout/statusBar").cloned().unwrap_or_else(|| json!({}));
+        bar[key] = value;
+        self.theme["layout"]["statusBar"] = bar.clone();
+        out.push(Effect::Theme { tag: EDIT_THEME_TAG, patch: json!({"layout": {"statusBar": bar}}) });
     }
 
     fn apps_key(&mut self, name: &str, dir: Option<Dir>, out: &mut Vec<Effect>) {
@@ -3616,8 +3767,13 @@ impl Home {
         self.pointer_down = pressed;
         if pressed && !was {
             // a click: focuses what is under it and acts on it, as OK would
+            if self.edit_menu.is_some() {
+                self.edit_menu_pressed(x, y, out);
+                return;
+            }
             if let Some(ed) = &mut self.editor {
                 let outs = ed.press_at(x, y, self.now);
+                self.sync_edit_menu();
                 self.edit_outs(outs, out);
                 self.redraw(out);
                 return;
@@ -3764,6 +3920,7 @@ impl Home {
             }
             if let Some(ed) = &mut self.editor {
                 let outs = ed.release(self.now);
+                self.sync_edit_menu();
                 self.edit_outs(outs, out);
                 self.redraw(out);
                 return;
@@ -3811,6 +3968,10 @@ impl Home {
                 self.smart_out(&wid, done, out);
             }
             self.redraw(out);
+            return;
+        }
+        if self.edit_menu.is_some() {
+            self.edit_menu_moved(x, y, out);
             return;
         }
         if let Some(ed) = &mut self.editor {

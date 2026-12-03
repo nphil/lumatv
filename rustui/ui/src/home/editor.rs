@@ -461,6 +461,27 @@ impl Editor {
         self.begin(State::Resizing)
     }
 
+    /// A key or a click in a pop-up counts as activity: the idle leave and the cue wait.
+    pub fn poke(&mut self, now: u64) {
+        self.touch(now);
+    }
+
+    /// A setting of the chosen widget (`settings.<key>`: the clock's style), kept at once. The pop-up stays open.
+    pub fn set_option(&mut self, key: &str, value: Value, now: u64) -> Vec<EditorOut> {
+        self.touch(now);
+        let mut outs = Vec::new();
+        let Target::Widget(id) = &self.target else { return outs };
+        let Some(i) = grid::index_of(&self.work, id) else { return outs };
+        if let Some(w) = self.work.get_mut("widgets").and_then(Value::as_array_mut).and_then(|a| a.get_mut(i)) {
+            w["settings"][key] = value;
+        }
+        if self.work != self.kept {
+            self.kept = self.work.clone();
+            outs.push(EditorOut::Keep(self.work.clone()));
+        }
+        outs
+    }
+
     /// Remove on the chosen widget; the dock stays. The chosen one becomes the next widget in reading order.
     pub fn remove(&mut self, now: u64) -> Vec<EditorOut> {
         let mut outs = Vec::new();

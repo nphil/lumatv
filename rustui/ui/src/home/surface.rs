@@ -382,6 +382,8 @@ pub struct HomeSurface {
     weather_view: Option<super::weather_view::WeatherSurface>,
     bar_date: Option<BarDate>,
     popup: Option<super::popup_surface::PopupSurface>,
+    /// The live pictures of the Add widget grid, over the pop-up's Preview row.
+    add_tiles: Option<super::edit_menus_surface::AddTiles>,
     veil: Option<ShapeLayer>,
     generation: u64,
     text_scale: f32,
@@ -436,6 +438,7 @@ impl HomeSurface {
             weather_view: None,
             bar_date: None,
             popup: None,
+            add_tiles: None,
             veil: None,
             generation: 0,
             text_scale: 0.0,
@@ -1533,6 +1536,7 @@ impl HomeSurface {
             Layer::OnHome => home.popup_view(),
             Layer::Menu => home.menu_view(),
             Layer::Dashboards => home.dash_view(),
+            Layer::Edit => home.edit_menu_view(),
             _ => None,
         };
         match sheet {
@@ -1547,6 +1551,18 @@ impl HomeSurface {
                 }
             }
             None => self.popup = None,
+        }
+        let area = self.popup.as_ref().and_then(|p| super::edit_menus::Menu::add_area(&p.layout)).filter(|_| home.edit_add_tile().is_some());
+        match (area, home.edit_add_tile()) {
+            (Some(area), Some(cursor)) => {
+                if self.add_tiles.as_ref().is_none_or(|t| !t.is_for(area)) {
+                    self.add_tiles = Some(super::edit_menus_surface::AddTiles::new(kit, area, Z_LAYERS + 40)?);
+                }
+                if let Some(t) = &mut self.add_tiles {
+                    t.update(kit, &super::edit_menus_surface::Live::of(home, now), cursor);
+                }
+            }
+            _ => self.add_tiles = None,
         }
         let popover_up = home.layer == Layer::Popover && home.popover_lay.is_some();
         if self.popover.as_ref().is_some_and(|p| !popover_up || !p.is_for(home)) {
