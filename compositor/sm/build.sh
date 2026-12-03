@@ -32,7 +32,8 @@ build arm-linux-gnueabi.2.28 "$out/arm"
 build x86_64-linux-gnu.2.36 "$out/host"
 # The scanner tests, host build, run now.
 zig cc -target x86_64-linux-gnu.2.36 -O1 -DLUMATV_SM_TEST -Wno-unused-function -pthread -o "$out/host/lumatv-sm-test" "$here/lumatv-sm.c" "$out/host/libluna-service2.so.3" "$out/host/libglib-2.0.so.0"
-"$out/host/lumatv-sm-test"
+# the stubs are found by soname only, so the loader needs their directory
+LD_LIBRARY_PATH="$out/host" "$out/host/lumatv-sm-test"
 # The set's binary: strip the stub paths from the record (only the sonames matter) and show what it needs.
 cp "$out/arm/lumatv-sm" "$out/lumatv-sm"
 echo "built $out/lumatv-sm:"
