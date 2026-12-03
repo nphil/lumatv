@@ -39,6 +39,8 @@ struct Slot {
     live: bool,
     top: f32,
     w: f32,
+    /// The height the row's words need: a list that fills its height (`tight`) makes every row as tall as the tallest need and more.
+    need: f32,
 }
 
 pub struct ListArt {
@@ -194,13 +196,11 @@ impl ListArt {
         // the slots follow the rows: a row that kept its place and its words keeps its layers
         let mut slots: Vec<Slot> = Vec::with_capacity(rows.len());
         let mut old: Vec<Option<Slot>> = std::mem::take(&mut self.slots).into_iter().map(Some).collect();
-        let mut tops = Vec::new();
-        let mut y = 0.0;
         for (i, r) in rows.iter().enumerate() {
             let sig = signature(r);
             let previous = old.get_mut(i).and_then(Option::take);
-            let (geom, art, live) = match previous {
-                Some(s) if s.id == r.id && s.sig == sig && s.w == w => (s.geom, s.art, s.live),
+            let (geom, art, live, need) = match previous {
+                Some(s) if s.id == r.id && s.sig == sig && s.w == w => (s.geom, s.art, s.live, s.need),
                 previous => {
                     if let Some(gone) = previous
                         && let Some(a) = &gone.art
@@ -208,41 +208,42 @@ impl ListArt {
                         a.release(engine, (gone.id == r.id).then_some(r));
                     }
                     {
-                        let mut g = measure_row_with(kit, r, w, self.value_reach.get(&r.id).copied().unwrap_or(0.0));
+                        let g = measure_row_with(kit, r, w, self.value_reach.get(&r.id).copied().unwrap_or(0.0));
                         if r.kind == Kind::Value && r.value_icon.is_empty() && g.value_w > 0.0 {
                             let e = self.value_reach.entry(r.id.clone()).or_insert(0.0);
                             *e = e.max(g.value_w);
                         }
-                        if self.tight {
-                            // the rail never scrolls: at a large text size its rows share the list's height rather than keep a row's floor
-                            g.h = (g.h - sz.s2).max(sz.row).min((self.size.1 / rows.len() as f32).floor());
-                        }
-                        (g, None, false)
+                        // a rail row keeps a little less air than a page row
+                        let need = if self.tight { (g.h - sz.s2).max(sz.row) } else { g.h };
+                        (g, None, false, need)
                     }
                 }
             };
-            tops.push(y);
-            y += geom.h;
-            slots.push(Slot { id: r.id.clone(), sig, geom, art, live, top: tops[i], w });
+            slots.push(Slot { id: r.id.clone(), sig, geom, art, live, top: 0.0, w, need });
         }
         for gone in old.into_iter().flatten() {
             if let Some(a) = &gone.art {
                 a.release(engine, None);
             }
         }
-        // a row that moved (a taller row above it) is made again where it is now
+        let col = if self.tight {
+            // the rail never scrolls: its rows fill the list's height
+            Column::fill(self.size.1, slots.iter().map(|s| s.need).fold(0.0, f32::max), slots.len(), sz.s2)
+        } else {
+            Column::of(&slots.iter().map(|s| s.geom.h).collect::<Vec<f32>>())
+        };
+        // a row that moved (a taller row above it) or that the filled rail made another height is made again where it is now
         for (i, s) in slots.iter_mut().enumerate() {
-            if s.art.as_ref().is_some_and(|a| (a.rect.y - tops[i]).abs() > 0.01) {
+            s.geom.h = col.heights[i];
+            if s.art.as_ref().is_some_and(|a| (a.rect.y - col.tops[i]).abs() > 0.01 || (a.rect.h - col.heights[i]).abs() > 0.01) {
                 if let Some(a) = &s.art {
                     a.release(engine, Some(&rows[i]));
                 }
                 s.art = None;
                 s.live = false;
             }
-            s.top = tops[i];
+            s.top = col.tops[i];
         }
-        let heights: Vec<f32> = slots.iter().map(|s| s.geom.h).collect();
-        let col = Column::of(&heights);
         let zone = if col.total > self.size.1 { sz.s6 } else { 0.0 };
         let layout_changed = (zone - self.zone).abs() > 0.01 || (col.total - self.col.total).abs() > 0.5;
         self.zone = zone;

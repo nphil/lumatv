@@ -290,6 +290,21 @@ impl Column {
         }
         Column { tops, heights: heights.to_vec(), total: y }
     }
+
+    /// Rows that fill `room` top to bottom, each as tall as the tallest needs (`need`) and taller: a third of the room left over goes to the
+    /// gaps above, between and below the rows (at most `most_gap` each) and the rest to the rows, so the margins are even. With nothing left
+    /// over (a large text size) the rows share the height and touch; the column never runs past `room`.
+    pub fn fill(room: f32, need: f32, n: usize, most_gap: f32) -> Self {
+        if n == 0 {
+            return Column::default();
+        }
+        let k = n as f32;
+        let gap = ((room - k * need).max(0.0) / 3.0 / (k + 1.0)).floor().min(most_gap);
+        let h = ((room - (k + 1.0) * gap) / k).floor();
+        // the pixels the whole-pixel rows leave are split above and below
+        let lead = gap + ((room - k * h - (k + 1.0) * gap) / 2.0).floor();
+        Column { tops: (0..n).map(|i| lead + i as f32 * (h + gap)).collect(), heights: vec![h; n], total: room }
+    }
 }
 
 /// The room a list keeps for its chevrons once its rows do not all fit.

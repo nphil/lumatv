@@ -1170,9 +1170,10 @@ mod tests {
         }
     }
 
-    /// The nine sections with a live line each fit the rail's list at 100% and 200% text: the rail never scrolls.
+    /// The nine sections with a live line each fill the rail's list at 100% and 200% text, top to bottom, as rows of one height with even
+    /// margins: the rail never scrolls.
     #[test]
-    fn the_nine_sections_fit_the_rail_without_scrolling() {
+    fn the_nine_sections_fill_the_rail_without_scrolling() {
         use crate::settings::pages::sections::SECTIONS;
         use crate::settings::view::RailRow;
         for scale in [1.0, 2.0] {
@@ -1194,6 +1195,15 @@ mod tests {
             for r in &screen.rail {
                 let row = crate::settings::row::Row::link(&r.id).icon(&r.icon).label(&r.title).chevron(false);
                 assert_eq!(layout::measure_row(&mut kit, &row, list.w).label.len(), 1, "{scale}x: {} is one line", r.title);
+            }
+            let frames: Vec<_> = (0..screen.rail.len()).map(|i| rail.frame_of(i).expect("a row")).collect();
+            let gap = frames[1].y - frames[0].bottom();
+            let (above, below) = (frames[0].y - list.y, list.bottom() - frames[frames.len() - 1].bottom());
+            assert!(frames.iter().all(|f| f.h == frames[0].h), "{scale}x: the rows are one height: {frames:?}");
+            assert!(frames.windows(2).all(|w| w[1].y - w[0].bottom() == gap), "{scale}x: the gaps are even: {frames:?}");
+            assert!((above - below).abs() <= 1.0 && above - gap < 5.0, "{scale}x: the rows run from {above} px under the list's top to {below} px over its bottom, {gap} px apart");
+            if scale == 1.0 {
+                assert!(gap > 0.0, "the rows stand apart at 100%");
             }
         }
     }
