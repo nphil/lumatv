@@ -205,8 +205,7 @@ struct ItemView {
     local: Frame,
     /// The key of the card in the structure's reflow.
     key_n: u32,
-    /// Everything of the card hangs under this, inside its holder: it dims as a whole while another card is lifted.
-    dimmer: Option<Group>,
+    /// The card is dimmed (another is lifted): the reflow fades its holder.
     dim: bool,
     cell: parts::Cell,
     drawn: Option<Drawn>,
@@ -288,6 +287,8 @@ pub struct Card {
     note: Option<NoteView>,
     /// Counts the structures made, to give each its own scroller region.
     epoch: u32,
+    /// What the scene refused when a lift was made (the surface logs it once).
+    refused: Option<String>,
 }
 
 /// What the card is told each time it is drawn.
@@ -320,7 +321,7 @@ fn top_of(plan: &Plan, off: usize) -> f32 {
 
 impl Card {
     pub fn new(_kit: &mut Kit, w: f32, h: f32, _z: i32, _entry: &Value) -> std::io::Result<Self> {
-        Ok(Self { w, h, row: None, built: None, fading: Vec::new(), note: None, epoch: 0 })
+        Ok(Self { w, h, row: None, built: None, fading: Vec::new(), note: None, epoch: 0, refused: None })
     }
 
     /// Whether the card's text is drawn as glyph runs (the words of its first card, or true while it has none).
@@ -544,10 +545,9 @@ impl Card {
                 }
             };
             let holder = scene.group(Some(scroller.id()), GroupPose::IDENTITY).map_err(other)?;
-            let dimmer = scene.group(Some(holder.id()), GroupPose::IDENTITY).map_err(other)?;
             reflow.add(key_n, holder, Some(scroller.id()), start);
-            let mut view = make_view(cx, &dimmer, &scene, v, item, i, rect, cell, sig, key_n)?;
-            view.dimmer = Some(dimmer);
+            let Some(holder) = reflow.holder(key_n) else { continue };
+            let view = make_view(cx, holder, &scene, v, item, rect, cell, sig, key_n)?;
             views.push(view);
         }
         for (_, k, _) in again {
@@ -561,14 +561,13 @@ impl Card {
             // a card that moved (the grid was made again for the same items): its glass goes there
             view.rect = rect;
             glides.push((view.key_n, rect));
-            let Some(dimmer) = view.dimmer.take() else { continue };
-            let done = update_view(cx, &dimmer, view, &item, i, v);
+            let Some(holder) = reflow.holder(view.key_n) else { continue };
+            let done = update_view(cx, holder, view, &item, i, v);
             let dim = v.smart.dimmed(i);
             if dim != view.dim {
                 view.dim = dim;
-                dimmer.set_pose(GroupPose { opacity: if dim { DIMMED } else { 1.0 }, ..GroupPose::IDENTITY });
+                reflow.set_opacity(view.key_n, if dim { DIMMED } else { 1.0 });
             }
-            view.dimmer = Some(dimmer);
             done?;
         }
         reflow.retarget(&glides);
@@ -596,10 +595,8 @@ impl Card {
                 let is = pressed.is_some_and(|p| v.smart.items().get(p).is_some_and(|it| it.id == view.key));
                 if is != view.pressed {
                     let holds = v.smart.items().iter().find(|it| it.id == view.key).is_some_and(|it| it.hold != items::Hold::Nothing);
-                    let Some(dimmer) = view.dimmer.take() else { continue };
-                    let done = press_view(cx, &dimmer, view, is, holds, v.hold_ms);
-                    view.dimmer = Some(dimmer);
-                    done?;
+                    let Some(holder) = reflow.holder(view.key_n) else { continue };
+                    press_view(cx, holder, view, is, holds, v.hold_ms)?;
                 }
             }
             *was_pressed = pressed;
@@ -609,17 +606,32 @@ impl Card {
 
     /// The card in front lifts, the one that was lifts back: the flowing focus, from wherever each is. The lift of the one that comes to the
     /// front is made now, and the one that was in front keeps its own until it has settled back.
+    pub fn take_refused(&mut self) -> Option<String> {
+        self.refused.take()
+    }
+
     fn focus(&mut self, cx: &mut Cx, v: &View) -> std::io::Result<()> {
         let Some(built) = self.built.as_mut() else { return Ok(()) };
-        let want = v.entered.then(|| v.smart.focused()).flatten().and_then(|i| built.views.iter().find(|view| view.key == v.smart.items()[i].id).map(|view| view.id));
-        if want != built.focus {
-            let Built { views, focus, .. } = built;
-            if let Some(view) = want.and_then(|id| views.iter_mut().find(|view| view.id == id))
-                && let Some(dimmer) = view.dimmer.take()
+        let want = (v.entered && !v.smart.room_focused()).then(|| v.smart.focused()).flatten().and_then(|i| built.views.iter().find(|view| view.key == v.smart.items()[i].id).map(|view| view.id));
+        // a card whose view was made again keeps its id, so the lift is also owed when the one in front has none
+        let bare = want.is_some_and(|id| built.views.iter().any(|view| view.id == id && view.lift.is_none()));
+        if want != built.focus || bare {
+            let Built { views, focus, reflow, .. } = built;
+            if let Some(at) = want.and_then(|id| views.iter().position(|view| view.id == id))
+                && views[at].lift.is_none()
             {
-                let done = raise(cx, &dimmer, view);
-                view.dimmer = Some(dimmer);
-                done?;
+                let Some(holder) = reflow.holder(views[at].key_n) else { return Ok(()) };
+                if let Err(first) = raise(cx, holder, &mut views[at]) {
+                    // the scene is full: the lifts of the cards that have left the front go at once (they are the optional ones), then it is tried again
+                    for other in views.iter_mut().enumerate().filter(|(i, v)| *i != at && !v.pressed).map(|(_, v)| v) {
+                        lower(cx.engine, other);
+                    }
+                    let Some(holder) = reflow.holder(views[at].key_n) else { return Ok(()) };
+                    if let Err(e) = raise(cx, holder, &mut views[at]) {
+                        self.refused = Some(format!("the lift of {} was refused: {first}, then {e}", views[at].key));
+                        return Err(e);
+                    }
+                }
             }
             if let Some(view) = focus.and_then(|id| views.iter_mut().find(|view| view.id == id)) {
                 view.left_ms = Some(cx.now_ms);
@@ -712,6 +724,20 @@ impl Card {
     pub fn plates(&self, engine: &Engine, at_ns: u64) -> Vec<(String, Frame, Option<Frame>)> {
         let Some(b) = &self.built else { return Vec::new() };
         b.views.iter().filter_map(|view| engine.flow.lifted_plate(view.id, at_ns).map(|(f, c)| (view.key.clone(), f, c))).collect()
+    }
+
+
+    /// The cards in front whose lift is made and on the screen.
+    pub fn focus_shown(&self, engine: &Engine, at_ns: u64) -> Vec<String> {
+        let Some(b) = &self.built else { return Vec::new() };
+        b.views.iter().filter(|view| Some(view.id) == b.focus && view.lift.is_some() && engine.flow.lifted_plate(view.id, at_ns).is_some_and(|(f, _)| f.w > 0.0)).map(|view| view.key.clone()).collect()
+    }
+
+    /// The holders the cards hang under, for the depth test.
+    #[cfg(test)]
+    pub fn holders(&self) -> Vec<&Group> {
+        let Some(b) = &self.built else { return Vec::new() };
+        b.views.iter().filter_map(|view| b.reflow.holder(view.key_n)).collect()
     }
 
     pub fn view_count(&self) -> usize {
@@ -856,10 +882,11 @@ fn title_case(word: &str) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn make_view(cx: &mut Cx, scroller: &Group, scene: &ui::scene::Scene, v: &View, item: &Item, index: usize, rect: Frame, cell: &parts::Cell, sig: String, key_n: u32) -> std::io::Result<ItemView> {
+fn make_view(cx: &mut Cx, scroller: &Group, scene: &ui::scene::Scene, v: &View, item: &Item, rect: Frame, cell: &parts::Cell, sig: String, key_n: u32) -> std::io::Result<ItemView> {
     // the card's layers are drawn around its holder's origin, its centre, which is what lets the box glide
     let local = Frame::new(-rect.w / 2.0, -rect.h / 2.0, rect.w, rect.h);
-    let id = Id(ITEM_ID + index as u32);
+    // the thing's own number, not its place: a card kept when others move would otherwise share the id of the card that takes its old place, and each would drop the other's lift
+    let id = Id(ITEM_ID + key_n);
     let kit = &mut *cx.kit;
     let flat = scene.adopting(scroller, || kit.ui.scene.glass(rect.w as u32, rect.h as u32, Z_PANE, item_glass(kit, rect.h, Glassy::Rest, item.gone), Props::at(local.x, local.y)));
     let m = metrics_of(kit);
@@ -871,7 +898,7 @@ fn make_view(cx: &mut Cx, scroller: &Group, scene: &ui::scene::Scene, v: &View, 
         let at = Frame::new(local.x + s.shape.x, local.y + s.shape.y, s.shape.w, s.shape.h);
         scene.adopting(scroller, || Toggle::new(kit, at, Z_SWITCH, item.on))
     });
-    Ok(ItemView { id, key: item.id.clone(), sig, flat, lift: None, left_ms: None, rect, local, key_n, dimmer: None, dim: false, cell: cell.clone(), drawn: None, glyph: None, glyph_px: Vec::new(), art: None, still: None, zoomed: None, zoomed_glyph: None, zoomed_words: None, lit: Vec::new(), retired: Vec::new(), words, specs, toggle, pressed: false, cue: None })
+    Ok(ItemView { id, key: item.id.clone(), sig, flat, lift: None, left_ms: None, rect, local, key_n, dim: false, cell: cell.clone(), drawn: None, glyph: None, glyph_px: Vec::new(), art: None, still: None, zoomed: None, zoomed_glyph: None, zoomed_words: None, lit: Vec::new(), retired: Vec::new(), words, specs, toggle, pressed: false, cue: None })
 }
 
 /// How long after a card left the front its lift is kept: the spring that puts it back settles in about 300 ms.

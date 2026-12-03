@@ -413,6 +413,8 @@ struct DockSurface {
 }
 
 pub struct HomeSurface {
+    /// The scene refusals of the Smart home card already logged.
+    refused: std::collections::HashSet<String>,
     module: Option<PathBuf>,
     data: Option<PathBuf>,
     pictures: Pictures,
@@ -482,6 +484,7 @@ impl HomeSurface {
 
     pub fn new(_system_z: i32) -> Self {
         Self {
+            refused: Default::default(),
             module: None,
             data: None,
             pictures: Pictures::default(),
@@ -1431,7 +1434,13 @@ impl HomeSurface {
                     // a shed card lifts no item (`set_shed`): its contents still change under the kind that covers it
                     let entered = mine && home.layer == Layer::None && !self.shed;
                     let view = super::onhome::card::View { smart, topic: &home.onhome, entered, notice: home.onhome_notice(), hold_ms: home.hold_ms() };
-                    let _ = oh.sync(&mut cx, &view);
+                    // a scene that refuses (groups, depth, tracks) is logged once per refusal, never swallowed
+                    let refused = oh.sync(&mut cx, &view).err().map(|e| format!("the card was not drawn: {e}")).or_else(|| oh.take_refused());
+                    if let Some(why) = refused
+                        && self.refused.insert(why.clone())
+                    {
+                        eprintln!("home: smart card: {why}");
+                    }
                     smart.publish_pills(oh.pills());
                 }
                 Content::Unknown(_) => {}
@@ -2851,37 +2860,95 @@ mod tests {
         std::mem::forget(h);
     }
 
-    /// The card in front is raised glass, bigger than its cell: after entering the card, after an arrow and after the cards glide to new places.
+    /// How many levels of groups there are from `g` up to the screen: the groups that can still be nested under it are counted, as the scene allows
+    /// nine levels.
+    fn depth_of(kit: &Kit, g: &ui::group::Group) -> usize {
+        let mut chain = Vec::new();
+        let mut at = g.id();
+        loop {
+            match kit.ui.scene.group(Some(at), ui::group::GroupPose::IDENTITY) {
+                Ok(child) => {
+                    at = child.id();
+                    chain.push(child);
+                }
+                Err(ui::error::UiError::Limit(ui::error::Limit::GroupDepth)) => break,
+                Err(e) => panic!("the depth could not be measured: {e}"),
+            }
+        }
+        compositor_protocol::group::MAX_GROUP_DEPTH - chain.len()
+    }
+
+    /// Exactly one card shows the focus, and it is the one in front: after entering, an arrow each way, a room switch, a topic update, a glide
+    /// and a profile switch; also when every spare group of the scene is taken before the focus moves (the lifts of cards that left the front
+    /// go for it). A lift lifts the glass in two groups under the card's holder, and the scene allows nine levels: the holder may stand at the
+    /// sixth at most, so that the lean's wrapper still fits above its lift.
     #[test]
-    fn the_card_in_front_shows_its_lift_after_entering_moving_and_a_glide() {
-        let (h, mut kit) = testkit::kit_in(Mode::Dark, 1.0);
-        let mut engine = Engine::new(&kit).expect("an engine");
-        let mut home = smart_home(json!({"state": "connected", "words": "9 things", "tiles": smart_tiles(9)}));
-        let mut s = HomeSurface::new(1000);
-        s.dirs(&testkit::module_dir(), std::path::Path::new("/nonexistent"));
-        s.apply(&mut kit, &mut engine, &mut home, 2300).expect("Home drawn");
-        let plates = |s: &HomeSurface, engine: &Engine| -> Vec<(String, Frame, Option<Frame>)> {
-            s.cards.iter().flat_map(|c| if let Content::OnHome(oh) = &c.content { oh.plates(engine, 20_000_000_000) } else { Vec::new() }).collect()
-        };
-        let mut at = enter_smart_card_at(&mut home, "light.lamp", 2400);
-        s.apply(&mut kit, &mut engine, &mut home, at).expect("the card entered");
-        let front = |home: &Home| home.smart_of("smart").and_then(|s| s.focused().map(|i| s.items()[i].id.clone())).expect("a card in front");
-        let check = |s: &HomeSurface, engine: &Engine, home: &Home, when: &str| {
-            let id = front(home);
-            let all = plates(s, engine);
-            assert!(all.iter().any(|(k, f, _)| *k == id && f.w > 0.0), "{when}: the lift of {id} is drawn, not {all:?}");
-        };
-        check(&s, &engine, &home, "after entering");
-        at += 300;
-        press(&mut home, "right", at);
-        at += 100;
-        s.apply(&mut kit, &mut engine, &mut home, at).expect("the focus moved");
-        check(&s, &engine, &home, "after an arrow");
-        home.update(&Input::Helper { topic: "onhome_arrange".into(), data: json!({"profile": "p", "rev": 5, "view": "All", "order": [], "pins": {"All": ["light.desk"]}, "hidden": [], "sizes": {}}) }, at + 100);
-        at += 200;
-        s.apply(&mut kit, &mut engine, &mut home, at).expect("the cards glide");
-        check(&s, &engine, &home, "after a glide");
-        std::mem::forget(h);
+    fn exactly_the_card_in_front_shows_the_focus_through_every_change_and_at_the_scene_limits() {
+        for exhausted in [false, true] {
+            let (h, mut kit) = testkit::kit_in(Mode::Dark, 1.0);
+            let mut engine = Engine::new(&kit).expect("an engine");
+            let mut tiles = smart_tiles(9);
+            for (i, t) in tiles.as_array_mut().unwrap().iter_mut().enumerate() {
+                t["id"] = json!(format!("{}{i}", t["id"].as_str().unwrap()));
+                t["area"] = json!(["Kitchen", "Hall"][i % 2]);
+            }
+            let mut home = smart_home(json!({"state": "connected", "words": "9 things", "tiles": tiles.clone()}));
+            let mut s = HomeSurface::new(1000);
+            s.dirs(&testkit::module_dir(), std::path::Path::new("/nonexistent"));
+            s.apply(&mut kit, &mut engine, &mut home, 2300).expect("Home drawn");
+            let mut spare = Vec::new();
+            let at = std::cell::Cell::new(enter_smart_card_at(&mut home, "light.lamp0", 2400));
+            let step = |home: &mut Home, s: &mut HomeSurface, kit: &mut Kit, engine: &mut Engine, key: Option<&str>, what: &str| {
+                if let Some(k) = key {
+                    press(home, k, at.get());
+                }
+                at.set(at.get() + 150);
+                s.apply(kit, engine, home, at.get()).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let front = home.smart_of("smart").and_then(|sm| sm.focused().map(|i| sm.items()[i].id.clone())).expect("a card in front");
+                let shown: Vec<String> = s.cards.iter().flat_map(|c| if let Content::OnHome(oh) = &c.content { oh.focus_shown(engine, u64::MAX / 4) } else { Vec::new() }).collect();
+                // on the room row the row holds the focus, and no card is raised
+                let want: Vec<String> = if home.smart_of("smart").is_some_and(|sm| sm.room_focused()) { Vec::new() } else { vec![front] };
+                assert_eq!(shown, want, "exhausted {exhausted}, {what}");
+                let room = kit.room();
+                assert!(room.layers <= 512 && room.groups <= 256 && room.tracks <= 64, "{what}: {room:?}");
+            };
+            step(&mut home, &mut s, &mut kit, &mut engine, None, "after entering");
+            for k in ["right", "down", "left", "up", "right"] {
+                step(&mut home, &mut s, &mut kit, &mut engine, Some(k), k);
+            }
+            for c in &s.cards {
+                if let Content::OnHome(oh) = &c.content {
+                    for holder in oh.holders() {
+                        assert!(depth_of(&kit, holder) <= 6, "a card's holder stands at level {}: its lift and the lean's wrapper would not fit", depth_of(&kit, holder));
+                    }
+                }
+            }
+            if exhausted {
+                // the lifts that are settling back are the optional groups: the scene's other groups are all taken
+                while let Ok(g) = kit.ui.scene.group(None, ui::group::GroupPose::IDENTITY) {
+                    spare.push(g);
+                }
+            }
+            // a room switch, from the room row
+            step(&mut home, &mut s, &mut kit, &mut engine, Some("up"), "up to the row");
+            home.update(&Input::Helper { topic: "onhome".into(), data: json!({"state": "connected", "words": "9 things", "tiles": tiles.clone()}) }, at.get() + 10);
+            step(&mut home, &mut s, &mut kit, &mut engine, Some("right"), "another room");
+            step(&mut home, &mut s, &mut kit, &mut engine, Some("down"), "into the room");
+            // the same cards with a new word: the views are made again under the same ids
+            let mut changed = tiles.clone();
+            for t in changed.as_array_mut().unwrap() {
+                t["name"] = json!(format!("{} again", t["name"].as_str().unwrap()));
+            }
+            home.update(&Input::Helper { topic: "onhome".into(), data: json!({"state": "connected", "words": "9 things", "tiles": changed}) }, at.get() + 10);
+            step(&mut home, &mut s, &mut kit, &mut engine, None, "a topic update");
+            let arrange = |profile: &str, rev: u64, pins: Value| Input::Helper { topic: "onhome_arrange".into(), data: json!({"profile": profile, "rev": rev, "view": "All", "order": [], "pins": pins, "hidden": [], "sizes": {}}) };
+            home.update(&arrange("ana", 5, json!({"All": ["light.desk1"]})), at.get() + 10);
+            step(&mut home, &mut s, &mut kit, &mut engine, None, "a glide");
+            home.update(&arrange("isabel", 6, json!({})), at.get() + 10);
+            step(&mut home, &mut s, &mut kit, &mut engine, None, "a profile switch");
+            drop(spare);
+            std::mem::forget(h);
+        }
     }
 
     /// A long card with every kind, walked down to its end and back, stays inside what the scene may hold (512 layers, 256 groups, 64 tracks).

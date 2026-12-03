@@ -41,6 +41,8 @@ struct Thing {
     /// Where the thing is going, or stands.
     target: Frame,
     glide: Option<usize>,
+    /// How opaque the holder is: it is the one group of the thing, so what fades it (a dimmed card) needs no group of its own.
+    opacity: f32,
 }
 
 /// A wrapper at the thing's parent that carries its x, and the tracks that carry the holder's y and scale.
@@ -97,7 +99,24 @@ impl Reflow {
         self.remove(key);
         let (cx, cy) = centre(at);
         holder.set_pose(GroupPose::at(cx, cy));
-        self.things.push(Thing { key, holder, parent, target: at, glide: None });
+        self.things.push(Thing { key, holder, parent, target: at, glide: None, opacity: 1.0 });
+    }
+
+    /// The holder of `key`, to hang what the thing is made of under it.
+    pub fn holder(&self, key: Key) -> Option<&Group> {
+        self.things.iter().find(|t| t.key == key).map(|t| &t.holder)
+    }
+
+    /// Fades the holder of `key` to `opacity`, wherever it is gliding.
+    pub fn set_opacity(&mut self, key: Key, opacity: f32) {
+        let Some(i) = self.thing(key) else { return };
+        if self.things[i].opacity == opacity {
+            return;
+        }
+        self.things[i].opacity = opacity;
+        let (cx, cy) = centre(self.things[i].target);
+        let pose = if self.things[i].glide.is_some() { GroupPose::IDENTITY } else { GroupPose::at(cx, cy) };
+        self.things[i].holder.set_pose(GroupPose { opacity, ..pose });
     }
 
     /// Lets `key` go (its holder is the caller's to drop).
@@ -187,7 +206,8 @@ impl Reflow {
             self.release(g, true);
         } else {
             let (cx, cy) = centre(self.things[i].target);
-            self.things[i].holder.set_pose(GroupPose::at(cx, cy));
+            let o = self.things[i].opacity;
+            self.things[i].holder.set_pose(GroupPose { opacity: o, ..GroupPose::at(cx, cy) });
         }
     }
 
@@ -278,7 +298,7 @@ impl Reflow {
         let t = &self.things[i];
         glide.wrapper.set_parent(t.parent, false)?;
         t.holder.set_parent(Some(glide.wrapper.id()), false)?;
-        t.holder.set_pose(GroupPose::IDENTITY);
+        t.holder.set_pose(GroupPose { opacity: t.opacity, ..GroupPose::IDENTITY });
         t.holder.bind(&glide.y, PoseBinding { values: [0.0, 1.0], from: GroupPose::IDENTITY, to: GroupPose::at(0.0, 1.0), properties: PoseProperties::TRANSLATION })?;
         self.bind_scale(g, i)?;
         self.pool[g].owner = Some(self.things[i].key);
@@ -307,7 +327,7 @@ impl Reflow {
             t.glide = None;
             let (cx, cy) = centre(t.target);
             t.holder.unbind(PoseProperties::TRANSLATION.union(PoseProperties::SCALE));
-            t.holder.set_pose(GroupPose::at(cx, cy));
+            t.holder.set_pose(GroupPose { opacity: t.opacity, ..GroupPose::at(cx, cy) });
             let _ = t.holder.set_parent(t.parent, false);
         }
         let _ = glide.wrapper.set_parent(None, false);
