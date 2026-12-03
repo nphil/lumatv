@@ -5,24 +5,6 @@ use serde_json::{Value, json};
 
 pub(crate) const PATH: &str = "/v1/profiles/dashboards";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Start {
-    Edit,
-    Create,
-    FirstRun,
-    Replay,
-}
-
-impl Start {
-    pub(super) fn is_new(self) -> bool {
-        self != Self::Edit
-    }
-
-    pub(super) fn guided(self) -> bool {
-        matches!(self, Self::FirstRun | Self::Replay)
-    }
-}
-
 pub(crate) fn profile(topic: &Value) -> Option<&str> {
     let active = topic.get("active")?.as_str()?;
     (topic.get("ready")?.as_bool()? && !active.is_empty()).then_some(active)
@@ -97,17 +79,16 @@ pub(super) enum Load {
 pub(super) struct Open {
     pub profile: String,
     pub created: Option<u64>,
-    pub start: Start,
     pub selected: String,
     pub load: Load,
 }
 
+/// A save is out while `tag` is set; `queued` is a step kept meanwhile, sent when the reply comes.
 pub(super) struct Edit {
     pub guard: Guard,
     pub id: String,
-    pub name: String,
-    pub naming: bool,
     pub tag: Option<u64>,
+    pub queued: bool,
 }
 
 /// Submit geometry and membership only. The helper keeps the actual widget

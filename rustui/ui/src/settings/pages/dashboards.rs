@@ -113,11 +113,6 @@ fn rows(c: &Ctx) -> Vec<Row> {
         rows.push(Row::link(&format!("d:{id}")).icon("layout-grid").label(name).value(if in_use { "In use" } else { "" }).selected(in_use).enabled(!busy)
             .does(vec![Op::Open { page: "dashboard".into(), arg: PageArg::Json(json!({"profile": profile, "profileCreated": created, "id": id})) }]));
     }
-    rows.push(Row::head("Make it yours", 0));
-    for (id, label, icon, replay) in [("new", "Create a dashboard", "plus", false), ("guide", "Run dashboard guide again", "play", true)] {
-        rows.push(Row::link(id).icon(icon).label(label).enabled(!busy)
-            .does(vec![Op::Shell(ShellRequest::DashboardDraft { profile: profile.into(), created, replay })]));
-    }
     rows
 }
 

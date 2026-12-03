@@ -1,926 +1,608 @@
-//! The Home editor updates a private preview. The same tools drive pointer and
-//! remote input; the shell alone saves the layout.
+//! Home editing as a small state machine. There is no `Editor` while Home is not being edited. While it is, Home looks as it always does and the
+//! editor is in one of four states: on (a widget, the dock or the status bar chosen), moving or resizing the chosen widget, or a pop-up open on it.
+//! Every finished step is kept at once ([`EditorOut::Keep`]); Back inside a move or a resize undoes that step, "Undo changes" goes back to how Home
+//! was on entry, and Back with nothing open leaves. The grid rules (what a move pushes aside, what a size may be) are `grid`'s.
 
-use super::dashboard::Start;
-use super::dashboard_sizes::{self, Fit, Preset};
+use super::dashboard_sizes;
+use super::grid::{self, Entry, Place, Rect, Refusal, Side};
 use super::onhome::layout::Metrics;
-use super::grid::{self, Entry, Rect, Refusal};
-use crate::kit::focus::{Dir, Focus, Id, Region, Scope};
+use crate::kit::focus::Dir;
 use serde_json::{Value, json};
-use ui::geometry::Frame;
 
-pub const BAR_ID: u32 = 800;
-pub const ADD_ID: u32 = 900;
-pub const ASK_ID: u32 = 950;
-pub const BAR: Region = Region(8);
-pub const ADD: Region = Region(9);
-pub const ASK: Region = Region(10);
-pub const BAR_Y: f32 = 50.0;
-const OPTION_MAX: usize = 9;
-const MOVE_BUTTON: usize = 1;
-const SIZE_BUTTON: usize = 2;
-pub const ASK_ANSWERS: [(&str, bool); 2] = [("Keep editing", false), ("Discard", true)];
+/// How long the widgets wiggle when editing starts.
+pub const WIGGLE_MS: u64 = 1_000;
+/// Editing ends by itself, kept, after this long with no key or click.
+pub const IDLE_LEAVE_MS: u64 = 180_000;
+/// A key after this long without one shows the cue (the pencil and "Editing Home") for [`CUE_MS`].
+pub const CUE_AFTER_MS: u64 = 5_000;
+pub const CUE_MS: u64 = 2_500;
+/// How long the bump of a refused step lasts.
+pub const BUMP_MS: u64 = 220;
+/// The size of a corner handle, centred on the corner.
+pub const HANDLE: f32 = 44.0;
+/// The corners, as (-1 left or 1 right, -1 top or 1 bottom).
+pub const CORNERS: [(i64, i64); 4] = [(-1, -1), (1, -1), (-1, 1), (1, 1)];
+const DRAG_PX: f32 = 10.0;
 
+/// What the pop-up and the keys act on: a widget (the dock is one) or the status bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    Widget(String),
+    StatusBar,
+}
+
+/// The pop-ups editing opens; what is in them is `edit_menus`'s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    Select,
-    Move,
-    Resize,
+pub enum Popup {
+    /// The chosen element's: Move, Resize, Remove and its own options.
+    Element,
+    /// "+": Add widget, New dashboard, Undo changes.
+    Plus,
+    Add,
+    NewDashboard,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Zone {
-    Grid,
-    Bar,
-    Add,
-    Size,
-    /// Keep editing or discard the unsaved work.
-    Ask,
+pub enum State {
+    On,
+    Moving,
+    Resizing,
+    Popup(Popup),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum EditorOut {
+    /// Home shows this layout now; nothing is written.
     Preview(Value),
-    Save(Value),
+    /// A step is finished: Home shows this layout and it is saved.
+    Keep(Value),
+    /// Editing is over.
     Leave,
 }
 
-pub struct Button {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub icon: &'static str,
-    pub enabled: bool,
-    pub frame: Frame,
+/// A refused step, shown as a small nudge the way it was pressed until `until`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bump {
+    pub dir: (i64, i64),
+    pub until: u64,
 }
-/// The column and row (a move) or the span and rows (a resize) of a proposed placement.
-type Snap = (Option<i64>, Option<i64>, Option<i64>, Option<i64>);
 
-#[derive(Clone, Debug)]
+/// The layout a move or a resize began from, and the cells it is aiming at: every aim is placed from the start again, so what was pushed aside comes
+/// back when the widget moves back.
+struct Step {
+    base: Value,
+    goal: Place,
+}
+
+#[derive(Clone, Copy)]
+enum Grab {
+    /// Pressed on the chosen widget and not moved yet: a click, or the start of a drag.
+    Press,
+    Move,
+    Corner((i64, i64)),
+}
+
 struct Drag {
     x: f32,
     y: f32,
-    size: bool,
+    grab: Grab,
     on: bool,
-    to: Option<Snap>,
 }
 
 pub struct Editor {
-    pub orig: Value,
-    base: Value,
+    /// Home on entry, as the editor holds it: what "Undo changes" returns to.
+    entry: Value,
+    /// What Home goes back to when editing ends: the last kept layout, the file's own until a step is kept.
+    kept: Value,
     pub work: Value,
-    history: Vec<Value>,
-    pub sel: String,
-    pub mode: Mode,
-    held: Option<Value>,
-    pub zone: Zone,
-    pub bar_index: usize,
-    pub add_index: usize,
-    pub ask_index: usize,
-    pub toast: String,
-    toast_until: u64,
-    pub refused_until: u64,
-    pub start: Start,
-    pub saving: bool,
-    pub locked: bool,
-    pub issue: &'static str,
-    size_kind: Option<&'static str>,
-    sizes: Vec<Preset>,
-    pub size_rev: u64,
-    ask_from: Zone,
+    target: Target,
+    state: State,
+    step: Option<Step>,
     drag: Option<Drag>,
-    pointer_at: Option<(f32, f32)>,
-    move_to: Option<(i64, i64)>,
-    pub ghost: Option<(Rect, bool)>,
-    /// The person's text size: the bar, its buttons, the add list and the question grow with it.
-    pub scale: f32,
+    bump: Option<Bump>,
+    wiggle_until: u64,
+    cue_until: u64,
+    last_key: u64,
+    scale: f32,
+    metrics: Metrics,
+    area: Rect,
+}
+
+fn delta(dir: Dir) -> (i64, i64) {
+    match dir {
+        Dir::Left => (-1, 0),
+        Dir::Right => (1, 0),
+        Dir::Up => (0, -1),
+        Dir::Down => (0, 1),
+    }
 }
 
 impl Editor {
-    pub fn new(layout: &Value, id: &str, _now: u64, scale: f32) -> Self {
-        let base = grid::tidy_layout(&grid::to_uniform(layout));
-        let order = grid::order(&base);
-        let sel = if grid::find(&base, id).is_some_and(|e| !e.hidden) {
-            id.to_owned()
+    /// Editing `layout` with `id` chosen (the first widget when it is not on Home).
+    pub fn new(layout: &Value, id: &str, now: u64, scale: f32) -> Self {
+        let work = grid::tidy_layout(&grid::to_uniform(layout));
+        let target = if grid::find(&work, id).is_some_and(|e| !e.hidden) {
+            Target::Widget(id.to_owned())
         } else {
-            order.first().cloned().or_else(|| grid::dock_id(&base)).unwrap_or_default()
+            Self::first(&work)
         };
-        Self {
-            orig: layout.clone(),
-            work: base.clone(),
-            base,
-            history: Vec::new(),
-            sel,
-            mode: Mode::Select,
-            held: None,
-            zone: Zone::Grid,
-            bar_index: 0,
-            add_index: 0,
-            ask_index: 0,
-            toast: String::new(),
-            toast_until: 0,
-            refused_until: 0,
-            start: Start::Edit,
-            saving: false,
-            locked: false,
-            issue: "",
-            size_kind: None,
-            sizes: Vec::new(),
-            size_rev: 0,
-            ask_from: Zone::Grid,
+        let scale = scale.max(1.0);
+        let mut ed = Self {
+            entry: work.clone(),
+            kept: layout.clone(),
+            work,
+            target,
+            state: State::On,
+            step: None,
             drag: None,
-            pointer_at: None,
-            move_to: None,
-            ghost: None,
-            scale: scale.max(1.0),
-        }
-    }
-
-    /// A separate layout is previewed for Create and both types of guide.
-    pub(super) fn draft(original: &Value, blank: &Value, start: Start, now: u64, scale: f32) -> Self {
-        let mut ed = Self::new(blank, "", now, scale);
-        ed.orig = original.clone();
-        ed.start = start;
-        ed.zone = Zone::Bar;
+            bump: None,
+            wiggle_until: now + WIGGLE_MS,
+            cue_until: 0,
+            last_key: now,
+            scale,
+            metrics: Metrics::nominal(scale),
+            area: Rect { x: 0, y: 0, w: 0, h: 0 },
+        };
+        ed.area = ed.measure();
         ed
     }
 
-    pub fn header_h(&self) -> f32 {
-        (44.0 * self.scale).round()
+    /// The layout Home returns to when editing ends, until a step is kept (it is the layout the editor was opened on when that is not Home's own).
+    pub fn resting(mut self, layout: Value) -> Self {
+        self.kept = layout;
+        self
     }
 
-    pub fn bar_h(&self) -> f32 {
-        self.header_h() + (68.0 * self.scale).round() + 8.0
+    fn first(layout: &Value) -> Target {
+        grid::order(layout).into_iter().next().or_else(|| grid::dock_id(layout)).map_or(Target::StatusBar, Target::Widget)
     }
 
-    pub(super) fn status_height(&self) -> f32 {
+    /// The grid's area as Home draws it: under a status bar the text size has made taller.
+    fn measure(&self) -> Rect {
         let height = self.work.pointer("/statusBar/height").and_then(Value::as_f64).unwrap_or(60.0) as f32;
-        let normal = (height * self.scale / 2.0).round() * 2.0;
-        let area = grid::area(&self.work);
-        normal.max(BAR_Y + self.bar_h() + 12.0 - area.y as f32 + height.round())
+        grid::area(&grid::with_status_height(&self.work, (height * self.scale / 2.0).round() * 2.0))
     }
 
-    pub fn area(&self) -> Rect {
-        let mut area = grid::area(&self.work);
-        let height = self.work.pointer("/statusBar/height").and_then(Value::as_f64).unwrap_or(60.0).round() as i32;
-        let shift = self.status_height().round() as i32 - height;
-        area.y += shift;
-        area.h = (area.h - shift).max(1);
-        area
+    /// The person's text size changed.
+    pub fn set_scale(&mut self, scale: f32) {
+        self.scale = scale.max(1.0);
+        self.metrics = Metrics::nominal(self.scale);
+        self.area = self.measure();
     }
 
-    pub fn rect(&self, card: &Entry) -> Rect {
-        grid::uniform_rect(&self.work, self.area(), card)
+    // ---- what the surface and the pop-ups read
+    /// The layout on Home now (a step in flight is part of it).
+    pub fn layout(&self) -> &Value {
+        &self.work
     }
 
+    /// The last kept layout, or the one Home came from while nothing is kept: what Home shows once editing ends.
+    pub fn kept(&self) -> &Value {
+        &self.kept
+    }
+
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    pub fn popup(&self) -> Option<Popup> {
+        match self.state {
+            State::Popup(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+
+    /// The chosen widget, when a widget is chosen.
+    pub fn entry(&self) -> Option<Entry> {
+        match &self.target {
+            Target::Widget(id) => grid::find(&self.work, id),
+            Target::StatusBar => None,
+        }
+    }
+
+    pub fn is_dock(&self) -> bool {
+        self.entry().is_some_and(|e| e.is_dock())
+    }
+
+    /// Whether anything differs from how Home was on entry (what "Undo changes" is for).
     pub fn dirty(&self) -> bool {
-        self.work != self.base
+        self.work != self.entry
     }
 
-    pub fn card(&self) -> Option<Entry> {
-        grid::find(&self.work, &self.sel)
+    pub fn rect(&self, e: &Entry) -> Rect {
+        grid::uniform_rect(&self.work, self.area, e)
     }
 
-    pub fn sel_rect(&self) -> Option<Rect> {
-        self.card().map(|c| self.rect(&c))
+    /// The status bar's strip, above the grid.
+    pub fn bar_rect(&self) -> Rect {
+        Rect { x: 0, y: 0, w: grid::STAGE_W, h: self.area.y }
     }
 
-    pub fn can_remove(&self) -> bool {
-        self.card().is_some_and(|c| !c.is_dock())
-    }
-
-    pub fn mode_name(&self) -> &'static str {
-        match self.mode {
-            Mode::Select => "select",
-            Mode::Move => "move",
-            Mode::Resize => "resize",
+    pub fn target_rect(&self) -> Option<Rect> {
+        match &self.target {
+            Target::Widget(_) => self.entry().map(|e| self.rect(&e)),
+            Target::StatusBar => Some(self.bar_rect()),
         }
     }
 
-    pub fn zone_name(&self) -> &'static str {
-        match self.zone {
-            Zone::Grid => "grid",
-            Zone::Bar => "bar",
-            Zone::Add => "add",
-            Zone::Size => "size",
-            Zone::Ask => "ask",
+    /// The handle of a corner of the chosen widget; only while resizing.
+    pub fn handle(&self, corner: (i64, i64)) -> Option<Rect> {
+        if self.state != State::Resizing {
+            return None;
         }
+        let r = self.rect(&self.entry()?);
+        let (x, y) = ((r.x + if corner.0 > 0 { r.w } else { 0 }) as f32, (r.y + if corner.1 > 0 { r.h } else { 0 }) as f32);
+        Some(Rect { x: (x - HANDLE / 2.0) as i32, y: (y - HANDLE / 2.0) as i32, w: HANDLE as i32, h: HANDLE as i32 })
     }
 
-    pub fn has_widget(&self) -> bool {
-        grid::widgets(&self.work).iter().any(|w| w.get("type").and_then(Value::as_str).is_some_and(|s| s != "dock") && w.get("hidden").and_then(Value::as_bool) != Some(true))
+    /// The widget being dragged or aimed at, in the cells it is aimed at (the layout shows it there already).
+    pub fn goal(&self) -> Option<Place> {
+        self.step.as_ref().map(|s| s.goal)
     }
 
-    pub fn can_save(&self) -> bool {
-        !self.saving && !self.locked && self.mode == Mode::Select && (!self.start.guided() || self.has_widget())
+    pub fn bump(&self) -> Option<Bump> {
+        self.bump
     }
 
-    /// A separate prompt line keeps the tools usable even at 200% text size.
-    pub fn buttons(&self) -> [Button; 7] {
-        let editing = self.mode == Mode::Select && !self.saving;
-        let card = self.card();
-        let specs = [
-            ("add", "Add", "plus", editing, 176.0),
-            ("move", "Move", "move", editing && card.is_some(), 178.0),
-            ("size", "Size", "maximize-2", editing && card.as_ref().is_some_and(|c| grid::type_of(&c.kind).is_some()), 162.0),
-            ("remove", "Remove", "trash-2", editing && card.as_ref().is_some_and(|c| !c.is_dock()), 218.0),
-            ("undo", "Undo", "undo-2", editing && !self.history.is_empty(), 166.0),
-            ("cancel", if self.start.guided() { "Skip" } else { "Cancel" }, "x", !self.saving, 178.0),
-            ("save", if self.start.is_new() { "Finish" } else { "Save" }, "check", self.can_save(), 184.0),
-        ];
-        let kw = self.scale.min(1.17);
-        let gap = 10.0;
-        let mut x = 82.0;
-        let bh = (58.0 * self.scale).round();
-        let y = BAR_Y + self.header_h() + 4.0;
-        specs.map(|(id, label, icon, enabled, width)| {
-            let w = (width * kw).round();
-            let b = Button { id, label, icon, enabled, frame: Frame::new(x, y, w, bh) };
-            x += w + gap;
-            b
-        })
+    /// The widgets wiggle: editing has just begun.
+    pub fn wiggling(&self) -> bool {
+        self.wiggle_until > 0
     }
 
-    pub fn options_len(&self) -> usize {
-        match self.zone {
-            Zone::Add => grid::ADDABLE.len(),
-            Zone::Size => self.sizes.len() + usize::from(self.size_kind.is_none()),
-            _ => 0,
-        }
+    /// The pencil and the "Editing Home" label are showing.
+    pub fn cue(&self) -> bool {
+        self.cue_until > 0
     }
 
-    pub fn options_frame(&self) -> Frame {
-        let y = BAR_Y + self.bar_h() + 8.0;
-        let n = self.options_len().max(1) as f32;
-        let row = (68.0 * self.scale).min((1026.0 - y - 24.0) / n).floor();
-        let x = if self.zone == Zone::Size && self.size_kind.is_none() { self.buttons()[SIZE_BUTTON].frame.x } else { 82.0 };
-        let width = if self.zone == Zone::Size { 492.0 } else { 440.0 };
-        Frame::new(x, y, (width * self.scale).round(), n * row + 24.0)
+    /// The cells of the "+" tile: the first free spot in reading order, big on an empty Home (nothing but the dock), a small box otherwise. None when
+    /// the grid is full.
+    pub fn plus_place(&self) -> Option<Place> {
+        let spot = grid::free_spot(&self.work)?;
+        let empty = grid::entries(&self.work).iter().all(|e| e.is_dock() || e.hidden);
+        Some(grid::free_box(&self.work, spot, if empty { (6, 9) } else { (3, 4) }))
     }
 
-    pub fn option_frame(&self, i: usize) -> Frame {
-        let f = self.options_frame();
-        let row = (f.h - 24.0) / self.options_len().max(1) as f32;
-        Frame::new(f.x + 8.0, f.y + 12.0 + i as f32 * row, f.w - 16.0, row)
-    }
-
-    pub fn option(&self, i: usize) -> (String, &'static str) {
-        if self.zone == Zone::Add {
-            return grid::type_of(grid::ADDABLE[i]).map_or((String::new(), ""), |t| (t.title.to_owned(), t.icon));
-        }
-        let Some(preset) = self.sizes.get(i) else { return ("Adjust by cell".into(), "move") };
-        let detail = match preset.fit {
-            Fit::NoRoom => " · No room",
-            _ if preset.current => " · In use",
-            _ if self.size_kind.is_some() => " · Fits",
-            Fit::Here => " · Fits here",
-            Fit::Elsewhere { .. } => " · Fits elsewhere",
+    pub fn state_json(&self) -> Value {
+        let (state, popup) = match self.state {
+            State::On => ("on", None),
+            State::Moving => ("moving", None),
+            State::Resizing => ("resizing", None),
+            State::Popup(p) => ("popup", Some(format!("{p:?}").to_lowercase())),
         };
-        (format!("{}{detail}", preset.label), "maximize-2")
+        let sel = match &self.target {
+            Target::Widget(id) => id.as_str(),
+            Target::StatusBar => "statusBar",
+        };
+        json!({"state": state, "popup": popup, "sel": sel, "dirty": self.dirty(), "goal": self.goal().map(|g| json!([g.col, g.row, g.span, g.rows]))})
     }
 
-    /// The question's frame and its answers' frames.
-    pub fn ask_frames(&self) -> (Frame, [Frame; 2]) {
-        let k = self.scale;
-        let (w, h) = ((760.0 * k).min(1792.0).round(), (236.0 * k).round());
-        let f = Frame::new(((1920.0 - w) / 2.0).round(), ((1080.0 - h) / 2.0).round(), w, h);
-        let bh = (64.0 * k).round();
-        let bw = ((w - 64.0 - 12.0) / 2.0).floor();
-        let answers = [0, 1].map(|i| Frame::new(f.x + 32.0 + i as f32 * (bw + 12.0), f.y + h - 32.0 - bh, bw, bh));
-        (f, answers)
+    // ---- time
+    /// The next time anything here changes by itself.
+    pub fn due_at(&self) -> Option<u64> {
+        [Some(self.last_key + IDLE_LEAVE_MS), self.bump.map(|b| b.until), Some(self.cue_until).filter(|&t| t > 0), Some(self.wiggle_until).filter(|&t| t > 0)].into_iter().flatten().min()
     }
 
-    /// The bar, the add list and the question as focusables of `scope` (for the pointer's cue and click); the cards are chosen by
-    /// their own rule.
-    pub fn register(&self, focus: &mut Focus, scope: Scope) {
-        for (i, b) in self.buttons().iter().enumerate() {
-            let id = Id(BAR_ID + i as u32);
-            focus.register(id, b.frame, BAR, scope);
-            focus.set_enabled(id, b.enabled && !matches!(self.zone, Zone::Add | Zone::Size | Zone::Ask));
+    /// Time passed: whether to draw again, and the end of editing after [`IDLE_LEAVE_MS`] with no key (a step in flight is undone first).
+    pub fn tick(&mut self, now: u64) -> (bool, Vec<EditorOut>) {
+        let mut outs = Vec::new();
+        if now >= self.last_key + IDLE_LEAVE_MS {
+            self.undo_step(&mut outs);
+            outs.push(EditorOut::Leave);
+            return (true, outs);
         }
-        let count = self.options_len();
-        for i in 0..OPTION_MAX {
-            let id = Id(ADD_ID + i as u32);
-            if i < count {
-                focus.register(id, self.option_frame(i), ADD, scope);
-            } else {
-                focus.unregister(id);
+        let mut redraw = false;
+        if self.bump.is_some_and(|b| now >= b.until) {
+            self.bump = None;
+            redraw = true;
+        }
+        for t in [&mut self.cue_until, &mut self.wiggle_until] {
+            if *t > 0 && now >= *t {
+                *t = 0;
+                redraw = true;
             }
         }
-        let (_, answers) = self.ask_frames();
-        for (i, f) in answers.iter().enumerate() {
-            let id = Id(ASK_ID + i as u32);
-            if self.zone == Zone::Ask {
-                focus.register(id, *f, ASK, scope);
-            } else {
-                focus.unregister(id);
-            }
-        }
-        let current = match self.zone {
-            Zone::Bar => Some(Id(BAR_ID + self.bar_index as u32)),
-            Zone::Add | Zone::Size => Some(Id(ADD_ID + self.add_index as u32)),
-            Zone::Ask => Some(Id(ASK_ID + self.ask_index as u32)),
-            Zone::Grid => None,
-        };
-        match current {
-            Some(id) => {
-                focus.focus(id);
-            }
-            None => focus.clear(),
-        }
+        (redraw, outs)
     }
 
-    pub fn unregister(&self, focus: &mut Focus) {
-        for i in 0..self.buttons().len() as u32 {
-            focus.unregister(Id(BAR_ID + i));
+    fn touch(&mut self, now: u64) {
+        if now >= self.last_key + CUE_AFTER_MS {
+            self.cue_until = now + CUE_MS;
         }
-        for i in 0..OPTION_MAX as u32 {
-            focus.unregister(Id(ADD_ID + i));
-        }
-        for i in 0..ASK_ANSWERS.len() as u32 {
-            focus.unregister(Id(ASK_ID + i));
-        }
+        self.last_key = now;
     }
 
-    // ---- changes
-    fn say(&mut self, text: &str, now: u64) {
-        self.toast = text.to_owned();
-        self.toast_until = now + 1800;
+    // ---- the steps
+    fn refused(&mut self, dir: (i64, i64), now: u64) {
+        self.bump = Some(Bump { dir, until: now + BUMP_MS });
     }
 
-    fn turned_down(&mut self, r: &Refusal, now: u64) {
-        match r {
-            Refusal::Edge | Refusal::Missing => return,
-            _ => {}
+    /// Aims the step at `goal`, placed from where it began; false (and a bump when `bump` is the way it was pressed) when the grid refuses.
+    fn aim(&mut self, goal: Place, bump: Option<(i64, i64)>, now: u64, outs: &mut Vec<EditorOut>) -> bool {
+        let (Some(step), Target::Widget(id)) = (&self.step, &self.target) else { return false };
+        if goal == step.goal {
+            return false;
         }
-        self.refused_until = now + 450;
-        let words = match r {
-            Refusal::Overlap(b) => format!("{} is in the way", b.title()),
-            Refusal::Small(_) => "Smallest size".into(),
-            Refusal::Full => "No room".into(),
-            _ => "Not here".into(),
-        };
-        self.say(&words, now);
-    }
-
-    /// A change that is one step of its own (add, remove, undo): the layout before it is kept to go back to.
-    fn step(&mut self, next: Value, id: Option<String>, outs: &mut Vec<EditorOut>) {
-        self.history.push(self.work.clone());
-        self.work = next;
-        if let Some(id) = id {
-            self.sel = id;
-        }
-        outs.push(EditorOut::Preview(self.work.clone()));
-    }
-
-    fn change(&mut self, r: grid::Changed, now: u64, outs: &mut Vec<EditorOut>) -> bool {
-        match r {
-            Ok((layout, _)) => {
-                let before = std::mem::replace(&mut self.work, layout);
-                if self.mode == Mode::Move && self.held.is_none() {
-                    self.held = Some(before);
+        let Some(start) = grid::find(&step.base, id) else { return false };
+        let placed = if goal == start.place() { Ok(step.base.clone()) } else { grid::place(&step.base, id, goal) };
+        // a size the content cannot be drawn in is refused, unless the widget is already too small for it
+        let holds = |layout: &Value, e: &Entry| grid::find(layout, &e.id).is_none_or(|n| dashboard_sizes::holds(&n.kind, self.rect(&n), &self.metrics));
+        match placed {
+            Ok(next) if holds(&next, &start) || !holds(&step.base, &start) => {
+                self.work = next;
+                if let Some(step) = &mut self.step {
+                    step.goal = goal;
                 }
                 outs.push(EditorOut::Preview(self.work.clone()));
                 true
             }
-            Err(e) => {
-                self.turned_down(&e, now);
+            Ok(_) | Err(Refusal::Small(_) | Refusal::Full | Refusal::Overlap(_) | Refusal::Edge) => {
+                if let Some(dir) = bump {
+                    self.refused(dir, now);
+                }
                 false
             }
+            Err(_) => false,
         }
     }
 
-    fn pick_up(&mut self) {
-        if self.card().is_some() {
-            self.drag = None;
-            self.ghost = None;
-            self.mode = Mode::Move;
-        }
-    }
-
-    fn put_down(&mut self) {
-        if let Some(h) = self.held.take()
-            && h != self.work
-        {
-            self.history.push(h);
-        }
-        self.mode = Mode::Select;
-        self.move_to = None;
-        self.ghost = None;
-    }
-
-    fn put_back(&mut self, outs: &mut Vec<EditorOut>) {
-        if let Some(h) = self.held.take() {
-            self.work = h;
-            if grid::find(&self.work, &self.sel).is_none() {
-                self.sel = grid::order(&self.work).into_iter().next().or_else(|| grid::dock_id(&self.work)).unwrap_or_default();
-            }
-            outs.push(EditorOut::Preview(self.work.clone()));
-        }
-        self.mode = Mode::Select;
-        self.move_to = None;
-        self.ghost = None;
-    }
-
-    fn undo(&mut self, outs: &mut Vec<EditorOut>) {
-        let Some(prev) = self.history.pop() else { return };
-        self.work = prev;
-        if grid::find(&self.work, &self.sel).is_none() {
-            self.sel = grid::order(&self.work).into_iter().next().or_else(|| grid::dock_id(&self.work)).unwrap_or_default();
-        }
-        outs.push(EditorOut::Preview(self.work.clone()));
-    }
-
-    fn remove_card(&mut self, now: u64, outs: &mut Vec<EditorOut>) {
-        if !self.can_remove() {
-            self.say("The dock stays", now);
-            return;
-        }
-        let order = grid::order(&self.work);
-        let i = order.iter().position(|x| *x == self.sel).unwrap_or(0);
-        match grid::remove(&self.work, &self.sel) {
-            Ok(layout) => {
-                let rest: Vec<String> = order.into_iter().filter(|x| *x != self.sel).collect();
-                let next = if rest.is_empty() { grid::dock_id(&layout).unwrap_or_default() } else { rest[i.min(rest.len() - 1)].clone() };
-                self.step(layout, Some(next), outs);
-            }
-            Err(e) => self.turned_down(&e, now),
-        }
-    }
-
-    fn open_sizes(&mut self, new: Option<&'static str>, theme: &Value, metrics: &Metrics) {
-        let current = if new.is_none() { self.card() } else { None };
-        let kind = match (new, &current) {
-            (Some(kind), _) => kind,
-            (None, Some(card)) => card.kind.as_str(),
-            _ => return,
-        };
-        self.sizes = dashboard_sizes::choices(&self.work, kind, current.as_ref(), theme, self.area(), self.scale, metrics);
-        self.size_rev = self.size_rev.wrapping_add(1);
-        self.size_kind = new;
-        self.zone = Zone::Size;
-        self.add_index = self.sizes.iter().position(|p| p.current).unwrap_or(0);
-    }
-
-    fn hold_preview(&mut self, next: Value, id: Option<String>, outs: &mut Vec<EditorOut>) {
-        self.held = Some(std::mem::replace(&mut self.work, next));
-        if let Some(id) = id { self.sel = id; }
-        self.mode = Mode::Move;
-        self.zone = Zone::Grid;
-        self.size_kind = None;
-        outs.push(EditorOut::Preview(self.work.clone()));
-    }
-
-    fn choose_option(&mut self, now: u64, theme: &Value, metrics: &Metrics, outs: &mut Vec<EditorOut>) {
-        if self.zone == Zone::Add {
-            if let Some(kind) = grid::ADDABLE.get(self.add_index).copied() {
-                self.open_sizes(Some(kind), theme, metrics);
-            }
-            return;
-        }
-        let preset = self.sizes.get(self.add_index).copied();
-        if preset.is_some_and(|p| p.fit == Fit::NoRoom) {
-            self.say("No room for this size", now);
-            return;
-        }
-        if let Some(kind) = self.size_kind {
-            if let Some(preset) = preset {
-                match dashboard_sizes::add(&self.work, kind, &preset) {
-                    Ok((layout, id)) => self.hold_preview(layout, Some(id), outs),
-                    Err(e) => self.turned_down(&e, now),
-                }
-            }
-            return;
-        }
-        match preset {
-            Some(Preset { current: true, .. }) => self.zone = Zone::Bar,
-            Some(Preset { fit, size: (w, h), .. }) => {
-                let (col, row) = if let Fit::Elsewhere { col, row } = fit { (Some(col), Some(row)) } else { (None, None) };
-                match grid::change(&self.work, &self.sel, col, row, Some(w), Some(h)) {
-                    Ok((next, _)) if col.is_some() => self.hold_preview(next, None, outs),
-                    Ok((next, _)) => {
-                        self.step(next, None, outs);
-                        self.zone = Zone::Bar;
-                    }
-                    Err(e) => self.turned_down(&e, now),
-                }
-            }
-            None if self.card().is_some() => {
-                self.held = Some(self.work.clone());
-                self.mode = Mode::Resize;
-                self.zone = Zone::Grid;
-            }
-            None => {}
-        }
-    }
-
-    fn leave_now(outs: &mut Vec<EditorOut>) {
-        outs.push(EditorOut::Leave);
-    }
-
-    fn save_now(&self, outs: &mut Vec<EditorOut>) {
-        if !self.can_save() { return; }
-        if self.dirty() || self.start.is_new() {
-            outs.push(EditorOut::Save(self.work.clone()));
-        } else {
-            Self::leave_now(outs);
-        }
-    }
-
-    /// Back with nothing picked up: the question when something changed.
-    fn back(&mut self, outs: &mut Vec<EditorOut>) {
-        if self.close_options() { return; }
-        if self.dirty() {
-            self.ask_from = if self.mode == Mode::Select { self.zone } else { Zone::Grid };
-            self.move_to = None;
-            self.ghost = None;
-            self.zone = Zone::Ask;
-            self.ask_index = 0;
-        } else {
-            Self::leave_now(outs);
-        }
-    }
-
-    fn answer(&mut self, i: usize, outs: &mut Vec<EditorOut>) {
-        if i == 1 {
-            Self::leave_now(outs);
-        } else {
-            self.zone = self.ask_from;
-        }
-    }
-
-    fn close_options(&mut self) -> bool {
-        match self.zone {
-            Zone::Size => {
-                if let Some(kind) = self.size_kind.take() {
-                    self.zone = Zone::Add;
-                    self.add_index = grid::ADDABLE.iter().position(|&k| k == kind).unwrap_or_default();
-                } else {
-                    self.zone = Zone::Bar;
-                }
-            }
-            Zone::Add => self.zone = Zone::Bar,
-            _ => return false,
-        }
+    fn begin(&mut self, state: State) -> bool {
+        let Some(e) = self.entry() else { return false };
+        self.step = Some(Step { base: self.work.clone(), goal: e.place() });
+        self.state = state;
         true
     }
 
-    fn press(&mut self, id: &str, now: u64, theme: &Value, metrics: &Metrics, outs: &mut Vec<EditorOut>) {
-        match id {
-            "add" => {
-                self.zone = Zone::Add;
-                self.add_index = 0;
-            }
-            "move" => {
-                self.pick_up();
-                self.zone = Zone::Grid;
-            }
-            "size" => self.open_sizes(None, theme, metrics),
-            "remove" => self.remove_card(now, outs),
-            "undo" => self.undo(outs),
-            "cancel" => self.back(outs),
-            "save" => self.save_now(outs),
-            _ => {}
+    /// Finishes the step: kept at once.
+    fn keep(&mut self, outs: &mut Vec<EditorOut>) {
+        self.step = None;
+        self.drag = None;
+        self.state = State::On;
+        if self.work != self.kept {
+            self.kept = self.work.clone();
+            outs.push(EditorOut::Keep(self.work.clone()));
         }
     }
 
-    fn next_enabled(&self, from: usize, d: i64) -> Option<usize> {
-        let b = self.buttons();
-        let mut i = from as i64 + d;
-        while i >= 0 && (i as usize) < b.len() {
-            if b[i as usize].enabled {
-                return Some(i as usize);
-            }
-            i += d;
+    /// Back inside a move or a resize: the step is undone.
+    fn undo_step(&mut self, outs: &mut Vec<EditorOut>) {
+        self.drag = None;
+        if let Some(step) = self.step.take()
+            && self.work != step.base
+        {
+            self.work = step.base;
+            outs.push(EditorOut::Preview(self.work.clone()));
         }
-        None
+        if matches!(self.state, State::Moving | State::Resizing) {
+            self.state = State::On;
+        }
     }
 
-    /// The enabled tool nearest to the selected card.
-    fn nearest_button(&self) -> usize {
-        let b = self.buttons();
-        let Some(r) = self.sel_rect() else { return 0 };
-        let cx = r.x as f32 + r.w as f32 / 2.0;
-        b.iter().enumerate().filter(|(_, b)| b.enabled).min_by(|a, c| (a.1.frame.centre().0 - cx).abs().total_cmp(&(c.1.frame.centre().0 - cx).abs())).map_or(0, |(i, _)| i)
+    /// An arrow while resizing: the side it points at grows or shrinks. A widget at the right (bottom) edge of the grid has no side to grow there, so
+    /// Left (Up) grows its left (top) side and Right (Down) shrinks it.
+    fn resized(&self, p: Place, dir: Dir) -> Place {
+        let cols = grid::grid(&self.work).0;
+        let rows = grid::row_count(&self.work);
+        let (side, grow) = match dir {
+            Dir::Right | Dir::Left if p.col + p.span >= cols => (Side::Left, dir == Dir::Left),
+            Dir::Right | Dir::Left => (Side::Right, dir == Dir::Right),
+            Dir::Down | Dir::Up if p.row + p.rows >= rows => (Side::Up, dir == Dir::Up),
+            Dir::Down | Dir::Up => (Side::Down, dir == Dir::Down),
+        };
+        side.moved(p, grow)
+    }
+
+    /// The target after an arrow: the nearest widget that way; Up from the top row reaches the status bar and Down returns to the first widget.
+    fn walk(&mut self, dir: Dir) {
+        let (dx, dy) = delta(dir);
+        match &self.target {
+            Target::Widget(id) if dir == Dir::Up && !grid::has_beside(&self.work, id, -1) => self.target = Target::StatusBar,
+            Target::Widget(id) => {
+                if let Some(n) = grid::neighbour(&self.work, id, dx, dy) {
+                    self.target = Target::Widget(n);
+                }
+            }
+            Target::StatusBar if dir == Dir::Down => self.target = Self::first(&self.work),
+            Target::StatusBar => {}
+        }
     }
 
     // ---- the keys
-    pub fn key(&mut self, name: &str, dir: Option<Dir>, now: u64, theme: &Value, metrics: &Metrics) -> Vec<EditorOut> {
+    pub fn key(&mut self, name: &str, dir: Option<Dir>, now: u64) -> Vec<EditorOut> {
         let mut outs = Vec::new();
-        if self.saving { return outs; }
-        match self.zone {
-            Zone::Ask => match (name, dir) {
-                (_, Some(Dir::Left)) => self.ask_index = self.ask_index.saturating_sub(1),
-                (_, Some(Dir::Right)) => self.ask_index = (self.ask_index + 1).min(ASK_ANSWERS.len() - 1),
-                ("ok", _) => self.answer(self.ask_index, &mut outs),
-                ("back", _) => self.answer(0, &mut outs),
-                _ => {}
-            },
-            Zone::Add | Zone::Size => match (name, dir) {
-                (_, Some(Dir::Up)) => self.add_index = self.add_index.saturating_sub(1),
-                (_, Some(Dir::Down)) => self.add_index = (self.add_index + 1).min(self.options_len().saturating_sub(1)),
-                ("ok", _) => self.choose_option(now, theme, metrics, &mut outs),
-                ("back", _) | (_, Some(Dir::Left)) => { self.close_options(); }
-                _ => {}
-            },
-            Zone::Bar => match (name, dir) {
-                (_, Some(Dir::Left)) => {
-                    if let Some(l) = self.next_enabled(self.bar_index, -1) {
-                        self.bar_index = l;
-                    }
+        self.touch(now);
+        match (self.state, name, dir) {
+            (State::Popup(_), ..) => {}
+            (State::On, "back", _) => outs.push(EditorOut::Leave),
+            (State::On, "ok", _) => self.open(Popup::Element),
+            (State::On, "menu", _) => self.open(Popup::Plus),
+            (State::On, _, Some(d)) => self.walk(d),
+            (_, "ok", _) => self.keep(&mut outs),
+            (_, "back", _) => self.undo_step(&mut outs),
+            (State::Moving, _, Some(d)) => {
+                if let Some(goal) = self.goal() {
+                    let (dx, dy) = delta(d);
+                    self.aim(Place { col: goal.col + dx, row: goal.row + dy, ..goal }, Some((dx, dy)), now, &mut outs);
                 }
-                (_, Some(Dir::Right)) => {
-                    if let Some(r) = self.next_enabled(self.bar_index, 1) {
-                        self.bar_index = r;
-                    }
-                }
-                (_, Some(Dir::Down)) => self.zone = Zone::Grid,
-                ("ok", _) => {
-                    let b = &self.buttons()[self.bar_index];
-                    if b.enabled { self.press(b.id, now, theme, metrics, &mut outs); }
-                }
-                ("back", _) => self.back(&mut outs),
-                _ => {}
-            },
-            Zone::Grid => self.grid_key(name, dir, now, &mut outs),
-        }
-        outs
-    }
-
-    /// The Menu key: the add list.
-    pub fn menu(&mut self) {
-        if !self.saving && self.mode == Mode::Select && matches!(self.zone, Zone::Grid | Zone::Bar) {
-            self.bar_index = 0;
-            self.zone = Zone::Add;
-            self.add_index = 0;
-        }
-    }
-
-    fn grid_key(&mut self, name: &str, dir: Option<Dir>, now: u64, outs: &mut Vec<EditorOut>) {
-        if name == "menu" {
-            self.menu();
-            return;
-        }
-        let (dx, dy) = match dir {
-            Some(Dir::Left) => (-1, 0),
-            Some(Dir::Right) => (1, 0),
-            Some(Dir::Up) => (0, -1),
-            Some(Dir::Down) => (0, 1),
-            None => (0, 0),
-        };
-        match self.mode {
-            Mode::Select => match (name, dir) {
-                ("ok", _) => {
-                    self.zone = Zone::Bar;
-                    self.bar_index = if self.card().is_some() { MOVE_BUTTON } else { 0 };
-                }
-                ("back", _) => self.back(outs),
-                (_, Some(Dir::Up)) if !grid::has_beside(&self.work, &self.sel, -1) => {
-                    self.zone = Zone::Bar;
-                    self.bar_index = self.nearest_button();
-                }
-                (_, Some(_)) => {
-                    if let Some(n) = grid::neighbour(&self.work, &self.sel, dx, dy) {
-                        self.sel = n;
-                    }
-                }
-                _ => {}
-            },
-            Mode::Move => match (name, dir) {
-                ("back", _) => self.put_back(outs),
-                (_, Some(_)) => {
-                    let Some(card) = self.card() else { return };
-                    let (col, row) = self.move_to.unwrap_or((card.col, card.row));
-                    let cells = (grid::grid(&self.work).0, grid::row_count(&self.work));
-                    let (col, row) = grid::clamp_move(&card, cells, col + dx, row + dy);
-                    self.move_to = Some((col, row));
-                    self.ghost = self.footprint(card, (Some(col), Some(row), None, None));
-                }
-                ("ok", _) => {
-                    if let Some((col, row)) = self.move_to {
-                        self.place((Some(col), Some(row), None, None), now, outs);
-                    } else {
-                        self.put_down();
-                    }
-                }
-                _ => {}
-            },
-            Mode::Resize => match (name, dir) {
-                ("back", _) => self.put_back(outs),
-                ("ok", _) => self.put_down(),
-                (_, Some(_)) => {
-                    let r = grid::resize(&self.work, &self.sel, dx, dy);
-                    self.change(r, now, outs);
-                }
-                _ => {}
-            },
-        }
-    }
-
-    // ---- the pointer
-    fn card_at(&self, x: f32, y: f32) -> Option<String> {
-        grid::entries(&self.work).into_iter().rev().filter(|e| !e.hidden).find(|e| {
-            let r = self.rect(e);
-            x >= r.x as f32 && x < (r.x + r.w) as f32 && y >= r.y as f32 && y < (r.y + r.h) as f32
-        }).map(|e| e.id)
-    }
-
-    /// The corner handle of the chosen card.
-    fn corner_at(&self, x: f32, y: f32) -> bool {
-        self.sel_rect().is_some_and(|r| {
-            let (hx, hy) = ((r.x + r.w) as f32 - 52.0, (r.y + r.h) as f32 - 52.0);
-            x >= hx && x < hx + 44.0 && y >= hy && y < hy + 44.0
-        })
-    }
-
-    fn pointer_cell(&self, x: f32, y: f32) -> Option<Snap> {
-        let a = self.area();
-        if x < a.x as f32 || x >= (a.x + a.w) as f32 || y < a.y as f32 || y >= (a.y + a.h) as f32 {
-            return None;
-        }
-        let (cw, ch) = grid::cell_size_in(&self.work, a);
-        let gap = grid::grid(&self.work).1 as f64;
-        let col = ((x as f64 - a.x as f64) / (cw + gap)).floor() as i64;
-        let row = ((y as f64 - a.y as f64) / (ch + gap)).floor() as i64;
-        if self.mode == Mode::Resize {
-            let card = self.card()?;
-            return Some((None, None, Some(col - card.col + 1), Some(row - card.row + 1)));
-        }
-        Some((Some(col), Some(row), None, None))
-    }
-
-    fn place(&mut self, (col, row, span, rows): Snap, now: u64, outs: &mut Vec<EditorOut>) -> bool {
-        let result = grid::change(&self.work, &self.sel, col, row, span, rows);
-        let unchanged = matches!(&result, Err(Refusal::Edge)) && self.card().is_some_and(|e| {
-            col.is_none_or(|c| e.col == c) && row.is_none_or(|r| e.row == r)
-                && span.is_none_or(|w| e.span == w) && rows.is_none_or(|h| e.rows == h)
-                && !grid::overlaps(&self.work, &e)
-        });
-        if unchanged || self.change(result, now, outs) {
-            self.put_down();
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Click an open cell to place a held widget, or drag an existing widget.
-    /// Hover never changes selection on the way to the toolbar.
-    pub fn press_at(&mut self, x: f32, y: f32, focus: &mut Focus, now: u64, theme: &Value, metrics: &Metrics) -> Vec<EditorOut> {
-        let mut outs = Vec::new();
-        if self.saving { return outs; }
-        self.pointer_at = Some((x, y));
-        let hit = focus.click(x, y);
-        match self.zone {
-            Zone::Ask => {
-                if let Some(i) = hit.and_then(|id| id.0.checked_sub(ASK_ID)).filter(|&i| (i as usize) < ASK_ANSWERS.len()) {
-                    self.answer(i as usize, &mut outs);
-                }
-                return outs;
             }
-            Zone::Add | Zone::Size => {
-                if let Some(i) = hit.and_then(|id| id.0.checked_sub(ADD_ID)).filter(|&i| (i as usize) < self.options_len()) {
-                    self.add_index = i as usize;
-                    self.choose_option(now, theme, metrics, &mut outs);
-                } else {
-                    self.close_options();
+            (State::Resizing, _, Some(d)) => {
+                if let Some(goal) = self.goal() {
+                    self.aim(self.resized(goal, d), Some(delta(d)), now, &mut outs);
                 }
-                return outs;
             }
             _ => {}
         }
-        if let Some(i) = hit.and_then(|id| id.0.checked_sub(BAR_ID))
-            && let Some(b) = self.buttons().get(i as usize).filter(|b| b.enabled)
-        {
-            self.zone = Zone::Bar;
-            self.bar_index = i as usize;
-            self.press(b.id, now, theme, metrics, &mut outs);
-            return outs;
+        outs
+    }
+
+    // ---- what the pop-ups ask for
+    pub fn open(&mut self, popup: Popup) {
+        if self.state == State::On || matches!(self.state, State::Popup(_)) {
+            self.state = State::Popup(popup);
         }
-        if y >= BAR_Y && y < BAR_Y + self.bar_h() { return outs; }
-        if self.mode != Mode::Select {
-            if let Some(to) = self.pointer_cell(x, y)
-                && !self.place(to, now, &mut outs)
-                && self.mode == Mode::Move
-            {
-                self.move_to = to.0.zip(to.1);
-                self.ghost = self.card().and_then(|card| self.footprint(card, to));
-                self.say("Choose an open spot", now);
+    }
+
+    /// The pop-up is put away with nothing chosen from it.
+    pub fn close_popup(&mut self) {
+        if matches!(self.state, State::Popup(_)) {
+            self.state = State::On;
+        }
+    }
+
+    /// Move on the chosen widget (the dock is one; the status bar is not).
+    pub fn begin_move(&mut self) -> bool {
+        self.begin(State::Moving)
+    }
+
+    pub fn begin_resize(&mut self) -> bool {
+        self.begin(State::Resizing)
+    }
+
+    /// Remove on the chosen widget; the dock stays. The chosen one becomes the next widget in reading order.
+    pub fn remove(&mut self, now: u64) -> Vec<EditorOut> {
+        let mut outs = Vec::new();
+        self.state = State::On;
+        let Target::Widget(id) = self.target.clone() else { return outs };
+        let order = grid::order(&self.work);
+        match grid::remove(&self.work, &id) {
+            Ok(next) => {
+                let at = order.iter().position(|o| *o == id).unwrap_or(0);
+                let rest: Vec<&String> = order.iter().filter(|o| **o != id).collect();
+                self.target = rest.get(at.min(rest.len().saturating_sub(1))).map_or_else(|| Self::first(&next), |o| Target::Widget((*o).clone()));
+                self.work = next;
+                self.keep(&mut outs);
             }
-            return outs;
-        }
-        self.zone = Zone::Grid;
-        if self.card().is_some() && self.corner_at(x, y) {
-            self.drag = Some(Drag { x, y, size: true, on: false, to: None });
-        } else if let Some(id) = self.card_at(x, y) {
-            self.sel = id;
-            self.drag = Some(Drag { x, y, size: false, on: false, to: None });
+            Err(_) => self.refused((0, 0), now),
         }
         outs
     }
 
-    fn footprint(&self, mut e: Entry, to: Snap) -> Option<(Rect, bool)> {
-        e.col = to.0.unwrap_or(e.col);
-        e.row = to.1.unwrap_or(e.row);
-        e.span = to.2.unwrap_or(e.span);
-        e.rows = to.3.unwrap_or(e.rows);
-        if e.span < 1 || e.rows < 1 { return None; }
-        Some((self.rect(&e), grid::fits(&self.work, &e) && !grid::overlaps(&self.work, &e)))
-    }
-
-    /// Show the pointer's proposed footprint without changing the layout.
-    pub fn drag(&mut self, x: f32, y: f32) -> bool {
-        let moved = self.pointer_at.replace((x, y)) != Some((x, y));
-        if self.mode == Mode::Move && !moved { return false; }
-        let area = self.area();
-        let to = if let Some(d) = &mut self.drag {
-            let (dx, dy) = (x - d.x, y - d.y);
-            if !d.on && dx.abs() + dy.abs() < 10.0 {
-                return false;
-            }
-            d.on = true;
-            let to = if d.size {
-                grid::snap_resize(&self.work, area, &self.sel, dx, dy).map(|(s, r)| (None, None, Some(s), Some(r)))
-            } else {
-                grid::snap_move(&self.work, area, &self.sel, dx, dy).map(|(c, r)| (Some(c), Some(r), None, None))
-            };
-            d.to = to;
-            to
-        } else if self.mode != Mode::Select && self.zone == Zone::Grid {
-            let to = self.pointer_cell(x, y);
-            if self.mode == Mode::Move {
-                self.move_to = to.and_then(|(col, row, _, _)| col.zip(row));
-            }
-            to
-        } else {
-            None
+    /// Add widget: a card of `kind` at the "+" spot, at the largest size of its ladder that fits there and that it can be drawn in.
+    pub fn add(&mut self, kind: &str, now: u64) -> Vec<EditorOut> {
+        let mut outs = Vec::new();
+        self.state = State::On;
+        let Some(spot) = grid::free_spot(&self.work) else {
+            self.refused((0, 0), now);
+            return outs;
         };
-        let ghost = to.and_then(|t| self.footprint(self.card()?, t));
-        if self.ghost == ghost { return false; }
-        self.ghost = ghost;
-        true
+        let holds = |e: &Entry| dashboard_sizes::holds(&e.kind, self.rect(e), &self.metrics);
+        match grid::add_at(&self.work, kind, spot, &holds) {
+            Ok((next, id)) => {
+                self.work = next;
+                self.target = Target::Widget(id);
+                self.keep(&mut outs);
+            }
+            Err(_) => self.refused((0, 0), now),
+        }
+        outs
     }
 
-    pub fn cancel_pointer(&mut self) -> bool {
+    /// "Undo changes": Home is as it was on entry.
+    pub fn undo_changes(&mut self) -> Vec<EditorOut> {
+        let mut outs = Vec::new();
+        self.step = None;
         self.drag = None;
-        // The Magic Remote hides its cursor on a key press, not when the tile is put back.
-        self.move_to.is_none() && self.ghost.take().is_some()
+        self.state = State::On;
+        self.work = self.entry.clone();
+        if let Target::Widget(id) = &self.target
+            && grid::find(&self.work, id).is_none()
+        {
+            self.target = Self::first(&self.work);
+        }
+        if self.work != self.kept {
+            self.kept = self.work.clone();
+            outs.push(EditorOut::Keep(self.work.clone()));
+        }
+        outs
     }
 
-    pub fn release(&mut self, now: u64) -> Option<EditorOut> {
-        let d = self.drag.take()?;
-        self.ghost = None;
-        let to = d.to.filter(|_| d.on)?;
-        match grid::change(&self.work, &self.sel, to.0, to.1, to.2, to.3) {
-            Ok((layout, _)) => {
-                self.history.push(std::mem::replace(&mut self.work, layout));
-                Some(EditorOut::Preview(self.work.clone()))
+    // ---- the pointer
+    fn target_at(&self, x: f32, y: f32) -> Option<Target> {
+        let inside = |r: Rect| x >= r.x as f32 && x < (r.x + r.w) as f32 && y >= r.y as f32 && y < (r.y + r.h) as f32;
+        if let Some(e) = grid::entries(&self.work).into_iter().rev().find(|e| !e.hidden && inside(self.rect(e))) {
+            return Some(Target::Widget(e.id));
+        }
+        inside(self.bar_rect()).then_some(Target::StatusBar)
+    }
+
+    fn corner_at(&self, x: f32, y: f32) -> Option<(i64, i64)> {
+        CORNERS.into_iter().find(|&c| self.handle(c).is_some_and(|r| x >= r.x as f32 && x < (r.x + r.w) as f32 && y >= r.y as f32 && y < (r.y + r.h) as f32))
+    }
+
+    /// A press: chooses what is under it and starts a drag; while resizing a corner handle starts the resize, and anywhere else keeps it.
+    pub fn press_at(&mut self, x: f32, y: f32, now: u64) -> Vec<EditorOut> {
+        let mut outs = Vec::new();
+        self.touch(now);
+        match self.state {
+            State::Popup(_) => {}
+            State::Moving => self.keep(&mut outs),
+            State::Resizing => match self.corner_at(x, y) {
+                Some(c) => self.drag = Some(Drag { x, y, grab: Grab::Corner(c), on: false }),
+                None => self.keep(&mut outs),
+            },
+            State::On => {
+                if let Some(t) = self.target_at(x, y) {
+                    self.target = t;
+                    self.drag = Some(Drag { x, y, grab: Grab::Press, on: false });
+                }
             }
-            Err(e) => {
-                self.turned_down(&e, now);
-                None
+        }
+        outs
+    }
+
+    /// The pointer moved with a button down: past a few pixels a press on a widget carries it, a corner handle resizes it. Neighbours glide aside.
+    pub fn drag(&mut self, x: f32, y: f32, now: u64) -> Vec<EditorOut> {
+        let mut outs = Vec::new();
+        let Some(d) = &mut self.drag else { return outs };
+        let (dx, dy) = (x - d.x, y - d.y);
+        if !d.on && dx.abs() + dy.abs() < DRAG_PX {
+            return outs;
+        }
+        d.on = true;
+        let grab = d.grab;
+        let grab = match grab {
+            Grab::Press if self.entry().is_some() && self.begin(State::Moving) => Grab::Move,
+            Grab::Press => {
+                self.drag = None;
+                return outs;
             }
+            g => g,
+        };
+        if let Some(d) = &mut self.drag {
+            d.grab = grab;
         }
-    }
-
-    /// Time passed: the toast and the refusal flash end.
-    pub fn tick(&mut self, now: u64) -> bool {
-        let mut changed = false;
-        if !self.toast.is_empty() && now >= self.toast_until {
-            self.toast.clear();
-            changed = true;
+        let Some(step) = &self.step else { return outs };
+        let Target::Widget(id) = &self.target else { return outs };
+        let Some(start) = grid::find(&step.base, id) else { return outs };
+        let goal = match grab {
+            Grab::Corner(c) => Some(grid::snap_corner(&step.base, self.area, &Entry { col: step.goal.col, row: step.goal.row, span: step.goal.span, rows: step.goal.rows, ..start }, c, dx, dy)),
+            _ => grid::snap_move(&step.base, self.area, id, dx, dy).map(|(col, row)| Place { col, row, ..start.place() }),
+        };
+        if let Some(goal) = goal {
+            self.aim(goal, None, now, &mut outs);
         }
-        if self.refused_until > 0 && now >= self.refused_until {
-            self.refused_until = 0;
-            changed = true;
+        outs
+    }
+
+    /// The button went up: a press that did not move opens the element's pop-up; a carried widget is put down and kept; a resize stays open.
+    pub fn release(&mut self, now: u64) -> Vec<EditorOut> {
+        let mut outs = Vec::new();
+        let Some(d) = self.drag.take() else { return outs };
+        self.touch(now);
+        match (d.grab, d.on) {
+            (Grab::Press, false) => self.open(Popup::Element),
+            (Grab::Move, _) => self.keep(&mut outs),
+            _ => {}
         }
-        changed
+        outs
     }
 
-    pub fn due_at(&self) -> Option<u64> {
-        [if self.toast.is_empty() { None } else { Some(self.toast_until) }, if self.refused_until > 0 { Some(self.refused_until) } else { None }].into_iter().flatten().min()
-    }
-
-    pub fn refused(&self) -> bool {
-        self.refused_until > 0
-    }
-
-    pub fn hint_words(&self) -> &'static str {
-        if self.saving { return "Saving dashboard…"; }
-        if !self.issue.is_empty() { return self.issue; }
-        match (self.zone, self.mode) {
-            (Zone::Add, _) => "Choose a widget",
-            (Zone::Size, _) => "Choose a size",
-            (_, Mode::Move) => "Point and click, or use arrows then OK",
-            (_, Mode::Resize) => "Adjust the highlighted corner",
-            _ if self.start.is_new() && !self.has_widget() => "Choose Add to place your first widget",
-            _ if self.start.guided() => "Move, Size or Remove. Finish when ready.",
-            _ => "Select a widget to move or resize it",
-        }
-    }
-
-    pub fn state(&self) -> Value {
-        json!({"mode": self.mode_name(), "zone": self.zone_name(), "sel": self.sel, "dirty": self.dirty(), "toast": self.toast, "barIndex": self.bar_index, "addIndex": self.add_index,
-               "history": self.history.len(), "askIndex": self.ask_index})
+    /// The pointer went away (the Magic Remote hides its cursor on a key); whether a gesture was dropped.
+    pub fn cancel_pointer(&mut self) -> bool {
+        self.drag.take().is_some()
     }
 }
 
@@ -928,16 +610,19 @@ impl Editor {
 mod tests {
     use super::*;
 
-    fn free() -> Value {
+    fn roomy() -> Value {
         json!({"safe": {"x": 64, "y": 54}, "grid": {"cols": 12, "gutter": 20, "rows": 16}, "statusBar": {"height": 60, "gap": 20, "left": [], "right": []},
-            "widgets": [{"id": "clock", "type": "clock", "col": 0, "row": 0, "span": 4, "rows": 4}, {"id": "home", "type": "homeassistant", "col": 0, "row": 4, "span": 4, "rows": 5, "title": "At home"},
-                        {"id": "news", "type": "news", "col": 4, "row": 0, "span": 5, "rows": 9, "hidden": true}, {"id": "weather", "type": "weather", "col": 9, "row": 0, "span": 3, "rows": 9},
+            "widgets": [{"id": "clock", "type": "clock", "col": 0, "row": 0, "span": 3, "rows": 4}, {"id": "weather", "type": "weather", "col": 3, "row": 0, "span": 3, "rows": 4},
+                        {"id": "edge", "type": "weather", "col": 9, "row": 0, "span": 3, "rows": 4},
                         {"id": "dock", "type": "dock", "col": 0, "row": 9, "span": 12, "rows": 7, "tile": 120, "gap": 16, "padY": 40, "fade": 110}]})
     }
 
-    fn keys(ed: &mut Editor, names: &[&str], now: u64) -> Vec<EditorOut> {
-        let theme = lumatv_tokens::Tokens::shipped();
-        let metrics = Metrics::nominal(ed.scale);
+    fn cells(ed: &Editor, id: &str) -> (i64, i64, i64, i64) {
+        let p = grid::find(ed.layout(), id).unwrap().place();
+        (p.col, p.row, p.span, p.rows)
+    }
+
+    fn press(ed: &mut Editor, names: &[&str], now: u64) -> Vec<EditorOut> {
         let mut outs = Vec::new();
         for n in names {
             let dir = match *n {
@@ -947,161 +632,180 @@ mod tests {
                 "right" => Some(Dir::Right),
                 _ => None,
             };
-            outs.extend(ed.key(n, dir, now, theme.json(), &metrics));
+            outs.extend(ed.key(n, dir, now));
         }
         outs
     }
 
-    fn numbers(l: &Value, id: &str) -> (i64, i64, i64, i64) {
-        let e = grid::find(l, id).unwrap();
-        (e.col, e.row, e.span, e.rows)
+    fn open_move(ed: &mut Editor, now: u64) {
+        press(ed, &["ok"], now);
+        assert_eq!(ed.popup(), Some(Popup::Element));
+        assert!(ed.begin_move());
     }
 
     #[test]
-    fn a_held_card_travels_over_occupied_cells_but_can_only_land_on_an_open_one() {
-        let mut ed = Editor::new(&free(), "clock", 0, 1.0);
-        let original = ed.work.clone();
-        assert!(keys(&mut ed, &["ok", "ok", "down", "left"], 100).is_empty());
-        let mut target = ed.card().unwrap();
-        target.row = 1;
-        assert_eq!(ed.ghost, Some((ed.rect(&target), false)));
-        assert!(!ed.cancel_pointer(), "hiding the cursor must not erase the remote target");
-        assert!(keys(&mut ed, &["ok"], 200).is_empty());
-        assert_eq!(ed.mode, Mode::Move);
-        assert_eq!(ed.ghost, Some((ed.rect(&target), false)));
-        assert_eq!(ed.toast, "At home is in the way");
-        assert!(ed.refused());
-        for col in 1..=4 {
-            assert!(keys(&mut ed, &["right"], 300).is_empty());
-            target.col = col;
-            assert_eq!(ed.ghost, Some((ed.rect(&target), col == 4)));
-        }
-        assert_eq!(ed.work, original);
-        let outs = keys(&mut ed, &["ok"], 400);
-        assert!(matches!(outs.as_slice(), [EditorOut::Preview(l)] if numbers(l, "clock") == (4, 1, 4, 4)));
-        assert_eq!(ed.mode, Mode::Select);
-        assert!(ed.ghost.is_none());
-        keys(&mut ed, &["ok", "right", "right", "right", "ok"], 500);
-        assert_eq!(ed.work, original, "Undo restores the pick-up position in one step");
+    fn a_move_pushes_the_neighbour_aside_and_back_puts_everything_where_it_was() {
+        let mut ed = Editor::new(&roomy(), "clock", 0, 1.0);
+        open_move(&mut ed, 10);
+        assert!(press(&mut ed, &["right"], 20).iter().all(|o| matches!(o, EditorOut::Preview(_))));
+        assert_eq!((cells(&ed, "clock"), cells(&ed, "weather")), ((1, 0, 3, 4), (4, 0, 3, 4)));
+        press(&mut ed, &["left"], 30);
+        assert_eq!(cells(&ed, "weather"), (3, 0, 3, 4), "moving back lets the neighbour return");
+        press(&mut ed, &["right", "right"], 40);
+        let outs = press(&mut ed, &["back"], 50);
+        assert!(matches!(outs.as_slice(), [EditorOut::Preview(_)]) && !ed.dirty(), "Back undoes the step");
+        assert_eq!(ed.state(), State::On);
+        open_move(&mut ed, 60);
+        press(&mut ed, &["right"], 70);
+        let outs = press(&mut ed, &["ok"], 80);
+        assert!(matches!(outs.as_slice(), [EditorOut::Keep(l)] if *l == *ed.layout()));
+        assert_eq!(ed.kept(), ed.layout());
+        assert!(ed.dirty());
     }
 
     #[test]
-    fn back_puts_a_held_card_back_without_an_undo_step() {
-        let mut ed = Editor::new(&free(), "clock", 0, 1.0);
-        keys(&mut ed, &["ok", "ok", "right", "back"], 100);
-        assert_eq!(ed.mode, Mode::Select);
-        assert_eq!(numbers(&ed.work, "clock"), (0, 0, 4, 4));
+    fn a_step_with_no_room_bumps_and_changes_nothing() {
+        let mut ed = Editor::new(&roomy(), "clock", 0, 1.0);
+        open_move(&mut ed, 10);
+        assert!(press(&mut ed, &["left"], 20).is_empty());
+        assert_eq!(ed.bump(), Some(Bump { dir: (-1, 0), until: 20 + BUMP_MS }));
+        assert!(ed.tick(20 + BUMP_MS).0 && ed.bump().is_none());
+        press(&mut ed, &["right", "right", "right"], 30);
+        assert_eq!((cells(&ed, "clock"), cells(&ed, "weather")), ((3, 0, 3, 4), (6, 0, 3, 4)));
+        let before = ed.layout().clone();
+        assert!(press(&mut ed, &["right"], 40).is_empty(), "the chain would push the last widget off the grid");
+        assert_eq!((*ed.layout() == before, ed.bump().map(|b| b.dir)), (true, Some((1, 0))));
+    }
+
+    #[test]
+    fn an_arrow_grows_or_shrinks_the_side_it_points_at_and_a_widget_at_the_grid_edge_resizes_from_its_other_side() {
+        let mut ed = Editor::new(&roomy(), "clock", 0, 1.0);
+        press(&mut ed, &["ok"], 1);
+        assert!(ed.begin_resize());
+        press(&mut ed, &["right"], 2);
+        assert_eq!((cells(&ed, "clock"), cells(&ed, "weather")), ((0, 0, 4, 4), (4, 0, 3, 4)));
+        press(&mut ed, &["left", "left", "left"], 3);
+        assert_eq!(cells(&ed, "clock").2, 2);
+        assert!(press(&mut ed, &["left"], 4).is_empty() && ed.bump().is_some(), "below the smallest size nothing changes");
+        press(&mut ed, &["down"], 5);
+        assert_eq!(cells(&ed, "clock").3, 5);
+        press(&mut ed, &["back"], 6);
         assert!(!ed.dirty());
-        assert!(ed.ghost.is_none());
-        assert!(!ed.buttons().iter().any(|b| b.id == "undo" && b.enabled));
+        press(&mut ed, &["right", "right", "ok"], 7);
+        assert_eq!(ed.target(), &Target::Widget("edge".into()));
+        assert!(ed.begin_resize());
+        press(&mut ed, &["left"], 8);
+        assert_eq!(cells(&ed, "edge"), (8, 0, 4, 4));
+        press(&mut ed, &["right"], 9);
+        assert_eq!(cells(&ed, "edge"), (9, 0, 3, 4));
     }
 
     #[test]
-    fn pointer_motion_retargets_a_move_but_a_parked_cursor_does_not() {
-        let mut ed = Editor::new(&free(), "clock", 0, 1.0);
-        keys(&mut ed, &["ok", "ok"], 100);
-        let mut target = ed.card().unwrap();
-        target.col = 1;
-        let r = ed.rect(&target);
-        let (x, y) = (r.x as f32 + 2.0, r.y as f32 + 2.0);
-        assert!(ed.drag(x, y));
-        keys(&mut ed, &["down"], 200);
-        target.row = 1;
-        assert_eq!(ed.ghost, Some((ed.rect(&target), false)));
-        assert!(!ed.drag(x, y));
-        assert_eq!(ed.ghost, Some((ed.rect(&target), false)));
-        assert!(ed.drag(x + 1.0, y));
-        assert!(!ed.cancel_pointer());
-        let outs = keys(&mut ed, &["ok"], 300);
-        assert!(matches!(outs.as_slice(), [EditorOut::Preview(l)] if numbers(l, "clock") == (1, 0, 4, 4)));
+    fn smart_home_is_not_sized_below_what_its_cell_holds_at_the_text_size() {
+        let layout = json!({"grid": {"cols": 12, "gutter": 20, "rows": 16}, "widgets": [{"id": "smart", "type": "onhome", "col": 0, "row": 0, "span": 6, "rows": 5, "title": "Smart home"}]});
+        let mut big = Editor::new(&layout, "smart", 0, 2.0);
+        assert!(big.begin_resize());
+        assert!(press(&mut big, &["up"], 1).is_empty(), "five rows leave no room to take one away at 200 % text");
+        assert!(big.bump().is_some());
+        press(&mut big, &["down"], 2);
+        assert_eq!(cells(&big, "smart").3, 6);
+        let mut normal = Editor::new(&layout, "smart", 0, 1.0);
+        assert!(normal.begin_resize());
+        assert!(!press(&mut normal, &["up"], 1).is_empty(), "the same card may lose a row at 100 %");
     }
 
     #[test]
-    fn a_cell_resize_can_still_be_saved() {
-        let mut ed = Editor::new(&free(), "clock", 0, 1.0);
-        keys(&mut ed, &["ok", "ok", "right", "ok"], 100);
-        keys(&mut ed, &["ok", "right", "ok"], 200);
-        assert_eq!(ed.zone, Zone::Size);
-        let count = ed.options_len();
-        keys(&mut ed, &vec!["down"; count], 300);
-        assert_eq!(ed.option(ed.add_index).0, "Adjust by cell");
-        keys(&mut ed, &["ok", "right", "ok"], 400);
-        assert_eq!(numbers(&ed.work, "clock"), (1, 0, 5, 4));
-        keys(&mut ed, &["ok"], 500);
-        keys(&mut ed, &["right"; 8], 510);
-        let outs = keys(&mut ed, &["ok"], 520);
-        assert!(matches!(outs.last(), Some(EditorOut::Save(l)) if numbers(l, "clock") == (1, 0, 5, 4)));
+    fn a_new_widget_lands_at_the_first_free_spot_and_is_chosen() {
+        let mut ed = Editor::new(&roomy(), "clock", 0, 1.0);
+        assert_eq!(ed.plus_place().map(|p| (p.col, p.row)), Some((6, 0)));
+        press(&mut ed, &["menu"], 1);
+        assert_eq!(ed.popup(), Some(Popup::Plus));
+        let outs = ed.add("clock", 2);
+        assert!(matches!(outs.as_slice(), [EditorOut::Keep(_)]));
+        assert_eq!(cells(&ed, "clock-2").0, 6);
+        assert_eq!(cells(&ed, "clock-2").1, 0);
+        assert_eq!(ed.target(), &Target::Widget("clock-2".into()));
+        assert!(ed.dirty());
     }
 
     #[test]
-    fn dashboard_guide_remote_uses_real_add_size_move_remove_and_undo() {
-        let original = free();
-        let mut ed = Editor::draft(&original, &grid::dock_only(&original), Start::Replay, 0, 1.0);
-        assert_eq!((ed.zone, ed.bar_index), (Zone::Bar, 0));
-        assert!(!ed.has_widget() && !ed.can_save());
-        assert!(keys(&mut ed, &["ok", "ok"], 100).is_empty());
-        assert_eq!(ed.zone, Zone::Size);
-        assert!(ed.option(0).0.contains("Clock"));
-        let chosen = ed.sizes[0].size;
-        keys(&mut ed, &["ok", "right", "ok"], 200);
-        assert_eq!(ed.mode, Mode::Select);
-        assert_eq!(numbers(&ed.work, "clock"), (1, 0, chosen.0, chosen.1));
-        keys(&mut ed, &["ok", "right", "ok", "back", "right", "ok"], 300);
-        assert!(!ed.has_widget());
-        keys(&mut ed, &["right", "ok"], 400);
-        assert!(ed.has_widget());
-        assert!(keys(&mut ed, &["back", "ok"], 500).is_empty(), "Keep editing is the safe default");
-        let outs = keys(&mut ed, &["back", "right", "ok"], 600);
-        assert!(matches!(outs.as_slice(), [EditorOut::Leave]));
-        assert_eq!(ed.orig, original);
+    fn removing_keeps_the_dock_and_chooses_the_next_widget() {
+        let mut ed = Editor::new(&roomy(), "weather", 0, 1.0);
+        let outs = ed.remove(1);
+        assert!(matches!(outs.as_slice(), [EditorOut::Keep(_)]) && grid::find(ed.layout(), "weather").is_none());
+        assert_eq!(ed.target(), &Target::Widget("edge".into()));
+        press(&mut ed, &["up"], 2);
+        assert_eq!(ed.target(), &Target::StatusBar);
+        press(&mut ed, &["down"], 3);
+        assert_eq!(ed.target(), &Target::Widget("clock".into()));
+        let mut dock = Editor::new(&roomy(), "dock", 0, 1.0);
+        assert!(dock.remove(1).is_empty() && dock.bump().is_some() && grid::find(dock.layout(), "dock").is_some());
+        let outs = ed.undo_changes();
+        assert!(matches!(outs.as_slice(), [EditorOut::Keep(_)]) && !ed.dirty() && grid::find(ed.layout(), "weather").is_some());
+        assert!(ed.undo_changes().is_empty());
     }
 
     #[test]
-    fn dashboard_guide_pointer_selects_size_then_places_at_the_clicked_cell() {
-        let original = free();
-        let mut ed = Editor::draft(&original, &grid::dock_only(&original), Start::FirstRun, 0, 2.0);
-        let mut f = Focus::new();
-        let scope = Scope(83);
-        f.open_modal(scope);
-        let theme = lumatv_tokens::Tokens::shipped();
-        let metrics = Metrics::nominal(ed.scale);
-        let click = |ed: &mut Editor, f: &mut Focus, (x, y): (f32, f32)| {
-            ed.register(f, scope);
-            ed.press_at(x, y, f, 100, theme.json(), &metrics)
-        };
-        let at = ed.buttons()[0].frame.centre();
-        click(&mut ed, &mut f, at);
-        let at = ed.option_frame(0).centre();
-        click(&mut ed, &mut f, at);
-        assert_eq!(ed.zone, Zone::Size);
-        assert!(!ed.has_widget());
-        let at = ed.option_frame(0).centre();
-        let chosen = ed.sizes[0].size;
-        click(&mut ed, &mut f, at);
-        let a = ed.area();
-        let stride = grid::cell_size_in(&ed.work, a).0 as f32 + grid::grid(&ed.work).1 as f32;
-        assert!(ed.drag(a.x as f32 + stride * 2.0 + 1.0, a.y as f32 + 1.0));
-        let at = (a.x as f32 + stride * 2.0 + 1.0, a.y as f32 + 1.0);
-        click(&mut ed, &mut f, at);
-        assert_eq!(numbers(&ed.work, "clock"), (2, 0, chosen.0, chosen.1));
-        assert_eq!(ed.mode, Mode::Select);
-        assert!(ed.ghost.is_none());
+    fn editing_ends_by_itself_after_three_minutes_without_a_key_and_a_key_after_a_pause_shows_the_cue() {
+        let mut ed = Editor::new(&roomy(), "clock", 0, 1.0);
+        assert!(ed.wiggling());
+        assert!(ed.tick(WIGGLE_MS).0 && !ed.wiggling());
+        press(&mut ed, &["right"], 10_000);
+        assert!(ed.cue());
+        assert_eq!(ed.due_at(), Some(10_000 + CUE_MS));
+        assert!(ed.tick(10_000 + CUE_MS).0 && !ed.cue());
+        press(&mut ed, &["right"], 10_500);
+        assert!(!ed.cue(), "a key soon after another is not a return from idle");
+        assert!(ed.tick(10_500 + IDLE_LEAVE_MS - 1).1.is_empty());
+        assert_eq!(ed.tick(10_500 + IDLE_LEAVE_MS).1, vec![EditorOut::Leave]);
+        let mut moving = Editor::new(&roomy(), "clock", 0, 1.0);
+        open_move(&mut moving, 1);
+        press(&mut moving, &["right"], 2);
+        let outs = moving.tick(2 + IDLE_LEAVE_MS).1;
+        assert!(matches!(outs.as_slice(), [EditorOut::Preview(_), EditorOut::Leave]) && !moving.dirty(), "a step in flight is undone, not kept");
     }
 
     #[test]
-    fn a_drag_moves_a_card_by_whole_cells() {
-        let mut ed = Editor::new(&free(), "clock", 0, 1.0);
-        let mut f = Focus::new();
-        let r = ed.sel_rect().unwrap();
-        let (x, y) = (r.x as f32 + 40.0, r.y as f32 + 40.0);
-        let theme = lumatv_tokens::Tokens::shipped();
-        ed.press_at(x, y, &mut f, 0, theme.json(), &Metrics::nominal(1.0));
-        let (cw, ch) = grid::cell_size_in(&ed.work, ed.area());
-        assert!(ed.drag(x, y + ch as f32 + 20.0));
-        assert!(ed.ghost.is_some_and(|g| !g.1));
-        assert!(ed.drag(x + cw as f32 + 20.0, y));
-        assert!(ed.ghost.is_some_and(|g| g.1));
-        assert!(matches!(ed.release(10), Some(EditorOut::Preview(_))));
-        assert_eq!(numbers(&ed.work, "clock").0, 1);
+    fn a_pop_up_holds_the_keys_and_back_with_nothing_open_leaves() {
+        let mut ed = Editor::new(&roomy(), "clock", 0, 1.0);
+        press(&mut ed, &["ok"], 1);
+        assert!(press(&mut ed, &["right", "back"], 2).is_empty() && ed.popup().is_some());
+        ed.close_popup();
+        assert_eq!(press(&mut ed, &["back"], 3), vec![EditorOut::Leave]);
+    }
+
+    #[test]
+    fn the_pointer_carries_a_widget_a_cell_at_a_time_and_a_click_opens_its_pop_up() {
+        let mut ed = Editor::new(&roomy(), "clock", 0, 1.0);
+        let r = ed.rect(&grid::find(ed.layout(), "clock").unwrap());
+        let (x, y) = (r.x as f32 + 20.0, r.y as f32 + 20.0);
+        assert!(ed.press_at(x, y, 1).is_empty());
+        assert!(ed.release(2).is_empty() && ed.popup() == Some(Popup::Element), "a click is an OK");
+        ed.close_popup();
+        ed.press_at(x, y, 3);
+        assert!(ed.drag(x + 3.0, y, 4).is_empty(), "a few pixels are still a click");
+        let stride = (r.w as f32 + 20.0) / 3.0;
+        assert!(!ed.drag(x + stride, y, 5).is_empty());
+        assert_eq!((ed.state(), cells(&ed, "clock"), cells(&ed, "weather")), (State::Moving, (1, 0, 3, 4), (4, 0, 3, 4)));
+        let outs = ed.release(6);
+        assert!(matches!(outs.as_slice(), [EditorOut::Keep(_)]) && ed.state() == State::On);
+        assert!(ed.press_at(5.0, 5.0, 7).is_empty());
+        assert_eq!(ed.target(), &Target::StatusBar);
+    }
+
+    #[test]
+    fn a_corner_handle_resizes_while_resizing_and_a_click_elsewhere_keeps_it() {
+        let mut ed = Editor::new(&roomy(), "clock", 0, 1.0);
+        assert!(ed.handle((1, 1)).is_none(), "the handles are only there while resizing");
+        assert!(ed.begin_resize());
+        let h = ed.handle((1, 1)).unwrap();
+        let (x, y) = ((h.x + h.w / 2) as f32, (h.y + h.h / 2) as f32);
+        ed.press_at(x, y, 1);
+        let stride = (ed.rect(&grid::find(ed.layout(), "clock").unwrap()).w as f32 + 20.0) / 3.0;
+        ed.drag(x + stride, y, 2);
+        assert_eq!(cells(&ed, "clock"), (0, 0, 4, 4));
+        assert!(ed.release(3).is_empty() && ed.state() == State::Resizing);
+        let outs = ed.press_at(900.0, 900.0, 4);
+        assert!(matches!(outs.as_slice(), [EditorOut::Keep(_)]) && ed.state() == State::On);
     }
 }

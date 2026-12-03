@@ -250,7 +250,6 @@ pub struct Shell {
     theme_default_scale: f32,
     /// The working layout file Settings has seen, as distinct from an editor preview.
     settings_layout: Option<std::rc::Rc<Value>>,
-    dashboard_entry: bool,
     home_surface: HomeSurface,
     /// The Cameras app (the grid, the full view, the strip, the sheet, the options page): a kind of its own over the panels.
     cameras: Cameras,
@@ -375,7 +374,6 @@ impl Shell {
             lab: crate::lab::host::LabHost::new(system_z + crate::kit::z::LAB),
             guide: crate::guide::host::GuideHost::new(system_z + crate::kit::z::GUIDE),
             settings_layout: home.layout_file.clone(),
-            dashboard_entry: false,
             theme_base: theme.clone(),
             theme_default_scale: kit.text_scale,
             theme_preview: None,
@@ -752,15 +750,6 @@ impl Shell {
                             self.redraw = true;
                         }
                         crate::home::model::Request::SettingsPage(page) => acts.push(Act::Log(format!("home asks for settings at {page}"))),
-                        crate::home::model::Request::DashboardName(text) => {
-                            let mut out = Vec::new();
-                            let ask = crate::panels::layer::TextAsk { prompt: "Name your dashboard", text: &text, secret: false, purpose: crate::panels::ime::PURPOSE_NAME };
-                            self.dashboard_entry = self.panels.ask_text_purpose(ask, &self.kinds, now, &mut out);
-                            if !self.dashboard_entry {
-                                self.home.dashboard_typed(None, &mut out);
-                            }
-                            for e in out { self.carry(e, now, acts); }
-                        }
                         crate::home::model::Request::Settings => acts.push(Act::Log("home asks for settings".into())),
                         crate::home::model::Request::Notifications | crate::home::model::Request::NotificationsAt(_) => acts.push(Act::Log("home asks for notifications".into())),
                         // a camera item of the smart-home card: the viewer at full size, opened on the picture the card shows of it
@@ -897,12 +886,7 @@ impl Shell {
         }
         // A keyboard answer belongs only to the screen that asked for it.
         for typed in self.panels.take_typed() {
-            if std::mem::take(&mut self.dashboard_entry) {
-                let mut out = Vec::new();
-                self.home.dashboard_typed(match &typed { Typed::Entered(text) => Some(text), Typed::Cancelled => None }, &mut out);
-                for e in out { self.carry(e, now, acts); }
-                self.redraw = true;
-            } else if self.kinds.settings {
+            if self.kinds.settings {
                 match typed {
                     Typed::Entered(text) => {
                         for e in self.settings.entered(&text, now) {
@@ -1526,13 +1510,6 @@ impl Shell {
             if self.settings.take_redraw() {
                 self.redraw = true;
             }
-        }
-        if self.dashboard_entry && !self.home.dashboard_naming() {
-            let mut out = Vec::new();
-            self.panels.cancel_entry(&self.kinds, now, &mut out);
-            for e in out { self.carry(e, now, acts); }
-            self.panel_events(now, acts);
-            self.dashboard_entry = false;
         }
         if self.kinds.home && self.kinds.entry && !self.system_wants() {
             let mut out = Vec::new();
@@ -2178,15 +2155,6 @@ impl Shell {
                         self.carry(e, now, acts);
                     }
                 }
-                ShellRequest::DashboardDraft { profile, created, replay } => {
-                    let start = if replay { crate::home::dashboard::Start::Replay } else { crate::home::dashboard::Start::Create };
-                    if self.kinds.home && self.kinds.entry && self.home.queue_dashboard(&profile, created, start, "") {
-                        for e in self.settings.close(now) { self.carry(e, now, acts); }
-                        if !self.home.active {
-                            self.carry(Effect::Luna { tag: crate::system::layer::LAUNCH_TAG, uri: "luna://com.webos.applicationManager/launchDefaultApp".into(), payload: json!({"category": "home"}), subscribe: false }, now, acts);
-                        }
-                    }
-                }
                 ShellRequest::ReloadHome => {
                     if self.kinds.home {
                         self.carry(Effect::Read { tag: crate::home::model::LAYOUT_TAG, path: "theme/layout.json".into() }, now, acts);
@@ -2194,11 +2162,9 @@ impl Shell {
                 }
                 ShellRequest::CancelEntry => {
                     self.settings.entry_cancelled();
-                    if !self.dashboard_entry {
-                        let mut out = Vec::new();
-                        self.panels.cancel_entry(&self.kinds, now, &mut out);
-                        for e in out { self.carry(e, now, acts); }
-                    }
+                    let mut out = Vec::new();
+                    self.panels.cancel_entry(&self.kinds, now, &mut out);
+                    for e in out { self.carry(e, now, acts); }
                 }
                 ShellRequest::Wallpaper => {
                     if self.kinds.home {

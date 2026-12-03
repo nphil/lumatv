@@ -132,6 +132,43 @@ impl Entry {
     }
 }
 
+/// A widget's cells: the first column and row, how many columns and rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub col: i64,
+    pub row: i64,
+    pub span: i64,
+    pub rows: i64,
+}
+
+impl Entry {
+    pub fn place(&self) -> Place {
+        Place { col: self.col, row: self.row, span: self.span, rows: self.rows }
+    }
+}
+
+/// The side of a widget an arrow resizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Side {
+    /// `p` with this side moved a cell out (`grow`) or in.
+    pub fn moved(self, p: Place, grow: bool) -> Place {
+        let d = if grow { 1 } else { -1 };
+        match self {
+            Side::Right => Place { span: p.span + d, ..p },
+            Side::Left => Place { col: p.col - d, span: p.span + d, ..p },
+            Side::Down => Place { rows: p.rows + d, ..p },
+            Side::Up => Place { row: p.row - d, rows: p.rows + d, ..p },
+        }
+    }
+}
+
 /// The cards as JSON objects.
 pub fn widgets(layout: &Value) -> &[Value] {
     layout.get("widgets").and_then(Value::as_array).map_or(&[], Vec::as_slice)
@@ -276,11 +313,6 @@ fn with_widgets(layout: &Value, list: Vec<Value>) -> Value {
     l
 }
 
-/// Keep the shell and the Apps dock, not any of the current dashboard's cards.
-pub(super) fn dock_only(layout: &Value) -> Value {
-    with_widgets(layout, widgets(layout).iter().filter(|w| w.get("type").and_then(Value::as_str) == Some("dock")).cloned().collect())
-}
-
 fn to_json(e: &Entry, base: &Value) -> Value {
     let mut o = base.as_object().cloned().unwrap_or_default();
     o.insert("id".into(), json!(e.id));
@@ -421,11 +453,103 @@ pub(super) fn clamp_move(e: &Entry, (cols, rows): (i64, i64), col: i64, row: i64
     (clamp(col, 0, cols - e.span), clamp(row, 0, rows - e.rows))
 }
 
-/// One cell at the bottom right corner.
-pub fn resize(layout: &Value, id: &str, dspan: i64, drows: i64) -> Changed {
+/// Puts a widget at `to`. What was in its way moves aside the way the change pushes ([`push_for`]), and what that moves into another moves that on,
+/// so one change can glide several widgets. Nothing changes when a widget would have to leave the grid (`Full`), when `to` is outside the grid or
+/// where the widget is now (`Edge`), or when it is below the type's smallest and smaller than now (`Small`). A hidden widget takes no room.
+pub fn place(layout: &Value, id: &str, to: Place) -> Result<Value, Refusal> {
+    let before = entries(layout);
+    let at = before.iter().position(|o| o.id == id).ok_or(Refusal::Missing)?;
+    let e = &before[at];
+    let mover = e.with(to.col, to.row, to.span, to.rows);
+    if mover.place() == e.place() {
+        return Err(Refusal::Edge);
+    }
+    let m = e.min();
+    if to.span < 1 || to.rows < 1 || (to.span < e.span && to.span < m.0) || (to.rows < e.rows && to.rows < m.1) {
+        return Err(Refusal::Small(e.clone()));
+    }
+    if !fits(layout, &mover) {
+        return Err(Refusal::Edge);
+    }
+    let push = push_for(e.place(), to);
+    let mut now = before.clone();
+    now[at] = mover;
+    let mut queue = vec![at];
+    while let Some(p) = queue.pop() {
+        let pusher = now[p].clone();
+        for (k, n) in now.iter_mut().enumerate() {
+            if k == at || k == p || n.hidden || !n.overlaps(&pusher) {
+                continue;
+            }
+            match push {
+                (1, 0) => n.col = pusher.col + pusher.span,
+                (-1, 0) => n.col = pusher.col - n.span,
+                (0, 1) => n.row = pusher.row + pusher.rows,
+                _ => n.row = pusher.row - n.rows,
+            }
+            if !fits(layout, n) {
+                return Err(Refusal::Full);
+            }
+            queue.push(k);
+        }
+    }
+    let mut list = widgets(layout).to_vec();
+    for (was, is) in before.iter().zip(&now) {
+        if was.place() != is.place() {
+            let i = index_of(layout, &is.id).ok_or(Refusal::Missing)?;
+            list[i] = to_json(is, &list[i]);
+        }
+    }
+    Ok(with_widgets(layout, list))
+}
+
+/// The way a change from `from` to `to` pushes what is in its way: the side that grew most (right, left, bottom, top when equal), or for a move the
+/// way it went.
+pub fn push_for(from: Place, to: Place) -> (i64, i64) {
+    let grew = [
+        (to.col + to.span - (from.col + from.span), (1, 0)),
+        (from.col - to.col, (-1, 0)),
+        (to.row + to.rows - (from.row + from.rows), (0, 1)),
+        (from.row - to.row, (0, -1)),
+    ];
+    grew.iter().filter(|g| g.0 > 0).fold(None, |best: Option<&(i64, (i64, i64))>, g| if best.is_none_or(|b| g.0 > b.0) { Some(g) } else { best }).map_or((1, 0), |g| g.1)
+}
+
+/// The widget moved `dx` columns and `dy` rows.
+pub fn shift(layout: &Value, id: &str, dx: i64, dy: i64) -> Result<Value, Refusal> {
     let e = find(layout, id).ok_or(Refusal::Missing)?;
+    place(layout, id, Place { col: e.col + dx, row: e.row + dy, ..e.place() })
+}
+
+/// One side of a widget moved a cell out (`grow`) or in.
+pub fn resize_side(layout: &Value, id: &str, side: Side, grow: bool) -> Result<Value, Refusal> {
+    let e = find(layout, id).ok_or(Refusal::Missing)?;
+    place(layout, id, side.moved(e.place(), grow))
+}
+
+/// The first cell that no widget covers, left to right then top to bottom: where a new widget goes.
+pub fn free_spot(layout: &Value) -> Option<(i64, i64)> {
     let (cols, _) = grid(layout);
-    change(layout, id, None, None, Some(clamp(e.span + dspan, 1, cols - e.col)), Some(clamp(e.rows + drows, 1, row_count(layout) - e.row)))
+    let taken: Vec<Entry> = entries(layout).into_iter().filter(|e| !e.hidden).collect();
+    (0..row_count(layout)).flat_map(|row| (0..cols).map(move |col| (col, row))).find(|&(col, row)| !taken.iter().any(|e| e.col <= col && col < e.col + e.span && e.row <= row && row < e.row + e.rows))
+}
+
+/// The biggest box of free cells with its top left at `spot`, no bigger than `cap` (columns, rows).
+pub fn free_box(layout: &Value, spot: (i64, i64), cap: (i64, i64)) -> Place {
+    let probe = Entry { id: String::new(), kind: String::new(), col: spot.0, row: spot.1, span: 1, rows: 1, hidden: false, title: None };
+    let free = |span: i64, rows: i64| {
+        let o = Entry { span, rows, ..probe.clone() };
+        fits(layout, &o) && !overlaps(layout, &o)
+    };
+    let mut span = 1;
+    while span < cap.0 && free(span + 1, 1) {
+        span += 1;
+    }
+    let mut rows = 1;
+    while rows < cap.1 && free(span, rows + 1) {
+        rows += 1;
+    }
+    Place { col: spot.0, row: spot.1, span, rows }
 }
 
 // ---- finding room
@@ -493,26 +617,31 @@ pub fn add(layout: &Value, kind: &str) -> Result<(Value, String), Refusal> {
     Ok((with_widgets(layout, w), placed.id))
 }
 
-/// The editor never substitutes a size after the person picked it.
-pub fn add_sized(layout: &Value, kind: &str, size: (i64, i64)) -> Result<(Value, String), Refusal> {
-    let t = type_of(kind).filter(|t| !t.fixed && t.want.contains(&size)).ok_or(Refusal::Unknown)?;
-    let hidden = widgets(layout).iter().enumerate().find_map(|(i, w)| {
-        let e = entry_of(w)?;
-        (e.kind == kind && e.hidden).then_some((i, e))
-    });
-    let mut list = widgets(layout).to_vec();
-    let placed = if let Some((i, mut e)) = hidden {
-        e.hidden = false;
-        let placed = first_free(layout, &e, &[size], true)?;
-        list[i] = to_json(&placed, &list[i]);
-        placed
-    } else {
-        let e = Entry { id: new_id(layout, kind), kind: kind.to_owned(), col: 0, row: 0, span: 1, rows: 1, hidden: false, title: t.default_title.map(str::to_owned) };
-        let placed = first_free(layout, &e, &[size], true)?;
-        list.push(to_json(&placed, &Value::Null));
-        placed
+/// Adds a card of `kind` with its top left at `spot`, at the biggest size of the type's ladder that is free there and that `holds` says the card can
+/// draw its content in. A hidden card of the type comes back instead, with the settings it had. The new layout and the id.
+pub fn add_at(layout: &Value, kind: &str, spot: (i64, i64), holds: &dyn Fn(&Entry) -> bool) -> Result<(Value, String), Refusal> {
+    let t = type_of(kind).ok_or(Refusal::Unknown)?;
+    if t.fixed {
+        return Err(Refusal::Fixed);
+    }
+    let hidden = widgets(layout).iter().enumerate().find_map(|(i, w)| entry_of(w).filter(|e| e.kind == kind && e.hidden).map(|e| (i, e)));
+    let base = match &hidden {
+        Some((_, e)) => Entry { hidden: false, ..e.clone() },
+        None => Entry { id: new_id(layout, kind), kind: kind.to_owned(), col: 0, row: 0, span: 1, rows: 1, hidden: false, title: t.default_title.map(str::to_owned) },
     };
-    Ok((with_widgets(layout, list), placed.id))
+    for &(span, rows) in &at_least(t.want, t.min) {
+        let o = base.with(spot.0, spot.1, span, rows);
+        if !fits(layout, &o) || overlaps(layout, &o) || !holds(&o) {
+            continue;
+        }
+        let mut list = widgets(layout).to_vec();
+        match hidden {
+            Some((i, _)) => list[i] = to_json(&o, &list[i]),
+            None => list.push(to_json(&o, &Value::Null)),
+        }
+        return Ok((with_widgets(layout, list), o.id));
+    }
+    Err(Refusal::Full)
 }
 
 pub fn remove(layout: &Value, id: &str) -> Result<Value, Refusal> {
@@ -671,17 +800,26 @@ pub fn snap_move(layout: &Value, area: Rect, id: &str, dx: f32, dy: f32) -> Opti
     ))
 }
 
-/// The size a card takes when its corner is dragged by `dw`, `dh`.
-pub fn snap_resize(layout: &Value, area: Rect, id: &str, dw: f32, dh: f32) -> Option<(i64, i64)> {
-    let e = find(layout, id)?;
+/// The size a card takes when its corner `corner` (-1 or 1 on each axis: left or right, top or bottom) is dragged by `dx`, `dy` pixels: whole cells,
+/// the opposite corner staying where it is, and never below the type's smallest (a card already below it may only grow). `e` is the card as the drag
+/// began.
+pub fn snap_corner(layout: &Value, area: Rect, e: &Entry, corner: (i64, i64), dx: f32, dy: f32) -> Place {
     let (cw, ch) = cell_size_in(layout, area);
     let (cols, gutter) = grid(layout);
-    let r = uniform_rect(layout, area, &e);
     let m = e.min();
-    Some((
-        clamp(((r.w as f64 + dw as f64 + gutter as f64) / (cw + gutter as f64)).round() as i64, m.0.min(e.span), cols - e.col),
-        clamp(((r.h as f64 + dh as f64 + gutter as f64) / (ch + gutter as f64)).round() as i64, m.1.min(e.rows), row_count(layout) - e.row),
-    ))
+    let axis = |lo: i64, len: i64, edge: i64, total: i64, least: i64, shift: f64, stride: f64| -> (i64, i64) {
+        let least = least.min(len);
+        let moved = (shift / stride).round() as i64;
+        if edge > 0 {
+            (lo, clamp(len + moved, least, total - lo))
+        } else {
+            let lo2 = clamp(lo + moved, 0, lo + len - least);
+            (lo2, len + lo - lo2)
+        }
+    };
+    let (col, span) = axis(e.col, e.span, corner.0, cols, m.0, dx as f64, cw + gutter as f64);
+    let (row, rows) = axis(e.row, e.rows, corner.1, row_count(layout), m.1, dy as f64, ch + gutter as f64);
+    Place { col, row, span, rows }
 }
 
 /// The nearest card in a direction from `from` (the dock counts): the centres' offset along the axis plus twice the offset across it.
@@ -747,11 +885,9 @@ mod tests {
         assert_eq!(change(&u, "clock", Some(-1), None, None, None), Err(Refusal::Edge));
         assert_eq!(change(&u, "clock", None, Some(-1), None, None), Err(Refusal::Edge));
         assert_eq!(change(&u, "nope", Some(1), None, None, None), Err(Refusal::Missing));
-        let (_, r) = resize(&free, "clock", 2, 0).unwrap();
-        assert_eq!(r.span, 6);
-        let (tiny, _) = change(&u, "clock", None, None, Some(2), Some(3)).unwrap();
-        assert!(matches!(resize(&tiny, "clock", -1, 0), Err(Refusal::Small(_))));
-        assert_eq!(resize(&tiny, "clock", 0, -1), Err(Refusal::Small(find(&tiny, "clock").unwrap())));
+        let tiny = place(&free, "clock", Place { col: 0, row: 0, span: 2, rows: 3 }).unwrap();
+        assert!(matches!(resize_side(&tiny, "clock", Side::Right, false), Err(Refusal::Small(_))));
+        assert!(matches!(resize_side(&tiny, "clock", Side::Down, false), Err(Refusal::Small(_))));
     }
 
     #[test]
@@ -810,8 +946,72 @@ mod tests {
         let u = to_uniform(&shipped());
         let (cw, ch) = cell_size(&u);
         assert_eq!(snap_move(&u, area(&u), "clock", (cw + 20.0) as f32 * 2.0, 0.0), Some((2, 0)));
-        assert_eq!(snap_resize(&u, area(&u), "clock", (cw + 20.0) as f32, (ch + 20.0) as f32), Some((5, 5)));
-        assert_eq!(snap_resize(&u, area(&u), "clock", -5000.0, -5000.0), Some((2, 3)));
+        let clock = find(&u, "clock").unwrap().place();
+        let grown = snap_corner(&u, area(&u), &find(&u, "clock").unwrap(), (1, 1), (cw + 20.0) as f32, (ch + 20.0) as f32);
+        assert_eq!((grown.span, grown.rows), (5, 5));
+        assert_eq!(push_for(clock, grown), (1, 0));
+        let weather = find(&u, "weather").unwrap().place();
+        let left = snap_corner(&u, area(&u), &find(&u, "weather").unwrap(), (-1, 1), -(cw + 20.0) as f32, 0.0);
+        assert_eq!((left.col, left.span, left.rows), (8, 4, weather.rows));
+        assert_eq!(push_for(weather, left), (-1, 0));
+        let least = snap_corner(&u, area(&u), &find(&u, "clock").unwrap(), (1, 1), -5000.0, -5000.0);
+        assert_eq!((least.span, least.rows), (2, 3));
+    }
+
+    fn at(l: &Value, id: &str) -> (i64, i64, i64, i64) {
+        let p = find(l, id).unwrap().place();
+        (p.col, p.row, p.span, p.rows)
+    }
+
+    #[test]
+    fn a_widget_pushes_those_in_its_way_aside_and_the_chain_stops_at_the_grid_edge() {
+        let l = json!({"grid": {"cols": 12, "rows": 16}, "widgets": [
+            {"id": "a", "type": "clock", "col": 0, "row": 0, "span": 3, "rows": 4},
+            {"id": "b", "type": "weather", "col": 3, "row": 0, "span": 4, "rows": 4},
+            {"id": "c", "type": "news", "col": 8, "row": 0, "span": 4, "rows": 4},
+            {"id": "d", "type": "news", "col": 3, "row": 4, "span": 4, "rows": 4}]});
+        let one = shift(&l, "a", 1, 0).unwrap();
+        assert_eq!((at(&one, "a"), at(&one, "b"), at(&one, "c")), ((1, 0, 3, 4), (4, 0, 4, 4), (8, 0, 4, 4)));
+        assert_eq!(shift(&one, "a", 1, 0), Err(Refusal::Full));
+        let down = shift(&l, "b", 0, 1).unwrap();
+        assert_eq!((at(&down, "b"), at(&down, "d")), ((3, 1, 4, 4), (3, 5, 4, 4)));
+        assert_eq!(shift(&l, "a", -1, 0), Err(Refusal::Edge));
+        assert_eq!(shift(&l, "nope", 1, 0), Err(Refusal::Missing));
+        let hidden = hide(&l, "b").unwrap();
+        assert_eq!(at(&shift(&hidden, "a", 1, 0).unwrap(), "b"), (3, 0, 4, 4), "a hidden widget takes no room and is not pushed");
+    }
+
+    #[test]
+    fn a_widget_grows_or_shrinks_on_one_side_and_never_below_its_smallest() {
+        let l = json!({"grid": {"cols": 12, "rows": 16}, "widgets": [
+            {"id": "a", "type": "clock", "col": 2, "row": 0, "span": 4, "rows": 4},
+            {"id": "b", "type": "weather", "col": 6, "row": 0, "span": 4, "rows": 4}]});
+        let grown = resize_side(&l, "a", Side::Right, true).unwrap();
+        assert_eq!((at(&grown, "a"), at(&grown, "b")), ((2, 0, 5, 4), (7, 0, 4, 4)));
+        assert_eq!(at(&resize_side(&l, "a", Side::Left, true).unwrap(), "a"), (1, 0, 5, 4));
+        assert_eq!(at(&resize_side(&l, "a", Side::Left, false).unwrap(), "a"), (3, 0, 3, 4));
+        assert_eq!(at(&resize_side(&l, "a", Side::Down, true).unwrap(), "a"), (2, 0, 4, 5));
+        let small = resize_side(&resize_side(&l, "a", Side::Right, false).unwrap(), "a", Side::Right, false).unwrap();
+        assert_eq!(at(&small, "a").2, 2);
+        assert!(matches!(resize_side(&small, "a", Side::Right, false), Err(Refusal::Small(_))));
+    }
+
+    #[test]
+    fn the_free_spot_is_the_first_empty_cell_in_reading_order_and_a_new_card_takes_the_biggest_size_that_fits_there() {
+        let l = json!({"grid": {"cols": 12, "rows": 16}, "widgets": [
+            {"id": "a", "type": "clock", "col": 0, "row": 0, "span": 4, "rows": 4},
+            {"id": "w", "type": "weather", "col": 5, "row": 0, "span": 3, "rows": 6}]});
+        assert_eq!(free_spot(&l), Some((4, 0)));
+        assert_eq!(add_at(&l, "news", (4, 0), &|_| true), Err(Refusal::Full), "a one-column gap holds no news card");
+        let open = remove(&l, "w").unwrap();
+        let (one, id) = add_at(&open, "news", (4, 0), &|_| true).unwrap();
+        assert_eq!(at(&one, &id), (4, 0, 5, 7));
+        let (narrow, id) = add_at(&open, "news", (4, 0), &|e| e.span <= 4).unwrap();
+        assert_eq!(at(&narrow, &id), (4, 0, 4, 6), "the ladder skips the sizes the card cannot draw in");
+        assert_eq!(free_box(&open, (4, 0), (3, 4)), Place { col: 4, row: 0, span: 3, rows: 4 });
+        assert_eq!(free_box(&l, (4, 0), (3, 4)), Place { col: 4, row: 0, span: 1, rows: 4 });
+        let full = json!({"grid": {"cols": 12, "rows": 16}, "widgets": [{"id": "d", "type": "dock", "col": 0, "row": 0, "span": 12, "rows": 16}]});
+        assert_eq!(free_spot(&full), None);
     }
 
     #[test]

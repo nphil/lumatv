@@ -5,9 +5,9 @@
 //! `theme.json`, `tint.json` read every two seconds and written by the editor), the helper (a profile switch, a card's action).
 
 use super::apps::Apps;
-use super::dashboard::{self, Start as DashboardStart};
+use super::dashboard;
 use super::dock::{APPS_TILE, Dock};
-use super::editor::{Editor, EditorOut};
+use super::editor::{Editor, EditorOut, Target};
 use super::grid::{self, Entry, Rect};
 use super::picker::{Picker, PickerOut};
 use super::radar_zoom::{KEY_STEP, WHEEL_STEP};
@@ -163,7 +163,6 @@ pub enum Request {
     Settings,
     /// Settings at one of its pages (Quick Access's More, a Search answer that is a page).
     SettingsPage(String),
-    DashboardName(String),
     Notifications,
     /// The drawer with the focus on the group of this source (OK on its glyph in the status bar's strip, or on the ticker's line).
     NotificationsAt(String),
@@ -292,7 +291,6 @@ pub struct Home {
     dashboard_open: Option<dashboard::Open>,
     dashboard_edit: Option<dashboard::Edit>,
     dashboard_tag: u64,
-    first_run_seen: Option<(String, Option<u64>)>,
     pub picker: Picker,
     pub layer: Layer,
     /// A layer under the open one (search over the library).
@@ -458,7 +456,6 @@ impl Home {
             dashboard_open: None,
             dashboard_edit: None,
             dashboard_tag: DASHBOARD_TAG_START,
-            first_run_seen: None,
             picker: Picker::default(),
             layer: Layer::None,
             stack: Vec::new(),
@@ -627,7 +624,7 @@ impl Home {
     /// again for each card of the report, and each was a copy of the whole layout (the report took 0.19 ms of the host's thread of which 0.14 ms
     /// were these); it is made again when the layout, which only `set_layout` changes, or the text size does.
     fn drawn_layout(&self) -> std::rc::Rc<Value> {
-        let height = self.editor.as_ref().map_or_else(|| self.status_height(), Editor::status_height);
+        let height = self.status_height();
         let key = (self.layout_rev, height.to_bits());
         if let Some((made, drawn)) = &*self.drawn.borrow()
             && *made == key
@@ -721,8 +718,7 @@ impl Home {
             self.search.configure(&self.theme, scale);
             if self.layer == Layer::Search { self.search.register(&mut self.focus); }
             if let Some(ed) = &mut self.editor {
-                ed.scale = scale.max(1.0);
-                ed.register(&mut self.focus, SCOPE_EDIT);
+                ed.set_scale(scale);
             }
             self.configure_dock();
             self.register();
@@ -1319,7 +1315,9 @@ impl Home {
             out.push(Effect::Read { tag: LAYOUT_TAG, path: "theme/layout.json".into() });
         }
         if let Some(ed) = &mut self.editor {
-            if ed.tick(now) {
+            let (redraw, outs) = ed.tick(now);
+            self.edit_outs(outs, out);
+            if redraw {
                 self.redraw(out);
             }
         }
@@ -2788,9 +2786,8 @@ impl Home {
         while self.layer != Layer::None {
             if self.layer == Layer::Edit {
                 if let Some(ed) = self.editor.take() {
-                    ed.unregister(&mut self.focus);
                     for (_, s) in &mut self.smarts { s.leave(); }
-                    self.apply_layout(ed.orig);
+                    self.apply_layout(ed.kept().clone());
                     self.restage_cards();
                 }
             }
@@ -2835,7 +2832,7 @@ impl Home {
     pub fn edit_home(&mut self, id: &str, out: &mut Vec<Effect>) {
         if self.editor.is_some() { return; }
         if let Some((profile, created)) = self.dashboard_identity().map(|(id, stamp)| (id.to_owned(), stamp)) {
-            self.queue_dashboard(&profile, created, DashboardStart::Edit, id);
+            self.queue_dashboard(&profile, created, id);
         } else if self.helper_up || self.kept_profile.is_some() || self.profiles.get("ready").is_some() {
             Self::dashboard_notice("Sign in to edit this dashboard.", out);
         } else {
@@ -2849,21 +2846,14 @@ impl Home {
         self.preview_layout(preview);
         self.restage_cards();
         self.open_layer(Layer::Edit, SCOPE_EDIT);
-        self.register_editor();
         self.redraw(out);
     }
 
-    fn register_editor(&mut self) {
-        if let Some(ed) = &self.editor {
-            ed.register(&mut self.focus, SCOPE_EDIT);
-        }
-    }
-
-    pub(crate) fn queue_dashboard(&mut self, profile: &str, created: Option<u64>, start: DashboardStart, id: &str) -> bool {
+    pub(crate) fn queue_dashboard(&mut self, profile: &str, created: Option<u64>, id: &str) -> bool {
         if self.editor.is_some() || self.dashboard_open.is_some() || self.dashboard_identity() != Some((profile, created)) {
             return false;
         }
-        self.dashboard_open = Some(dashboard::Open { profile: profile.into(), created, start, selected: id.into(), load: dashboard::Load::Pending });
+        self.dashboard_open = Some(dashboard::Open { profile: profile.into(), created, selected: id.into(), load: dashboard::Load::Pending });
         true
     }
 
@@ -2879,13 +2869,6 @@ impl Home {
         if !self.at_rest() || self.covered || self.saver_up || self.picker.veil.is_some() {
             return;
         }
-        if self.dashboard_open.is_none() {
-            let Some(profile) = self.live_profile().filter(|p| p.get("dashboardFirstRun").and_then(Value::as_bool) == Some(true)) else { return };
-            let id = dashboard::text(profile, "id").to_owned();
-            let created = profile.get("profileCreated").and_then(Value::as_u64);
-            if self.first_run_seen.as_ref().is_some_and(|(p, stamp)| *p == id && *stamp == created)
-                || !self.queue_dashboard(&id, created, DashboardStart::FirstRun, "") { return; }
-        }
         let Some(mut open) = self.dashboard_open.take() else { return };
         if self.dashboard_identity() != Some((open.profile.as_str(), open.created)) { return; }
         match open.load {
@@ -2897,14 +2880,8 @@ impl Home {
             }
             dashboard::Load::Fetching(_) => self.dashboard_open = Some(open),
             dashboard::Load::Ready { guard, active, layout } => {
-                let (editor, id) = if open.start.is_new() {
-                    (Editor::draft(&self.layout, &grid::dock_only(&layout), open.start, self.now, self.text_scale), String::new())
-                } else {
-                    let mut editor = Editor::new(&layout, &open.selected, self.now, self.text_scale);
-                    editor.orig = self.layout.clone();
-                    (editor, active)
-                };
-                self.dashboard_edit = Some(dashboard::Edit { guard, id, name: String::new(), naming: false, tag: None });
+                let editor = Editor::new(&layout, &open.selected, self.now, self.text_scale).resting(self.layout.clone());
+                self.dashboard_edit = Some(dashboard::Edit { guard, id: active, tag: None, queued: false });
                 self.open_editor(editor, out);
             }
         }
@@ -2921,8 +2898,6 @@ impl Home {
         if let Some(load) = ready {
             open.load = load;
             self.dashboard_open = Some(open);
-        } else if open.start == DashboardStart::FirstRun {
-            self.first_run_seen = Some((open.profile, open.created));
         } else {
             Self::dashboard_notice("Dashboards aren’t available right now.", out);
         }
@@ -2933,79 +2908,51 @@ impl Home {
         out.push(Effect::Luna { tag: crate::system::layer::TOAST_TAG, uri: "luna://com.webos.notification/createToast".into(), payload, subscribe: false });
     }
 
-    pub(crate) fn dashboard_naming(&self) -> bool {
-        self.dashboard_edit.as_ref().is_some_and(|e| e.naming)
-    }
-
-    pub(crate) fn dashboard_typed(&mut self, name: Option<&str>, out: &mut Vec<Effect>) {
-        let signed_in = dashboard::identity(&self.profiles);
-        let Some(edit) = &mut self.dashboard_edit else { return };
-        if !std::mem::take(&mut edit.naming) || signed_in != Some(edit.guard.identity()) { return; }
-        let Some(name) = name.map(str::trim) else { return };
-        let Some(ed) = &mut self.editor else { return };
-        if !dashboard::name_ok(name) {
-            ed.issue = "Enter a name with 1–32 characters.";
-            self.redraw(out);
-            return;
-        }
-        edit.name = name.into();
-        self.save_dashboard(out);
-    }
-
+    /// Saves the working layout through the helper, one request at a time: a step kept while one is out goes when its reply arrives.
     fn save_dashboard(&mut self, out: &mut Vec<Effect>) {
         let signed_in = dashboard::identity(&self.profiles);
-        let Some((edit, ed)) = self.dashboard_edit.as_mut().zip(self.editor.as_mut()) else { return };
-        if !ed.can_save() || edit.naming || signed_in != Some(edit.guard.identity()) { return; }
+        if !self.dashboard_edit.as_ref().is_some_and(|e| signed_in == Some(e.guard.identity())) {
+            self.dashboard_lost(out);
+            return;
+        }
+        let Some((edit, ed)) = self.dashboard_edit.as_mut().zip(self.editor.as_ref()) else { return };
+        if edit.tag.is_some() {
+            edit.queued = true;
+            return;
+        }
         let mut body = edit.guard.body("save", &edit.id);
         body["layout"] = dashboard::changed_widgets(&ed.work);
-        if ed.start.is_new() {
-            body["name"] = json!(edit.name);
-            body["activate"] = json!(true);
-        }
         let tag = self.dashboard_tag;
         self.dashboard_tag += 1;
         edit.tag = Some(tag);
-        ed.saving = true;
-        ed.issue = "";
-        self.register_editor();
         out.push(Effect::Request { tag, method: "POST".into(), path: dashboard::PATH.into(), body: Some(body) });
-        self.redraw(out);
     }
 
+    /// The person or the dashboards changed under the editor: what was kept stays, editing ends.
+    fn dashboard_lost(&mut self, out: &mut Vec<Effect>) {
+        Self::dashboard_notice("Dashboards changed. Editing has ended.", out);
+        self.edit_end(out);
+        out.push(Effect::Read { tag: LAYOUT_TAG, path: "theme/layout.json".into() });
+    }
+
+    /// A save came back. Editing goes on with the new revision; a step kept meanwhile is sent now.
     fn dashboard_saved(&mut self, status: u16, data: &Value, out: &mut Vec<Effect>) {
         let signed_in = dashboard::identity(&self.profiles);
         let Some(edit) = &mut self.dashboard_edit else { return };
         edit.tag = None;
-        let Some(ed) = &mut self.editor else { return };
         let (profile, created) = edit.guard.identity();
         let same_profile = signed_in == Some((profile, created));
-        if status != 200 || !same_profile || dashboard::document(data, profile, created).is_none() {
-            ed.saving = false;
-            ed.locked = !same_profile || matches!(data.pointer("/error/code").and_then(Value::as_str), Some("profile_changed" | "stale_revision"));
-            ed.issue = if ed.locked { "Dashboards changed. Discard this draft and reopen the editor." } else { dashboard::error(status, data) };
-            if ed.locked && ed.zone == super::editor::Zone::Bar {
-                ed.bar_index = ed.buttons().iter().position(|b| b.id == "cancel").unwrap_or_default();
+        let saved = (status == 200 && same_profile).then(|| dashboard::document(data, profile, created)).flatten();
+        if let Some(doc) = saved {
+            edit.guard = dashboard::Guard::of(doc);
+            if std::mem::take(&mut edit.queued) {
+                self.save_dashboard(out);
             }
-            self.register_editor();
-            self.redraw(out);
-            return;
-        }
-        self.finish_dashboard_guide(out);
-        self.edit_end(out);
-        // The response is intentionally a public layout projection. Read the
-        // native file to keep this profile's private widget settings.
-        out.push(Effect::Read { tag: LAYOUT_TAG, path: "theme/layout.json".into() });
-    }
-
-    fn finish_dashboard_guide(&mut self, out: &mut Vec<Effect>) {
-        if self.editor.as_ref().is_none_or(|ed| ed.start != DashboardStart::FirstRun) { return; }
-        let Some(edit) = &self.dashboard_edit else { return };
-        let (profile, created) = edit.guard.identity();
-        if self.dashboard_identity() == Some((profile, created)) {
-            let mut body = json!({"dashboardFirstRun": false});
-            if let Some(stamp) = created { body["profileCreated"] = json!(stamp); }
-            out.push(Effect::Post { path: format!("/v1/profiles/{profile}"), body });
-            self.first_run_seen = Some((profile.to_owned(), created));
+        } else if !same_profile || matches!(data.pointer("/error/code").and_then(Value::as_str), Some("profile_changed" | "stale_revision")) {
+            self.dashboard_lost(out);
+        } else {
+            Self::dashboard_notice(dashboard::error(status, data), out);
+            edit.queued = false;
         }
     }
 
@@ -3013,15 +2960,18 @@ impl Home {
         let Some(ed) = self.editor.take() else { return };
         self.dashboard_edit = None;
         self.close_layer();
-        ed.unregister(&mut self.focus);
-        self.apply_layout(ed.orig);
+        self.apply_layout(ed.kept().clone());
         self.restage_cards();
         // no item menu is left open on a card the editor was arranging
         for (_, s) in &mut self.smarts {
             s.leave();
         }
+        let chosen = match ed.target() {
+            Target::Widget(id) => id.clone(),
+            Target::StatusBar => String::new(),
+        };
         if let Some(first) = self.cards().first().map(|e| e.id.clone())
-            && let Some(id) = self.widget_id(&ed.sel).or_else(|| self.widget_id(&first))
+            && let Some(id) = self.widget_id(&chosen).or_else(|| self.widget_id(&first))
         {
             self.focus.focus(id);
         }
@@ -3030,11 +2980,8 @@ impl Home {
 
     fn edit_key(&mut self, name: &str, dir: Option<Dir>, out: &mut Vec<Effect>) {
         let Some(ed) = &mut self.editor else { return };
-        let outs = ed.key(name, dir, self.now, &self.theme, &self.onhome_metrics);
+        let outs = ed.key(name, dir, self.now);
         self.edit_outs(outs, out);
-        if let Some(ed) = &mut self.editor {
-            ed.register(&mut self.focus, SCOPE_EDIT);
-        }
     }
 
     fn apps_key(&mut self, name: &str, dir: Option<Dir>, out: &mut Vec<Effect>) {
@@ -3517,9 +3464,8 @@ impl Home {
         if pressed && !was {
             // a click: focuses what is under it and acts on it, as OK would
             if let Some(ed) = &mut self.editor {
-                let outs = ed.press_at(x, y, &mut self.focus, self.now, &self.theme, &self.onhome_metrics);
+                let outs = ed.press_at(x, y, self.now);
                 self.edit_outs(outs, out);
-                self.register_editor();
                 self.redraw(out);
                 return;
             }
@@ -3660,10 +3606,8 @@ impl Home {
                 return;
             }
             if let Some(ed) = &mut self.editor {
-                if let Some(o) = ed.release(self.now) {
-                    self.edit_outs(vec![o], out);
-                    self.register_editor();
-                }
+                let outs = ed.release(self.now);
+                self.edit_outs(outs, out);
                 self.redraw(out);
                 return;
             }
@@ -3712,10 +3656,12 @@ impl Home {
             self.redraw(out);
             return;
         }
-        if let Some(ed) = &mut self.editor
-            && ed.drag(x, y)
-        {
-            self.redraw(out);
+        if let Some(ed) = &mut self.editor {
+            let outs = ed.drag(x, y, self.now);
+            if !outs.is_empty() {
+                self.edit_outs(outs, out);
+                self.redraw(out);
+            }
         }
         if self.layer == Layer::Menu && self.menu_app.is_some() {
             self.menu_moved(x, y, out);
@@ -3774,24 +3720,16 @@ impl Home {
         for o in outs {
             match o {
                 EditorOut::Preview(l) => self.preview_layout(l),
-                EditorOut::Save(l) => {
-                    if let Some(edit) = &mut self.dashboard_edit {
-                        if self.editor.as_ref().is_some_and(|ed| ed.start.is_new()) {
-                            if !edit.naming && edit.tag.is_none() {
-                                edit.naming = true;
-                                self.requests.push(Request::DashboardName(edit.name.clone()));
-                            }
-                        } else {
-                            self.save_dashboard(out);
-                        }
-                        continue;
+                EditorOut::Keep(l) => {
+                    self.preview_layout(l.clone());
+                    if self.dashboard_edit.is_some() {
+                        self.save_dashboard(out);
+                    } else {
+                        self.write_layout(&l, out);
                     }
-                    self.edit_end(out);
-                    self.write_layout(&l, out);
                 }
                 EditorOut::Leave => {
                     let guarded = self.dashboard_edit.is_some();
-                    self.finish_dashboard_guide(out);
                     self.edit_end(out);
                     if guarded { out.push(Effect::Read { tag: LAYOUT_TAG, path: "theme/layout.json".into() }); }
                 }
@@ -3860,7 +3798,7 @@ impl Home {
             "dockIndex": self.dock.index,
             "dockMoving": self.dock.moving,
             "editing": self.editor.is_some(),
-            "editor": self.editor.as_ref().map(Editor::state),
+            "editor": self.editor.as_ref().map(Editor::state_json),
             "search": if self.layer == Layer::Search { self.search.state() } else { Value::Null },
             "popover": self.popover.as_ref().map(|p| json!({"index": p.index, "first": p.first, "row": p.def().key, "values": popover::ROWS.iter().map(|d| popover::text(d, self.theme.get("wallpaperMotion").unwrap_or(&Value::Null))).collect::<Vec<_>>()})),
             "wallHole": self.wall_hole,
@@ -3973,74 +3911,31 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_first_run_follows_the_new_signed_in_profile_and_skip_saves_no_layout() {
-        let mut h = home();
-        say_profiles(&mut h, "owner", 7, true, 1200);
-        let mut out = Vec::new();
-        h.dashboard_tick(&mut out);
-        assert!(out.is_empty() && h.editor.is_none(), "creating Ana's profile must not start the owner's guide");
-        say_profiles(&mut h, "ana", 7, true, 1500);
-        let blank = grid::dock_only(&h.layout);
-        h.update(&Input::Fetched { tag: LAYOUT_TAG, status: 200, data: blank.clone() }, 1751);
-        open_dashboard_fixture(&mut h, dashboard_reply("ana", 7, &blank), 1800);
-        let ed = h.editor.as_ref().unwrap();
-        assert_eq!(ed.start, DashboardStart::FirstRun);
-        assert!(!ed.has_widget());
-        let out = press(&mut h, "back", 1900);
-        assert!(out.iter().any(|e| matches!(e, Effect::Post { path, body } if path == "/v1/profiles/ana" && body == &json!({"dashboardFirstRun":false,"profileCreated":7}))));
-        assert!(!out.iter().any(|e| matches!(e, Effect::Write { path, .. } if path == "theme/layout.json") || matches!(e, Effect::Request { method, path, .. } if method == "POST" && path == dashboard::PATH)));
-        assert!(h.editor.is_none() && grid::entries(&h.layout).iter().all(Entry::is_dock));
-    }
-
-    #[test]
-    fn dashboard_replay_starts_empty_and_discard_restores_the_original_without_writes() {
-        let mut h = home();
-        let original = h.layout.clone();
-        say_profiles(&mut h, "owner", 7, false, 1300);
-        assert!(h.queue_dashboard("owner", Some(1), DashboardStart::Replay, ""));
-        open_dashboard_fixture(&mut h, dashboard_reply("owner", 1, &original), 1600);
-        assert!(grid::entries(&h.layout).iter().all(Entry::is_dock));
-        for (i, key) in ["ok", "ok", "ok", "ok"].into_iter().enumerate() {
-            press(&mut h, key, 1700 + i as u64 * 100);
-        }
-        let out = press(&mut h, "back", 2100);
-        assert!(out.iter().all(|e| !matches!(e, Effect::Post { .. } | Effect::Write { .. })));
-        press(&mut h, "right", 2200);
-        let out = press(&mut h, "ok", 2300);
-        assert!(out.iter().all(|e| !matches!(e, Effect::Post { .. } | Effect::Write { .. } | Effect::Request { .. })));
-        assert!(h.editor.is_none() && h.layout == original);
-    }
-
-    #[test]
-    fn dashboard_name_and_reply_cannot_affect_a_reused_profile_id() {
+    fn a_kept_step_is_saved_at_once_one_save_at_a_time_and_leaving_reads_the_file_back() {
         let mut h = home();
         let original = h.layout.clone();
         say_profiles(&mut h, "ana", 7, true, 1300);
+        assert!(h.queue_dashboard("ana", Some(7), ""));
         open_dashboard_fixture(&mut h, dashboard_reply("ana", 7, &original), 1600);
-        for (i, key) in ["ok", "ok", "ok", "ok", "ok", "right", "right", "right", "right", "right", "ok"].into_iter().enumerate() {
-            press(&mut h, key, 1700 + i as u64 * 100);
-        }
-        assert!(h.dashboard_naming(), "Finish asks for a name before any save");
-        let mut out = Vec::new();
-        h.dashboard_typed(Some("Evening"), &mut out);
-        let tag = out.iter().find_map(|effect| match effect {
-            Effect::Request { tag, method, path, body: Some(body) } if method == "POST" && path == dashboard::PATH => {
-                assert_eq!(body["id"], "");
-                assert_eq!(body["name"], "Evening");
-                assert_eq!(body["activate"], true);
-                assert_eq!(body["profileCreated"], 7);
-                assert_eq!(body["revision"], "r1");
-                Some(*tag)
-            }
+        let saves = |out: &[Effect]| out.iter().filter_map(|e| match e {
+            Effect::Request { tag, method, path, body: Some(_) } if method == "POST" && path == dashboard::PATH => Some(*tag),
             _ => None,
-        }).unwrap();
-        say_profiles(&mut h, "ana", 42, true, 2900);
-        assert!(h.editor.is_none() && !h.dashboard_naming());
+        }).collect::<Vec<_>>();
+        let mut out = Vec::new();
+        let outs = h.editor.as_mut().unwrap().remove(1700);
+        h.edit_outs(outs, &mut out);
+        let sent = saves(&out);
+        assert_eq!(sent.len(), 1);
         out.clear();
-        h.dashboard_typed(Some("Late name"), &mut out);
-        out.extend(h.update(&Input::Fetched { tag, status: 200, data: dashboard_reply("ana", 7, &original) }, 3200));
-        assert!(out.iter().all(|e| !matches!(e, Effect::Post { .. } | Effect::Request { .. })));
-        assert!(h.first_run_seen.is_none());
+        let outs = h.editor.as_mut().unwrap().remove(1800);
+        h.edit_outs(outs, &mut out);
+        assert!(saves(&out).is_empty(), "a second step waits for the first reply");
+        let kept = h.editor.as_ref().unwrap().work.clone();
+        let out = h.update(&Input::Fetched { tag: sent[0], status: 200, data: dashboard_reply("ana", 7, &kept) }, 1900);
+        assert_eq!(saves(&out).len(), 1, "the reply sends the step kept meanwhile");
+        assert!(h.editor.is_some(), "editing goes on after a save");
+        let out = press(&mut h, "back", 2000);
+        assert!(h.editor.is_none() && out.iter().any(|e| matches!(e, Effect::Read { tag, .. } if *tag == LAYOUT_TAG)));
     }
 
 
@@ -4753,19 +4648,15 @@ mod tests {
     }
 
     #[test]
-    fn on_opening_the_editor_the_cards_are_drawn_in_its_grid_clear_of_the_bar_and_the_ring_is_the_selected_cards_frame() {
+    fn on_opening_the_editor_the_cards_keep_their_places_and_the_selection_frame_is_the_selected_cards_rectangle() {
         let mut h = smart_home(json!([lamp()]));
         let rev = h.chrome_rev();
         let mut out = Vec::new();
         h.edit_home("smart", &mut out);
-        assert_ne!(h.chrome_rev(), rev, "the cards are drawn again in the editor's grid, though the layout is the same");
+        assert_ne!(h.chrome_rev(), rev, "the cards are drawn again for the editor's layout, though it looks the same");
         let ed = h.editor.as_ref().expect("the editor");
-        let card = ed.card().expect("the selected card");
-        assert_eq!(Some(h.rect(&card)), ed.sel_rect(), "the card is drawn where the editor puts its ring");
-        let bar_bottom = (super::super::editor::BAR_Y + ed.bar_h()) as i32;
-        for c in grid::entries(&ed.work).iter().filter(|c| !c.hidden) {
-            assert!(h.rect(c).y >= bar_bottom, "{} clears the bar: {:?} under {bar_bottom}", c.id, h.rect(c));
-        }
+        let card = ed.entry().expect("the selected card");
+        assert_eq!(Some(h.rect(&card)), ed.target_rect(), "the card is drawn where the editor puts its frame");
     }
 
     fn lock_tile(state: &str, can: &str) -> Value {
@@ -5085,8 +4976,8 @@ mod tests {
         assert_eq!(h.layer, Layer::Edit);
         h.update(&Input::Key { name: "ok".into(), down: true, repeat: true }, 3850);
         h.update(&Input::Key { name: "ok".into(), down: false, repeat: false }, 3900);
-        assert_eq!(h.editor.as_ref().map(|e| e.mode_name()), Some("select"), "the release of the hold picked the card up");
-        assert_eq!(h.editor.as_ref().map(|e| e.sel.as_str()), Some("news"));
+        assert_eq!(h.editor.as_ref().map(|e| e.state()), Some(super::super::editor::State::On), "the release of the hold opened nothing");
+        assert_eq!(h.editor.as_ref().map(|e| e.target().clone()), Some(super::super::editor::Target::Widget("news".into())));
     }
 
     #[test]

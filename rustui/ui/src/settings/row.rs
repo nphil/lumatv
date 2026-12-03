@@ -223,7 +223,6 @@ pub enum ShellRequest {
     HomeLayout { layout: Value, based_on: Rc<Value>, profile: Option<(String, Option<u64>)> },
     /// Closes Settings and opens Home's layout editor.
     EditHome,
-    DashboardDraft { profile: String, created: Option<u64>, replay: bool },
     ReloadHome,
     CancelEntry,
     /// Opens Home's wallpaper editor.
