@@ -111,6 +111,7 @@ impl Menu {
                 let rows = vec![segments("date", "Date", &DATE_WORDS, date), segments("profile", "Profile button", &["Left", "Right"], usize::from(!f.profile_left)), act_row("wallpaper", "Wallpaper", false)];
                 ("layers", "Top bar".to_owned(), "Date, profile and wallpaper", rows)
             }
+            Target::Plus => unreachable!("the + tile opens its own menu"),
             Target::Widget(_) if f.kind == "dock" => ("layout-grid", "Dock".to_owned(), "Your apps", vec![act_row("move", "Move", false), act_row("resize", "Resize", false), act_row("apps", "Apps", false)]),
             Target::Widget(_) => {
                 let ty = grid::type_of(&f.kind);

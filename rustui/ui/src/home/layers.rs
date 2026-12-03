@@ -583,7 +583,7 @@ struct Cue {
 
 /// The "+" tile at the first free spot.
 struct PlusTile {
-    key: (grid::Place, (i32, i32)),
+    key: (grid::Place, (i32, i32), bool),
     glass: GlassLayer,
     glyph: Option<ImageLayer>,
     label: Option<Text>,
@@ -692,7 +692,7 @@ impl EditorSurface {
         let moving = ed.state() == State::Moving;
         let selected = match ed.target() {
             Target::Widget(id) => Some(id.as_str()),
-            Target::StatusBar => None,
+            Target::StatusBar | Target::Plus => None,
         };
         let bump = ed.bump().filter(|b| now < b.until);
         let wiggle = ed.wiggling() && !reduced;
@@ -724,7 +724,9 @@ impl EditorSurface {
             if !engine.flow.resting(id, now_ns) {
                 continue;
             }
-            want.push(Drive { id, group, frame: frame_of(home.rect(&e)), dir, amp });
+            // the card hangs under a holder at its centre, so its own pose is measured from there
+            let r = home.rect(&e);
+            want.push(Drive { id, group, frame: Frame::new(-r.w as f32 / 2.0, -r.h as f32 / 2.0, r.w as f32, r.h as f32), dir, amp });
         }
         let nudged = self.drives.iter().any(|d| d.amp == BUMP_PX);
         if nudged && !want.iter().any(|d| d.amp == BUMP_PX) && self.track.value_at(now_ns).abs() > 0.05 {
@@ -838,12 +840,14 @@ impl EditorSurface {
         };
         let probe = grid::Entry { id: String::new(), kind: String::new(), col: place.col, row: place.row, span: place.span, rows: place.rows, hidden: false, title: None };
         let r = frame_of(home.rect(&probe));
-        let key = (place, (r.w as i32, r.h as i32));
+        // chosen, it is raised lit glass at full strength, as a chosen control is
+        let chosen = *ed.target() == Target::Plus;
+        let key = (place, (r.w as i32, r.h as i32), chosen);
         if self.plus.as_ref().is_none_or(|p| p.key != key) {
             let ink2 = kit.ui.look.ink2();
             let big = place.span >= 6;
-            let g = glass_of(kit, PaneKind::Card, r.h, false, false);
-            let glass = kit.ui.scene.glass(r.w as u32, r.h as u32, self.z + 1, g, Props { opacity: 0.55, ..Props::at(r.x, r.y) });
+            let g = glass_of(kit, PaneKind::Card, r.h, chosen, false);
+            let glass = kit.ui.scene.glass(r.w as u32, r.h as u32, self.z + 1, g, Props { opacity: if chosen { 1.0 } else { 0.55 }, ..Props::at(r.x, r.y) });
             let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
             let style = role_style(kit, TypeRole::Label, Some(Weight::SemiBold), ink2, Align::Centre);
             let line = kit.line(TypeRole::Label);
@@ -853,7 +857,7 @@ impl EditorSurface {
             self.plus = Some(PlusTile { key, glass, glyph, label });
         }
         if let Some(p) = &self.plus {
-            p.glass.set(Props { opacity: 0.55, ..Props::at(r.x, r.y) });
+            p.glass.set(Props { opacity: if chosen { 1.0 } else { 0.55 }, ..Props::at(r.x, r.y) });
             let _ = (&p.glyph, &p.label);
         }
         Ok(())

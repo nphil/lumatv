@@ -70,7 +70,7 @@ DETAIL = re.compile(r"^\[frame\] \d+ at (\d+) ms: .*? layers (\d+) culled \d+ cp
 DETAIL_FIELDS = ('ms', 'layers', 'cpu', 'ui', 'place', 'plan', 'draw', 'damage', 'step', 'finish', 'scope', 'scopes', 'draws', 'uniforms', 'programs', 'binds', 'states', 'skipped')
 #: where the dock tile `dock-drag` picks up sits on the 1920x1080 screen (the second row of the owner-less fixture's dock)
 DOCK_HELD = (1268, 900)
-SURFACES = ['quick', 'picker', 'settings-scroll', 'settings-pages', 'home-widgets', 'home-dpad', 'dock-move', 'dock-drag', 'apps-grid', 'toast', 'onhome', 'smart-move', 'guide', 'banner', 'camera-popup', 'weather-zoom', 'sky', 'idle']
+SURFACES = ['quick', 'picker', 'settings-scroll', 'settings-pages', 'home-widgets', 'home-dpad', 'dock-move', 'dock-drag', 'edit-move', 'apps-grid', 'toast', 'onhome', 'smart-move', 'guide', 'banner', 'camera-popup', 'weather-zoom', 'sky', 'idle']
 #: Home at rest with the sky moving: the surfaces `--frames` explains frame by frame
 AT_REST = ('sky', 'idle')
 #: when a walk starts: Home has drawn its feeds and rests
@@ -251,6 +251,11 @@ class FakeHelper(http.server.BaseHTTPRequestHandler):
         if self.path.startswith('/v1/events'):
             time.sleep(1.0)
             return self.reply({"ok": True, "boot": 1, "seq": 0, "events": []})
+        if self.path.startswith('/v1/profiles/dashboards'):
+            # the signed-in profile's dashboard, as editing Home reads it before it opens: the shipped layout
+            with open(os.path.join(ROOT, 'payload', 'theme', 'layout.json')) as f:
+                layout = json.load(f)
+            return self.reply({"ok": True, "data": {"profile": "nitin", "active": "home", "revision": "r1", "dashboards": [{"id": "home", "name": "Home", "layout": layout}]}})
         query = dict(part.split('=', 1) for part in self.path.partition('?')[2].split('&') if '=' in part)
         if OWNER and self.path.startswith('/v1/cameras/') and '/frame' in self.path:
             return self.still(int(query.get('w', 640)), int(query.get('h', 360)))
@@ -613,6 +618,53 @@ def walk_of(surface):
             w.wait(400)
             w.mark(lab('back'))
             w.kb('back', 1, 600)
+            w.mark(lab('end'))
+            w.at += 700 if n < 3 else 1000
+    elif surface == 'edit-move':
+        # The gate's cycle three times, each after HOME_TOP (`DOWN s0.15 RIGHT s0.15 RIGHT s0.15 OK:800 s1.3 OK s0.5 DOWN s0.3 OK s0.6 RIGHT s0.4 LEFT s0.4
+        # RIGHTx2@0.12 s0.4 LEFT:700 s0.4 RIGHT s0.3 LEFT s0.3 BACK s0.6 BACK s0.8`): editing entered by a long OK on the weather card, its pop-up's Resize, the card made
+        # narrower and wider again by taps and a held key (it is drawn again at each size and slides between them), then Back undoes the step and Back leaves.
+        # The layout is left as it was.
+        w.at = START_MS - 2000
+        for n in (1, 2, 3):
+            def lab(name):
+                return name if n == 1 else '%s %d' % (name, n)
+            w.kb('up', 8, 100)
+            w.kb('left', 6, 60)
+            w.at = max(w.at, START_MS) + (500 if n > 1 else 0)
+            w.mark(lab('to the card'))
+            w.kb('down', 1, 150)
+            w.kb('right', 2, 150)
+            w.mark(lab('enter editing'))
+            w.key('ok')
+            w.wait(800)
+            w.key('ok', 'up')
+            w.wait(1300)
+            w.mark(lab('its pop-up'))
+            w.press('ok')
+            w.wait(500)
+            w.mark(lab('choose Resize'))
+            w.press('down')
+            w.wait(300)
+            w.press('ok')
+            w.wait(600)
+            w.mark(lab('narrower and back'))
+            w.kb('right', 1, 400)
+            w.kb('left', 1, 400)
+            w.mark(lab('taps right'))
+            w.kb('right', 2, 120)
+            w.wait(400)
+            w.mark(lab('held left'))
+            w.hold('left', 700)
+            w.wait(400)
+            w.mark(lab('right and left'))
+            w.kb('right', 1, 300)
+            w.kb('left', 1, 300)
+            w.wait(400)
+            w.mark(lab('undo the step'))
+            w.kb('back', 1, 600)
+            w.mark(lab('leave'))
+            w.kb('back', 1, 800)
             w.mark(lab('end'))
             w.at += 700 if n < 3 else 1000
     elif surface == 'dock-drag':

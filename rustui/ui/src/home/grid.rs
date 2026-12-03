@@ -825,21 +825,23 @@ pub fn snap_corner(layout: &Value, area: Rect, e: &Entry, corner: (i64, i64), dx
 /// The nearest card in a direction from `from` (the dock counts): the centres' offset along the axis plus twice the offset across it.
 pub fn neighbour(layout: &Value, from: &str, dx: i64, dy: i64) -> Option<String> {
     let f = find(layout, from)?;
-    let (fcx, fcy) = rect_of(layout, &f).centre();
+    nearest(layout, rect_of(layout, &f).centre(), from, dx, dy, None)
+}
+
+/// The nearest card in a direction from the point `at`, skipping the card `skip`; `extra` is one more thing a direction may reach, by name and centre
+/// (the editor's "+" tile, which is no card).
+pub fn nearest(layout: &Value, at: (f32, f32), skip: &str, dx: i64, dy: i64, extra: Option<(&str, (f32, f32))>) -> Option<String> {
     let mut best: Option<(f32, String)> = None;
-    for e in entries(layout) {
-        if e.id == from || e.hidden {
-            continue;
-        }
-        let (cx, cy) = rect_of(layout, &e).centre();
-        let (ddx, ddy) = (cx - fcx, cy - fcy);
+    let cards = entries(layout).into_iter().filter(|e| e.id != skip && !e.hidden).map(|e| (rect_of(layout, &e).centre(), e.id));
+    for ((cx, cy), id) in cards.chain(extra.map(|(id, c)| (c, id.to_owned()))) {
+        let (ddx, ddy) = (cx - at.0, cy - at.1);
         if (dx != 0 && ddx * dx as f32 <= 0.0) || (dy != 0 && ddy * dy as f32 <= 0.0) {
             continue;
         }
         let (primary, secondary) = if dx != 0 { (ddx.abs(), ddy.abs()) } else { (ddy.abs(), ddx.abs()) };
         let score = primary + secondary * 2.0;
         if best.as_ref().is_none_or(|b| score < b.0) {
-            best = Some((score, e.id));
+            best = Some((score, id));
         }
     }
     best.map(|b| b.1)

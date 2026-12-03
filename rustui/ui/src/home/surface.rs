@@ -116,6 +116,9 @@ const DOCK_RISE: f32 = 6.0;
 /// of the compositor's 64 motion tracks and a group, so 14 take 28 tracks.
 const DOCK_GLIDES: usize = 14;
 
+/// How many cards may glide at once while the editor moves or resizes them: two tracks each (three while a box changes size), after the dock's 28.
+const CARD_GLIDES: usize = 6;
+
 /// The scale a dock tile lifts to: `scale`, nudged so the lifted tile is an even number of pixels wider than at rest. Its edges, which
 /// grow about the tile's centre, then fall on whole pixels (120 px at 1.12 is 134.4 px, edges at -7.2; 134 px has them at -7).
 pub fn lift_scale(tile: f32, scale: f32) -> f32 {
@@ -145,6 +148,12 @@ impl Lift {
     #[allow(clippy::too_many_arguments)]
     pub fn new(kit: &mut Kit, engine: &mut Engine, id: Id, frame: Frame, z: i32, kind: PaneKind, scale: f32, rise: f32, over_video: bool) -> std::io::Result<Self> {
         Self::make(kit, engine, None, id, frame, z, kind, scale, rise, over_video)
+    }
+
+    /// A lift whose group hangs under the group `parent`, at `frame` in its space.
+    #[allow(clippy::too_many_arguments)]
+    pub fn in_group(kit: &mut Kit, engine: &mut Engine, parent: ui::group::GroupId, id: Id, frame: Frame, z: i32, kind: PaneKind, scale: f32, rise: f32, over_video: bool) -> std::io::Result<Self> {
+        Self::make(kit, engine, Some(parent), id, frame, z, kind, scale, rise, over_video)
     }
 
     /// A lift whose group hangs under `parent` (a list that scrolls), at `frame` in the parent's space.
@@ -259,6 +268,10 @@ struct Card {
     content: Content,
     frame: Frame,
     inner_rows: usize,
+    /// The card hangs under a holder at its centre that [`HomeSurface::card_reflow`] glides, so a card whose box changes slides there
+    /// instead of being drawn again in the new place.
+    key: u32,
+    holder: ui::group::GroupId,
 }
 
 /// A dock tile's icon, resampled to the pixels it is drawn in: edge to edge when the picture fills its canvas (the plate then is its own
@@ -372,6 +385,9 @@ impl AppsMark {
 struct DockSurface {
     lift: Lift,
     frame: Frame,
+    /// The dock's card hangs under a holder the card reflow glides, as the cards do.
+    ckey: u32,
+    holder: ui::group::GroupId,
     viewport: Group,
     grid: Group,
     fade: Option<ShapeLayer>,
@@ -407,6 +423,11 @@ pub struct HomeSurface {
     library_icons: LibraryIcons,
     search: Option<SearchSurface>,
     editor: Option<EditorSurface>,
+    /// Glides the cards (and the dock's card) to their boxes when the editor moves or resizes them; made with the first card.
+    card_reflow: Option<Reflow>,
+    next_card_key: u32,
+    /// Where the card the pointer holds was last put (its centre): carried again only when the pointer has moved.
+    card_carry_at: Option<(f32, f32)>,
     picker: Option<PickerSurface>,
     confirm: Option<ConfirmSurface>,
     popover: Option<PopoverSurface>,
@@ -469,6 +490,9 @@ impl HomeSurface {
             library_icons: LibraryIcons::default(),
             search: None,
             editor: None,
+            card_reflow: None,
+            next_card_key: 0,
+            card_carry_at: None,
             picker: None,
             confirm: None,
             popover: None,
@@ -608,6 +632,9 @@ impl HomeSurface {
         if let Some(d) = &mut self.dock {
             d.reflow.tidy();
         }
+        if let Some(r) = &mut self.card_reflow {
+            r.tidy();
+        }
     }
 
     /// Draws Home as the model has it. Returns whether something of Home is on screen.
@@ -695,6 +722,7 @@ impl HomeSurface {
             self.update_contents(kit, engine, home, now);
         }
         self.drive_weather(kit, home, now);
+        self.update_carry(engine, home);
         self.update_dock(kit, engine, home, now_ns);
         self.update_focus(kit, engine, home, now_ns);
         home.set_motion_reduced(kit.ui.look.reduced_motion);
@@ -710,6 +738,8 @@ impl HomeSurface {
     }
 
     fn teardown(&mut self, engine: &mut Engine) {
+        self.card_reflow = None;
+        self.card_carry_at = None;
         for c in self.cards.drain(..) {
             engine.flow.drop_lift(c.focus_id);
         }
@@ -759,25 +789,54 @@ impl HomeSurface {
 
     // ---- the cards and the dock's card
     fn build_chrome(&mut self, kit: &mut Kit, engine: &mut Engine, home: &Home) -> std::io::Result<()> {
-        // cards that are gone go; cards that stay keep their layers when their box is the same
+        // cards that are gone go; a card that stays keeps its layers when its size is the same
         let cards = home.cards();
-        let keep: Vec<String> = cards.iter().map(|e| e.id.clone()).collect();
         let mut old: Vec<Card> = std::mem::take(&mut self.cards);
+        let mut reflow = self.card_reflow.take().unwrap_or_else(|| Reflow::new(&kit.ui.scene, engine.flow.spec, CARD_GLIDES));
+        reflow.spec = engine.flow.spec;
+        let mut glides = Vec::new();
         let mut next = Vec::new();
         for e in &cards {
             let r = home.rect(e);
             let frame = Frame::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32);
             let focus_id = home.widget_id(&e.id).unwrap_or(Id(WIDGET_ID + 99));
-            if let Some(i) = old.iter().position(|c| c.id == e.id && c.kind == e.kind && c.frame == frame) {
-                next.push(old.remove(i));
-                continue;
+            let mut reused = None;
+            if let Some(i) = old.iter().position(|c| c.id == e.id && c.kind == e.kind) {
+                if old[i].frame.w == frame.w && old[i].frame.h == frame.h {
+                    // the same card in another place: it keeps its layers and slides there
+                    let mut c = old.remove(i);
+                    if c.frame != frame {
+                        c.frame = frame;
+                        glides.push((c.key, frame));
+                    }
+                    next.push(c);
+                    continue;
+                }
             }
             if let Some(i) = old.iter().position(|c| c.id == e.id) {
                 let c = old.remove(i);
                 engine.flow.drop_lift(c.focus_id);
+                reused = Some((c.key, c.holder));
             }
             let entry = super::grid::widgets(&home.layout).iter().find(|w| w.get("id").and_then(Value::as_str) == Some(&e.id)).cloned().unwrap_or(Value::Null);
-            let lift = Lift::new(kit, engine, focus_id, frame, Z_CARDS, PaneKind::Card, kit.tokens.focus.card_scale, kit.tokens.focus.card_lift, self.over_video)?;
+            // drawn at its new size under the holder, which carries the old size's look into it
+            let resized = reused.is_some();
+            let (key, holder) = match reused {
+                Some(r) => r,
+                None => {
+                    let key = self.next_card_key;
+                    self.next_card_key += 1;
+                    let holder = kit.ui.scene.group(None, GroupPose::IDENTITY).map_err(|e| std::io::Error::other(format!("{e}")))?;
+                    let id = holder.id();
+                    reflow.add(key, holder, None, frame);
+                    (key, id)
+                }
+            };
+            if resized {
+                glides.push((key, frame));
+            }
+            let inside = Frame::new(-frame.w / 2.0, -frame.h / 2.0, frame.w, frame.h);
+            let lift = Lift::in_group(kit, engine, holder, focus_id, inside, Z_CARDS, PaneKind::Card, kit.tokens.focus.card_scale, kit.tokens.focus.card_lift, self.over_video)?;
             // the items' words must stay on whole pixels when the card lifts: they hang under a group that does not scale with it
             if e.kind == "onhome" {
                 lift.keep(kit, engine)?;
@@ -791,12 +850,11 @@ impl HomeSurface {
                 Content::News(_) => 1,
                 _ => 0,
             };
-            next.push(Card { id: e.id.clone(), kind: e.kind.clone(), focus_id, lift, content, frame, inner_rows });
+            next.push(Card { id: e.id.clone(), kind: e.kind.clone(), focus_id, lift, content, frame, inner_rows, key, holder });
         }
         for c in old {
-            if !keep.contains(&c.id) {
-                engine.flow.drop_lift(c.focus_id);
-            }
+            engine.flow.drop_lift(c.focus_id);
+            reflow.remove(c.key);
         }
         self.cards = next;
         self.glyph_runs = self.cards.iter().all(|c| c.content.is_glyph_run());
@@ -804,23 +862,48 @@ impl HomeSurface {
         let dock_rect = home.dock_rect();
         if let Some(r) = dock_rect {
             let frame = Frame::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32);
-            if self.dock.as_ref().is_none_or(|d| d.frame != frame) {
-                engine.flow.drop_lift(Id(model::DOCK_CARD));
-                self.dock_lit = false;
-                if let Some(d) = self.dock.take() {
-                    for t in d.tiles {
-                        engine.flow.drop_lift(t.id);
-                    }
+            match self.dock.as_mut() {
+                Some(d) if d.frame == frame => {}
+                Some(d) if d.frame.w == frame.w && d.frame.h == frame.h => {
+                    // the same dock in another place: it slides there
+                    d.frame = frame;
+                    glides.push((d.ckey, frame));
                 }
-                self.dock = Some(self.make_dock(kit, engine, home, frame)?);
+                _ => {
+                    engine.flow.drop_lift(Id(model::DOCK_CARD));
+                    self.dock_lit = false;
+                    let old = self.dock.take().inspect(|d| {
+                        for t in &d.tiles {
+                            engine.flow.drop_lift(t.id);
+                        }
+                    });
+                    let (ckey, holder) = match old {
+                        Some(d) => {
+                            glides.push((d.ckey, frame));
+                            (d.ckey, d.holder)
+                        }
+                        None => {
+                            let ckey = self.next_card_key;
+                            self.next_card_key += 1;
+                            let holder = kit.ui.scene.group(None, GroupPose::IDENTITY).map_err(|e| std::io::Error::other(format!("{e}")))?;
+                            let id = holder.id();
+                            reflow.add(ckey, holder, None, frame);
+                            (ckey, id)
+                        }
+                    };
+                    self.dock = Some(self.make_dock(kit, engine, home, frame, ckey, holder)?);
+                }
             }
         } else if let Some(d) = self.dock.take() {
             engine.flow.drop_lift(Id(model::DOCK_CARD));
             self.dock_lit = false;
+            reflow.remove(d.ckey);
             for t in d.tiles {
                 engine.flow.drop_lift(t.id);
             }
         }
+        reflow.retarget(&glides);
+        self.card_reflow = Some(reflow);
         if self.hover.is_none() {
             let ink = kit.ui.look.ink();
             let ring = plate::ring(faded(ink, 0.55), kit.tokens.radius(Radius::Card) + 4.0, 3.0);
@@ -829,11 +912,12 @@ impl HomeSurface {
         Ok(())
     }
 
-    fn make_dock(&mut self, kit: &mut Kit, engine: &mut Engine, home: &Home, frame: Frame) -> std::io::Result<DockSurface> {
+    fn make_dock(&mut self, kit: &mut Kit, engine: &mut Engine, home: &Home, frame: Frame, ckey: u32, holder: ui::group::GroupId) -> std::io::Result<DockSurface> {
         let other = |e: ui::error::UiError| std::io::Error::other(format!("{e}"));
         // the card lifts as the widgets do (scale and rise on the shared flow); its tiles hang under a group that does not scale with it, so
         // their pictures stay on whole pixels while the glass grows
-        let lift = Lift::new(kit, engine, Id(model::DOCK_CARD), frame, Z_DOCK, PaneKind::Card, kit.tokens.focus.card_scale, kit.tokens.focus.card_lift, self.over_video)?;
+        let inside = Frame::new(-frame.w / 2.0, -frame.h / 2.0, frame.w, frame.h);
+        let lift = Lift::in_group(kit, engine, holder, Id(model::DOCK_CARD), inside, Z_DOCK, PaneKind::Card, kit.tokens.focus.card_scale, kit.tokens.focus.card_lift, self.over_video)?;
         lift.keep(kit, engine)?;
         let radius = kit.tokens.radius(Radius::Card);
         let parent = engine.flow.kept(lift.id).map(|g| g.id());
@@ -864,7 +948,7 @@ impl HomeSurface {
         })?;
         let _ = radius;
         engine.flow.scroller(&kit.ui.scene, model::DOCK, &grid, GroupPose::IDENTITY, false, 4000.0).map_err(other)?;
-        Ok(DockSurface { lift, frame, viewport, grid, fade, fade_top, tiles: Vec::new(), pill, pill_text, pill_for: None, cols: home.dock.cols(), scroll: 0.0, key: None, arts: Vec::new(), reflow: Reflow::new(&scene, engine.flow.spec, DOCK_GLIDES), carry_at: None, next_key: 0 })
+        Ok(DockSurface { lift, frame, viewport, grid, fade, fade_top, tiles: Vec::new(), pill, pill_text, pill_for: None, cols: home.dock.cols(), scroll: 0.0, key: None, arts: Vec::new(), reflow: Reflow::new(&scene, engine.flow.spec, DOCK_GLIDES), carry_at: None, next_key: 0, ckey, holder })
     }
 
     /// The tiles, made again when the dock's list changes, and after a shed ([`HomeSurface::set_shed`]) from the pictures kept for them: a
@@ -1347,6 +1431,28 @@ impl HomeSurface {
         self.last_clock_s = now / 1000;
     }
 
+    /// A widget the pointer holds while editing is where the pointer has it; let go, it settles into its box from there.
+    fn update_carry(&mut self, engine: &Engine, home: &Home) {
+        let Some(r) = &mut self.card_reflow else { return };
+        r.spec = engine.flow.spec;
+        let dock = self.dock.as_ref().filter(|_| super::grid::dock_id(&home.layout).as_deref() == home.edit_carry().map(|c| c.0)).map(|d| d.ckey);
+        let held = home.edit_carry().and_then(|(id, at)| self.cards.iter().find(|c| c.id == id).map(|c| c.key).or(dock).map(|key| (key, at)));
+        match held {
+            Some((key, at)) => {
+                if self.card_carry_at != Some(at) {
+                    self.card_carry_at = Some(at);
+                    let _ = r.carry(key, at);
+                }
+            }
+            None => {
+                self.card_carry_at = None;
+                if let Some(k) = r.carried() {
+                    r.put_down(k);
+                }
+            }
+        }
+    }
+
     // ---- the dock's rows and name pill
     fn update_dock(&mut self, kit: &mut Kit, engine: &mut Engine, home: &Home, now_ns: u64) {
         let Some(d) = &mut self.dock else { return };
@@ -1667,7 +1773,7 @@ impl HomeSurface {
         }
         if let Some(s) = &mut self.status {
             // the popover hangs under the bar, which stays
-            let hidden = (page_hidden && home.layer != Layer::Popover) || home.layer == Layer::Edit || home.layer == Layer::Search;
+            let hidden = (page_hidden && home.layer != Layer::Popover) || home.layer == Layer::Search;
             let shown = if hidden { 0.0 } else { level };
             let at = Props { opacity: shown, visible: shown > 0.0, ..Props::at(s.frame.x, s.frame.y) };
             if s.at != Some(at) {
@@ -1718,7 +1824,7 @@ impl HomeSurface {
                 self.bar_date = Some(BarDate { key, pane, at: (f.x, f.y), text, shown: None });
             }
         }
-        let hidden = (self.page_hidden && home.layer != Layer::Popover) || home.layer == Layer::Edit || home.layer == Layer::Search;
+        let hidden = (self.page_hidden && home.layer != Layer::Popover) || home.layer == Layer::Search;
         let level = if hidden { 0.0 } else { level };
         if let Some(d) = &mut self.bar_date
             && d.shown != Some(level)
@@ -2445,6 +2551,50 @@ mod tests {
             assert!(s.editor.is_some(), "{mode:?}: the editor is drawn");
             std::mem::forget(h);
         }
+    }
+
+    /// A card whose box changes while Home is edited slides to it under its holder: the same layers when only the place changes, the same holder
+    /// (the new size is drawn into the old one's glide) when the size does.
+    #[test]
+    fn a_card_that_moves_or_grows_in_the_editor_glides_under_its_own_holder() {
+        let (h, mut kit) = testkit::kit_in(Mode::Dark, 1.0);
+        let mut engine = Engine::new(&kit).expect("an engine");
+        let theme = lumatv_tokens::Tokens::shipped().json().clone();
+        let layout = json!({"grid": {"rows": 16}, "widgets": [{"id": "clock", "type": "clock", "col": 0, "row": 0, "span": 3, "rows": 4},
+                                     {"id": "weather", "type": "weather", "col": 6, "row": 0, "span": 3, "rows": 4},
+                                     {"id": "dock", "type": "dock", "col": 0, "row": 9, "span": 12, "rows": 7, "tile": 120, "gap": 16, "padY": 40, "fade": 110}]});
+        let mut home = Home::new(theme, super::super::grid::shipped(), layout.clone());
+        fixtures(&mut home);
+        let mut s = HomeSurface::new(1000);
+        s.dirs(&testkit::module_dir(), std::path::Path::new("/nonexistent"));
+        s.apply(&mut kit, &mut engine, &mut home, 2300).expect("Home drawn");
+        let card = |s: &HomeSurface, id: &str| s.cards.iter().find(|c| c.id == id).map(|c| (c.key, c.holder, c.frame)).expect("the card");
+        let (key, holder, frame) = card(&s, "weather");
+        let target = |s: &HomeSurface, key| s.card_reflow.as_ref().and_then(|r| r.target(key)).expect("a thing");
+        assert_eq!(target(&s, key), frame, "at rest it stands in its box");
+        let moved = |col: i64, span: i64| {
+            let mut l = layout.clone();
+            l["widgets"][1]["col"] = json!(col);
+            l["widgets"][1]["span"] = json!(span);
+            l
+        };
+        // the same size in another place: the layers stay, the box is where it glides
+        home.preview_layout(moved(3, 3));
+        s.apply(&mut kit, &mut engine, &mut home, 2400).expect("drawn");
+        let (key2, holder2, frame2) = card(&s, "weather");
+        assert_eq!((key2, holder2), (key, holder));
+        assert!(frame2.x < frame.x && (frame2.w, frame2.h) == (frame.w, frame.h));
+        assert_eq!(target(&s, key), frame2);
+        assert_eq!(s.card_reflow.as_ref().map(Reflow::in_flight), Some(1), "one card glides");
+        // wider: drawn again at the new size, under the same holder
+        home.preview_layout(moved(3, 4));
+        s.apply(&mut kit, &mut engine, &mut home, 2500).expect("drawn");
+        let (key3, holder3, frame3) = card(&s, "weather");
+        assert_eq!((key3, holder3), (key, holder));
+        assert!(frame3.w > frame2.w);
+        assert_eq!(target(&s, key), frame3);
+        assert_eq!(s.card_reflow.as_ref().map(Reflow::in_flight), Some(1), "and it glides to it");
+        std::mem::forget(h);
     }
 
     /// The pop-up of each kind of card (a cover, a history, a lamp's colours, a thermostat, the unlock question): inside the screen, every word

@@ -15,7 +15,7 @@ import gate  # noqa: E402
 import host_budget  # noqa: E402
 import rust_home_host as native_home  # noqa: E402
 
-NEW = ["settings-scroll", "apps-grid", "home-widgets", "dock-move", "smart-move", "switcher", "transitions-netflix", "transitions-settings", "keyboard"]
+NEW = ["settings-scroll", "apps-grid", "home-widgets", "dock-move", "edit-move", "smart-move", "switcher", "transitions-netflix", "transitions-settings", "keyboard"]
 WALKS = ["settings-scroll", "apps-grid", "home-widgets", "switcher", "keyboard"]
 LAUNCHES = ["transitions-netflix", "transitions-settings"]
 VALUES = {"INPUT": "241", "HDMI": "3"}
@@ -90,6 +90,11 @@ class Table(unittest.TestCase):
         self.assertEqual(names.count("OK"), 2)                                    # the long press that opens the menu, the row "Move on the dock"
         self.assertEqual(names.count("BACK"), 1)
         self.assertEqual(names[-1], "BACK")                                       # the order is put back; the next cycle's prep walks up from the dock
+
+    def test_the_edit_move_cycle_presses_ok_only_to_enter_and_choose_resize_and_ends_with_back(self):
+        names = key_names(walk_of(surface("edit-move")))
+        self.assertEqual(names.count("OK"), 3)                                    # the long OK that enters editing, the pop-up, its Resize
+        self.assertEqual(names[-2:], ["BACK", "BACK"])                            # the step is undone, then editing is left unchanged
 
     def test_a_screen_that_was_entered_is_left_by_the_walk(self):
         for n in ("settings-scroll", "apps-grid", "switcher"):
@@ -475,6 +480,14 @@ class NativeWalks(unittest.TestCase):
     def test_dock_move_walk_picks_a_tile_up_and_puts_it_back_without_launching(self):
         out, states, _ = self.replay('dock-move')
         self.assertFalse(states[-1]['home']['dockMoving'])
+        self.assertNotIn('[log] launch', out)
+
+    def test_edit_move_walk_leaves_editing_without_launching(self):
+        walk = host_budget.walk_of('edit-move')
+        # no helper to read the dashboard from: Home opens the editor itself, as when nobody is signed in
+        out, states, _ = native_home.RustHome().host(walk.at + 100, [walk.args, ['--eval', '%d:state' % (walk.at - 100)]], feeds={'profiles': {}},
+                                                     extra=['--helper', '200:up:false'], kinds='home,settings,quick,picker,drawer,menu,confirm')
+        self.assertEqual(states[-1]['home']['layer'], '')
         self.assertNotIn('[log] launch', out)
 
     def test_dock_drag_walk_drops_the_held_tile_on_the_place_under_the_pointer_without_launching(self):

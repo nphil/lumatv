@@ -28,12 +28,17 @@ pub const HANDLE: f32 = 44.0;
 pub const CORNERS: [(i64, i64); 4] = [(-1, -1), (1, -1), (-1, 1), (1, 1)];
 const DRAG_PX: f32 = 10.0;
 
-/// What the pop-up and the keys act on: a widget (the dock is one) or the status bar.
+/// What the pop-up and the keys act on: a widget (the dock is one), the status bar or the "+" tile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     Widget(String),
     StatusBar,
+    /// The "+" tile at the first free spot.
+    Plus,
 }
+
+/// What the "+" tile is called to the grid's neighbour search.
+const PLUS: &str = "+";
 
 /// The pop-ups editing opens; what is in them is `edit_menus`'s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +96,9 @@ struct Drag {
     y: f32,
     grab: Grab,
     on: bool,
+    /// Where the pointer is, and where it took hold of the widget, measured from the widget's centre.
+    at: (f32, f32),
+    hold: (f32, f32),
 }
 
 pub struct Editor {
@@ -209,7 +217,7 @@ impl Editor {
     pub fn entry(&self) -> Option<Entry> {
         match &self.target {
             Target::Widget(id) => grid::find(&self.work, id),
-            Target::StatusBar => None,
+            Target::StatusBar | Target::Plus => None,
         }
     }
 
@@ -235,7 +243,14 @@ impl Editor {
         match &self.target {
             Target::Widget(_) => self.entry().map(|e| self.rect(&e)),
             Target::StatusBar => Some(self.bar_rect()),
+            Target::Plus => self.plus_rect(),
         }
+    }
+
+    /// The "+" tile's box.
+    pub fn plus_rect(&self) -> Option<Rect> {
+        let p = self.plus_place()?;
+        Some(self.rect(&Entry { id: String::new(), kind: String::new(), col: p.col, row: p.row, span: p.span, rows: p.rows, hidden: false, title: None }))
     }
 
     /// The handle of a corner of the chosen widget; only while resizing.
@@ -251,6 +266,13 @@ impl Editor {
     /// The widget being dragged or aimed at, in the cells it is aimed at (the layout shows it there already).
     pub fn goal(&self) -> Option<Place> {
         self.step.as_ref().map(|s| s.goal)
+    }
+
+    /// The chosen widget and where its centre is while the pointer carries it: under the pointer, where it took hold.
+    pub fn carried(&self) -> Option<(&str, (f32, f32))> {
+        let d = self.drag.as_ref().filter(|d| d.on && matches!(d.grab, Grab::Move))?;
+        let Target::Widget(id) = &self.target else { return None };
+        Some((id, (d.at.0 - d.hold.0, d.at.1 - d.hold.1)))
     }
 
     pub fn bump(&self) -> Option<Bump> {
@@ -285,6 +307,7 @@ impl Editor {
         let sel = match &self.target {
             Target::Widget(id) => id.as_str(),
             Target::StatusBar => "statusBar",
+            Target::Plus => "plus",
         };
         json!({"state": state, "popup": popup, "sel": sel, "dirty": self.dirty(), "goal": self.goal().map(|g| json!([g.col, g.row, g.span, g.rows]))})
     }
@@ -422,18 +445,31 @@ impl Editor {
         side.moved(p, grow)
     }
 
-    /// The target after an arrow: the nearest widget that way; Up from the top row reaches the status bar and Down returns to the first widget.
+    /// The target after an arrow: the nearest widget (or the "+" tile) that way; Up from the top row reaches the status bar and Down returns to the
+    /// first widget.
     fn walk(&mut self, dir: Dir) {
         let (dx, dy) = delta(dir);
-        match &self.target {
-            Target::Widget(id) if dir == Dir::Up && !grid::has_beside(&self.work, id, -1) => self.target = Target::StatusBar,
+        let plus = self.plus_rect().map(|r| (r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0));
+        let reach = |n: Option<String>| match n.as_deref() {
+            Some(PLUS) => Some(Target::Plus),
+            Some(id) => Some(Target::Widget(id.to_owned())),
+            None => None,
+        };
+        let next = match &self.target {
+            Target::Widget(id) if dir == Dir::Up && !grid::has_beside(&self.work, id, -1) => Some(Target::StatusBar),
             Target::Widget(id) => {
-                if let Some(n) = grid::neighbour(&self.work, id, dx, dy) {
-                    self.target = Target::Widget(n);
-                }
+                let at = grid::find(&self.work, id).map(|e| self.rect(&e)).map(|r| (r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0));
+                reach(at.and_then(|at| grid::nearest(&self.work, at, id, dx, dy, plus.map(|c| (PLUS, c)))))
             }
-            Target::StatusBar if dir == Dir::Down => self.target = Self::first(&self.work),
-            Target::StatusBar => {}
+            Target::Plus => match plus.and_then(|at| grid::nearest(&self.work, at, "", dx, dy, None)) {
+                None if dir == Dir::Up => Some(Target::StatusBar),
+                n => reach(n),
+            },
+            Target::StatusBar if dir == Dir::Down => Some(Self::first(&self.work)),
+            Target::StatusBar => None,
+        };
+        if let Some(t) = next {
+            self.target = t;
         }
     }
 
@@ -444,7 +480,7 @@ impl Editor {
         match (self.state, name, dir) {
             (State::Popup(_), ..) => {}
             (State::On, "back", _) => outs.push(EditorOut::Leave),
-            (State::On, "ok", _) => self.open(Popup::Element),
+            (State::On, "ok", _) => self.open(if self.target == Target::Plus { Popup::Plus } else { Popup::Element }),
             (State::On, "menu", _) => self.open(Popup::Plus),
             (State::On, _, Some(d)) => self.walk(d),
             (_, "ok", _) => self.keep(&mut outs),
@@ -573,6 +609,9 @@ impl Editor {
         if let Some(e) = grid::entries(&self.work).into_iter().rev().find(|e| !e.hidden && inside(self.rect(e))) {
             return Some(Target::Widget(e.id));
         }
+        if self.plus_rect().is_some_and(inside) {
+            return Some(Target::Plus);
+        }
         inside(self.bar_rect()).then_some(Target::StatusBar)
     }
 
@@ -588,13 +627,14 @@ impl Editor {
             State::Popup(_) => {}
             State::Moving => self.keep(&mut outs),
             State::Resizing => match self.corner_at(x, y) {
-                Some(c) => self.drag = Some(Drag { x, y, grab: Grab::Corner(c), on: false }),
+                Some(c) => self.drag = Some(Drag { x, y, grab: Grab::Corner(c), on: false, at: (x, y), hold: (0.0, 0.0) }),
                 None => self.keep(&mut outs),
             },
             State::On => {
                 if let Some(t) = self.target_at(x, y) {
                     self.target = t;
-                    self.drag = Some(Drag { x, y, grab: Grab::Press, on: false });
+                    let hold = self.target_rect().map_or((0.0, 0.0), |r| (x - (r.x as f32 + r.w as f32 / 2.0), y - (r.y as f32 + r.h as f32 / 2.0)));
+                    self.drag = Some(Drag { x, y, grab: Grab::Press, on: false, at: (x, y), hold });
                 }
             }
         }
@@ -605,6 +645,7 @@ impl Editor {
     pub fn drag(&mut self, x: f32, y: f32, now: u64) -> Vec<EditorOut> {
         let mut outs = Vec::new();
         let Some(d) = &mut self.drag else { return outs };
+        d.at = (x, y);
         let (dx, dy) = (x - d.x, y - d.y);
         if !d.on && dx.abs() + dy.abs() < DRAG_PX {
             return outs;
@@ -641,7 +682,7 @@ impl Editor {
         let Some(d) = self.drag.take() else { return outs };
         self.touch(now);
         match (d.grab, d.on) {
-            (Grab::Press, false) => self.open(Popup::Element),
+            (Grab::Press, false) => self.open(if self.target == Target::Plus { Popup::Plus } else { Popup::Element }),
             (Grab::Move, _) => self.keep(&mut outs),
             _ => {}
         }
@@ -739,7 +780,7 @@ mod tests {
         assert_eq!(cells(&ed, "clock").3, 5);
         press(&mut ed, &["back"], 6);
         assert!(!ed.dirty());
-        press(&mut ed, &["right", "right", "ok"], 7);
+        press(&mut ed, &["right", "right", "right", "ok"], 7);
         assert_eq!(ed.target(), &Target::Widget("edge".into()));
         assert!(ed.begin_resize());
         press(&mut ed, &["left"], 8);
@@ -820,6 +861,36 @@ mod tests {
         assert!(press(&mut ed, &["right", "back"], 2).is_empty() && ed.popup().is_some());
         ed.close_popup();
         assert_eq!(press(&mut ed, &["back"], 3), vec![EditorOut::Leave]);
+    }
+
+    #[test]
+    fn the_plus_tile_is_reached_by_the_arrows_and_opens_its_menu_with_ok_or_a_click() {
+        let mut ed = Editor::new(&roomy(), "weather", 0, 1.0);
+        let spot = ed.plus_rect().expect("a free spot");
+        let (x, y) = (spot.x as f32 + 2.0, spot.y as f32 + 2.0);
+        // the first free spot is right of the weather card in the top row
+        press(&mut ed, &["right"], 10);
+        assert_eq!(*ed.target(), Target::Plus);
+        press(&mut ed, &["ok"], 20);
+        assert_eq!(ed.popup(), Some(Popup::Plus));
+        ed.close_popup();
+        ed.target = Target::StatusBar;
+        ed.press_at(x, y, 30);
+        ed.release(40);
+        assert_eq!((ed.target(), ed.popup()), (&Target::Plus, Some(Popup::Plus)));
+    }
+
+    #[test]
+    fn a_carried_widget_is_under_the_pointer_where_it_took_hold() {
+        let mut ed = Editor::new(&roomy(), "clock", 0, 1.0);
+        let r = ed.rect(&ed.entry().unwrap());
+        let centre = (r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0);
+        ed.press_at(centre.0 + 10.0, centre.1 - 6.0, 10);
+        assert_eq!(ed.carried(), None, "a press is not yet a drag");
+        ed.drag(centre.0 + 210.0, centre.1 + 34.0, 20);
+        assert_eq!(ed.carried(), Some(("clock", (centre.0 + 200.0, centre.1 + 40.0))));
+        ed.release(30);
+        assert_eq!(ed.carried(), None);
     }
 
     #[test]

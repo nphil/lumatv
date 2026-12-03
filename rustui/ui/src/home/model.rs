@@ -1895,6 +1895,8 @@ impl Home {
                 }
             }
             Layer::None if self.onhome_inner().is_some() => self.smart_hold(out),
+            // inside an entered widget a hold keeps its own meaning, which for these is none
+            Layer::None if self.inner.is_some() => {}
             Layer::None => match self.focus.current() {
                 Some(id) if Self::dock_index_of(id).is_some() => {
                     if !self.dock.moving {
@@ -3035,6 +3037,7 @@ impl Home {
         self.preview_layout(preview);
         self.restage_cards();
         self.open_layer(Layer::Edit, SCOPE_EDIT);
+        Self::dashboard_notice("Editing Home", out);
         self.redraw(out);
     }
 
@@ -3294,7 +3297,7 @@ impl Home {
         }
         let chosen = match ed.target() {
             Target::Widget(id) => id.clone(),
-            Target::StatusBar => String::new(),
+            Target::StatusBar | Target::Plus => String::new(),
         };
         if let Some(first) = self.cards().first().map(|e| e.id.clone())
             && let Some(id) = self.widget_id(&chosen).or_else(|| self.widget_id(&first))
@@ -3322,7 +3325,7 @@ impl Home {
         let target = ed.target().clone();
         let widget = match &target {
             Target::Widget(id) => grid::widgets(&ed.work).iter().find(|w| w.get("id").and_then(Value::as_str) == Some(id)),
-            Target::StatusBar => None,
+            Target::StatusBar | Target::Plus => None,
         };
         let kind = widget.and_then(|w| w.get("type").and_then(Value::as_str)).unwrap_or("").to_owned();
         let title = widget.and_then(|w| w.get("title").and_then(Value::as_str)).unwrap_or("").to_owned();
@@ -4259,6 +4262,11 @@ impl Home {
         self.theme.pointer("/apps/showNames").and_then(Value::as_bool).unwrap_or(false)
     }
 
+    /// The widget the pointer carries while editing and where its centre is, on the stage.
+    pub fn edit_carry(&self) -> Option<(&str, (f32, f32))> {
+        self.editor.as_ref()?.carried()
+    }
+
     /// Where the tile the pointer holds is drawn: its centre in the dock's grid, as the tiles' places are given; none while nothing is held.
     pub fn dock_carry(&self) -> Option<(f32, f32)> {
         let (gx, gy) = self.dock_drag.filter(|_| self.dock.moving)?;
@@ -4281,6 +4289,7 @@ impl Home {
                 EditorOut::Leave => {
                     let guarded = self.dashboard_edit.is_some();
                     self.edit_end(out);
+                    Self::dashboard_notice("Home saved", out);
                     if guarded { out.push(Effect::Read { tag: LAYOUT_TAG, path: "theme/layout.json".into() }); }
                 }
             }
@@ -4540,6 +4549,38 @@ mod tests {
         h.update(&Input::Fetched { tag: sent[0].0, status: 200, data: two_dashboards("dashboard-2", "r2", &original) }, 2100);
         assert_eq!((h.layer, h.editor.as_ref().and_then(|e| e.popup())), (Layer::Edit, None), "editing goes on, the menu is gone");
         assert_eq!(h.dashboard_edit.as_ref().unwrap().id, "dashboard-2");
+    }
+
+    fn said(out: &[Effect], words: &str) -> bool {
+        out.iter().any(|e| matches!(e, Effect::Luna { payload, .. } if payload["message"] == words))
+    }
+
+    #[test]
+    fn a_held_ok_on_a_card_starts_editing_with_a_toast_and_back_leaves_it_with_another() {
+        let mut h = home();
+        press(&mut h, "down", 1100);
+        for i in 0..6 {
+            if h.focus.current().and_then(|id| h.widget_of(id)) == Some("weather") {
+                break;
+            }
+            press(&mut h, "right", 1200 + i * 100);
+        }
+        let out = hold_ok(&mut h, 2000);
+        assert_eq!(h.layer, Layer::Edit);
+        assert!(said(&out, "Editing Home"));
+        let out = press(&mut h, "back", 3000);
+        assert_eq!(h.layer, Layer::None);
+        assert!(said(&out, "Home saved"));
+    }
+
+    #[test]
+    fn a_held_ok_inside_an_entered_card_does_not_start_editing() {
+        let mut h = home();
+        h.walk_to_card("news", 1200);
+        press(&mut h, "ok", 2000);
+        assert!(h.inner.is_some(), "the news card is entered");
+        hold_ok(&mut h, 2500);
+        assert_eq!(h.layer, Layer::None);
     }
 
     impl Home {

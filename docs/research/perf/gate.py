@@ -421,6 +421,15 @@ SURFACES = [
              'RIGHTx3@0.12 s0.4 RIGHT:700 s0.4 DOWN s0.3 UP s0.3 LEFTx4@0.06 s0.4 BACK s0.6',
      'close': '@dock-move-close', 'settle_s': 0.6, 'close_settle_s': 0.5,
      'thresholds': {'burst_end_ms': None}},
+    # `edit-move`: Home editing entered by a long OK on the weather card (the third card along the top row, from Home's top), its pop-up's Resize, and the card made narrower and
+    # wider again with taps and a held key, then Back and Back leave: the card is drawn again at each size and slides between them. The
+    # only OKs are the long one that enters editing and the two that open the pop-up and choose Resize; nothing is kept, so the layout is left as it was.
+    {'name': 'edit-move', 'default': False, 'transition': False,
+     'prep': HOME_TOP,
+     'open': '@edit-move-open DOWN s0.15 RIGHT s0.15 RIGHT s0.15 OK:800 s1.3 OK s0.5 DOWN s0.3 OK s0.6 '
+             'RIGHT s0.4 LEFT s0.4 RIGHTx2@0.12 s0.4 LEFT:700 s0.4 RIGHT s0.3 LEFT s0.3 BACK s0.6 BACK s0.8',
+     'close': '@edit-move-close', 'settle_s': 0.6, 'close_settle_s': 0.5,
+     'thresholds': {'burst_end_ms': None}},
     # `smart-move`: the Smart home card (the first card, from Home's top) entered, a pinned card picked up (a long OK opens its pop-up, Down to its footer, Right to
     # "Move", OK) and moved with taps, then put back by Back: the others glide at each step. Needs the first card of the profile's room to be pinned.
     {'name': 'smart-move', 'default': False, 'transition': False,
