@@ -9,6 +9,8 @@
 
 use super::layers::{AppsSurface, ConfirmSurface, EditorSurface, LibraryIcons, PickerSurface, PopoverSurface, SearchSurface};
 use super::dock::APPS_TILE;
+use super::editor::Target;
+use super::wave::{Move, Way};
 use super::model::{self, Home, Layer, STATUS_ID, WIDGET_ID};
 use super::strip;
 use super::wallpaper::{self, WallpaperSurface};
@@ -477,6 +479,11 @@ pub struct HomeSurface {
     /// The presence the cards, the dock and the bar were last posed at, and when the fade next draws.
     level: f32,
     fade_at: Option<u64>,
+    /// The wave that crosses Home as editing begins or ends, and when it next has a widget to raise or let go.
+    wave: Option<super::wave::Wave>,
+    wave_at: Option<u64>,
+    /// The widgets lifted further than the focus lifts them, until they are back at rest.
+    reached: Vec<Id>,
     pub glyph_runs: bool,
 }
 
@@ -534,6 +541,9 @@ impl HomeSurface {
             presence: Presence::SHOWN,
             level: 1.0,
             fade_at: None,
+            wave: None,
+            wave_at: None,
+            reached: Vec::new(),
             glyph_runs: true,
         }
     }
@@ -582,6 +592,7 @@ impl HomeSurface {
             || (self.art_due(now) && !self.sky_steady())
             || self.view_art_at.is_some_and(|t| now >= t)
             || self.fade_at.is_some_and(|t| now >= t)
+            || self.wave_at.is_some_and(|t| now >= t)
     }
 
     /// The weather card's sky is due to restate its paths (`Live::step`, every 0.4 s): the compositor moves its sprites along them.
@@ -605,7 +616,7 @@ impl HomeSurface {
 
     pub fn due_at(&self) -> Option<u64> {
         let news = if self.cards.iter().any(|c| c.kind == "news") && self.news_at > 0 { Some(self.news_at) } else { None };
-        [news, self.art_at, self.view_art_at, self.fade_at].into_iter().flatten().min()
+        [news, self.art_at, self.view_art_at, self.fade_at, self.wave_at].into_iter().flatten().min()
     }
 
     /// Whether the cards' contents are to be brought up to date now: at every apply while Home is seen, and under a full-screen sheet (Settings, the
@@ -771,8 +782,11 @@ impl HomeSurface {
             s.destroy(engine);
         }
         if let Some(e) = self.editor.take() {
-            e.destroy(engine);
+            e.destroy(engine, None);
         }
+        self.wave = None;
+        self.wave_at = None;
+        self.reached.clear();
         if let Some(p) = self.picker.take() {
             p.destroy(engine);
         }
@@ -812,6 +826,7 @@ impl HomeSurface {
             let focus_id = home.widget_id(&e.id).unwrap_or(Id(WIDGET_ID + 99));
             let settings = super::grid::widgets(&home.layout).iter().find(|w| w.get("id").and_then(Value::as_str) == Some(&e.id)).map_or(Value::Null, |w| w.get("settings").cloned().unwrap_or(Value::Null));
             let mut reused = None;
+            let mut carried = None;
             if let Some(i) = old.iter().position(|c| c.id == e.id && c.kind == e.kind) {
                 if old[i].frame.w == frame.w && old[i].frame.h == frame.h && old[i].settings == settings {
                     // the same card in another place: it keeps its layers and slides there
@@ -826,6 +841,7 @@ impl HomeSurface {
             }
             if let Some(i) = old.iter().position(|c| c.id == e.id) {
                 let c = old.remove(i);
+                carried = engine.flow.stance(c.focus_id, kit.ui.scene.now_ns());
                 engine.flow.drop_lift(c.focus_id);
                 reused = Some((c.key, c.holder));
             }
@@ -848,6 +864,13 @@ impl HomeSurface {
             }
             let inside = Frame::new(-frame.w / 2.0, -frame.h / 2.0, frame.w, frame.h);
             let lift = Lift::in_group(kit, engine, holder, focus_id, inside, Z_CARDS, PaneKind::Card, kit.tokens.focus.card_scale, kit.tokens.focus.card_lift, self.over_video)?;
+            // a card drawn again at a new size goes on rising or settling from where it was: the wave, or Home's focus, is not cut by it
+            if let Some(stance) = carried {
+                if self.reached.contains(&focus_id) {
+                    engine.flow.set_reach(focus_id, super::wave::CREST_SCALE, super::wave::CREST_RISE);
+                }
+                let _ = engine.flow.carry(focus_id, stance, kit.ui.scene.now_ns());
+            }
             // the items' words must stay on whole pixels when the card lifts: they hang under a group that does not scale with it
             if e.kind == "onhome" {
                 lift.keep(kit, engine)?;
@@ -1579,6 +1602,68 @@ impl HomeSurface {
         }
     }
 
+    /// A wave begins from the widget `held` (the screen's middle when there is none), over every widget but that one. One that is still going is
+    /// cut short first: what it holds raised settles from where it is, and the new wave raises it again when it reaches it, so nothing jumps.
+    #[allow(clippy::too_many_arguments)]
+    fn start_wave(&mut self, kit: &Kit, engine: &mut Engine, home: &Home, way: Way, held: Option<Id>, now: u64, now_ns: u64) {
+        for id in self.wave.take().map(super::wave::Wave::cancel).into_iter().flatten() {
+            let _ = engine.flow.go(Some(id), None, now_ns);
+        }
+        self.wave_at = None;
+        if kit.ui.look.reduced_motion {
+            return;
+        }
+        let centre = |r: super::grid::Rect| (r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0);
+        let dock = home.dock_entry().filter(|e| !e.hidden).map(|e| (Id(model::DOCK_CARD), centre(home.rect(&e))));
+        let cards: Vec<(Id, (f32, f32))> = home.cards().into_iter().filter_map(|e| Some((home.widget_id(&e.id)?, centre(home.rect(&e))))).chain(dock).collect();
+        // a focus on one of the dock's tiles holds the dock's card
+        let held = held.map(|h| if h.0 >= model::DOCK_ID && h.0 < model::DOCK_ID + model::DOCK_MAX { Id(model::DOCK_CARD) } else { h });
+        let from = cards.iter().find(|c| Some(c.0) == held).map_or((super::grid::STAGE_W as f32 / 2.0, super::grid::STAGE_H as f32 / 2.0), |c| c.1);
+        let others: Vec<_> = cards.into_iter().filter(|c| Some(c.0) != held).collect();
+        self.wave = Some(super::wave::Wave::new(now, way, from, &others));
+    }
+
+    /// The wave's turn: what it reaches is raised on Home's lift and what it has held long enough is let go, except a widget the focus (or the
+    /// editor's choice) holds lifted, which stays.
+    fn drive_wave(&mut self, kit: &Kit, engine: &mut Engine, home: &Home, now: u64, now_ns: u64) {
+        let editing = self.editor.as_ref().and_then(EditorSurface::lifted_id);
+        let focused = if home.layer == Layer::Edit { None } else { home.focus.current() };
+        if let Some(wave) = &mut self.wave {
+            for m in wave.step(now) {
+                match m {
+                    Move::Up(id) => {
+                        if !self.reached.contains(&id) {
+                            self.reached.push(id);
+                        }
+                        engine.flow.set_reach(id, super::wave::CREST_SCALE, super::wave::CREST_RISE);
+                        let _ = engine.flow.go(None, Some(id), now_ns);
+                    }
+                    Move::Down(id) => {
+                        let held = Some(id) == editing || Some(id) == focused || (id.0 == model::DOCK_CARD && self.dock_lit);
+                        if !held {
+                            let _ = engine.flow.go(Some(id), None, now_ns);
+                        }
+                    }
+                }
+            }
+            self.wave_at = wave.due_at();
+            if self.wave_at.is_none() {
+                self.wave = None;
+            }
+        }
+        // a widget back at rest (or taken by the focus) lifts as the focus lifts it again
+        let (scale, rise) = (kit.tokens.focus.card_scale, kit.tokens.focus.card_lift);
+        let wave = &self.wave;
+        self.reached.retain(|&id| {
+            let over = wave.as_ref().is_some_and(|w| w.pending(id));
+            let done = !over && (engine.flow.resting(id, now_ns) || Some(id) == focused || Some(id) == editing);
+            if done {
+                engine.flow.set_reach(id, scale, rise);
+            }
+            !done
+        });
+    }
+
     // ---- the focus
     fn update_focus(&mut self, kit: &mut Kit, engine: &mut Engine, home: &Home, now_ns: u64) {
         // The editor paints its one focus indicator itself; Home's lifts must stay at rest underneath it.
@@ -1620,7 +1705,7 @@ impl HomeSurface {
 
     // ---- the layers over Home
     fn update_layers(&mut self, kit: &mut Kit, engine: &mut Engine, home: &mut Home, now: u64) -> std::io::Result<()> {
-        let now_ns = Self::now_ns();
+        let now_ns = kit.ui.scene.now_ns();
         // the library
         let apps_up = home.layer == Layer::Apps || (home.layer == Layer::Search && home.search_over_apps());
         match (apps_up, &mut self.apps) {
@@ -1651,17 +1736,27 @@ impl HomeSurface {
         }
         let edit_up = home.layer == Layer::Edit && home.editor.is_some();
         match (edit_up, &mut self.editor) {
-            (true, None) => self.editor = Some(EditorSurface::new(kit, engine, home, Z_LAYERS + 60)?),
+            (true, None) => {
+                self.editor = Some(EditorSurface::new(kit, engine, home, Z_LAYERS + 60)?);
+                let held = home.editor.as_ref().and_then(|e| match e.target() {
+                    Target::Widget(id) => home.widget_id(id),
+                    Target::StatusBar | Target::Plus => None,
+                });
+                self.start_wave(kit, engine, home, Way::Out, held, now, now_ns);
+            }
             (false, Some(_)) => {
+                let landed = home.focus.current();
                 if let Some(e) = self.editor.take() {
-                    e.destroy(engine);
+                    e.destroy(engine, landed);
                 }
+                self.start_wave(kit, engine, home, Way::In, landed, now, now_ns);
             }
             _ => {}
         }
         if let Some(e) = &mut self.editor {
             e.update(kit, engine, home, now)?;
         }
+        self.drive_wave(kit, engine, home, now, now_ns);
         if edit_up && self.cell_grid.is_none() {
             self.cell_grid = Some(super::layers::CellGrid::new(kit, Z_CARDS - 5)?);
         }
@@ -3470,6 +3565,113 @@ mod tests {
         assert!(engine.flow.lift_at(card, at) > 0.99, "a move along the dock keeps the card up");
         let at = step(&mut s, &mut kit, &mut engine, &mut home, &clock, widget, 600);
         assert!(engine.flow.resting(card, at) && engine.flow.resting(tile(2), at) && engine.flow.lift_at(widget, at) > 0.99, "the focus left: the card and the tile are back at rest");
+        drop(h);
+    }
+
+    #[test]
+    fn a_wave_crosses_the_widgets_as_editing_begins_and_ends_and_every_interruption_carries_on_from_where_it_is() {
+        const MS: u64 = 1_000_000;
+        let (h, mut kit) = testkit::kit_in(Mode::Dark, 1.0);
+        let clock = std::rc::Rc::new(std::cell::Cell::new(5_000 * MS));
+        let read = std::rc::Rc::clone(&clock);
+        kit.ui.scene.set_clock(move || read.get(), 8 * MS);
+        let mut engine = Engine::new(&kit).expect("an engine");
+        let mut home = Home::new(lumatv_tokens::Tokens::shipped().json().clone(), super::super::grid::shipped(), json!({}));
+        fixtures(&mut home);
+        let mut s = HomeSurface::new(1000);
+        s.dirs(&testkit::module_dir(), std::path::Path::new("/nonexistent"));
+        let cards: Vec<Id> = home.cards().iter().filter_map(|e| home.widget_id(&e.id)).chain(home.dock_entry().map(|_| Id(model::DOCK_CARD))).collect();
+        let held = home.widget_id("clock").expect("the clock card");
+        let lifts = |engine: &Engine, at: u64| cards.iter().map(|&c| engine.flow.lift_at(c, at)).collect::<Vec<f32>>();
+        let t = std::cell::Cell::new(1000_u64);
+        // the model's time and the scene's move together; `lifts` are read at the scene's time after the frame
+        let frame = |s: &mut HomeSurface, home: &mut Home, engine: &mut Engine, kit: &mut Kit, ms: u64| -> u64 {
+            t.set(t.get() + ms);
+            clock.set(clock.get() + ms * MS);
+            home.update(&Input::Tick, t.get());
+            s.apply(kit, engine, home, t.get()).expect("Home drawn");
+            clock.get()
+        };
+        // as the TV does it: a signed-in profile's dashboard is fetched, and the editor opens on it
+        let enter = |home: &mut Home, at: u64| {
+            let mut out = Vec::new();
+            home.edit_home("clock", &mut out);
+            home.dashboard_tick(&mut out);
+            let tag = out.iter().find_map(|e| match e {
+                crate::kit::screen::Effect::Request { tag, path, .. } if path == super::super::dashboard::PATH => Some(*tag),
+                _ => None,
+            }).expect("the guard for the current layout");
+            let data = json!({"ok": true, "data": {"profile": "nitin", "active": "home", "revision": "r1", "dashboards": [{"id": "home", "layout": home.layout}]}});
+            home.update(&Input::Fetched { tag, status: 200, data }, at);
+            home.dashboard_tick(&mut out);
+        };
+        // a long wait is frames of 50 ms: a lift read in the frame it is let go in is still where it was
+        let run = |s: &mut HomeSurface, home: &mut Home, engine: &mut Engine, kit: &mut Kit, ms: u64| -> u64 { (0..ms / 50).fold(0, |_, _| frame(s, home, engine, kit, 50)) };
+        let key = |home: &mut Home, name: &str, at: u64| {
+            home.update(&Input::Key { name: name.into(), down: true, repeat: false }, at);
+            home.update(&Input::Key { name: name.into(), down: false, repeat: false }, at + 1);
+        };
+        frame(&mut s, &mut home, &mut engine, &mut kit, 100);
+        enter(&mut home, t.get());
+        assert!(home.editor.is_some(), "editing began");
+        let rests = |engine: &Engine, at: u64, up: Option<Id>, what: &str| {
+            for (c, l) in cards.iter().zip(lifts(engine, at)) {
+                assert_eq!(l > 0.99, Some(*c) == up, "{what}: {c:?} ({l})");
+                assert!(Some(*c) == up || engine.flow.resting(*c, at), "{what}: {c:?} is not at rest");
+            }
+        };
+        let no_jump = |engine: &Engine, before: &[f32], at: u64, what: &str| {
+            for (b, a) in before.iter().zip(lifts(engine, at)) {
+                assert!((b - a).abs() < 0.02, "{what}: {b} to {a}");
+            }
+        };
+        // entering: the wave is on its way a little later (some widgets up, some not yet), and at the end every widget but the held one is at rest
+        let mut at;
+        let mut crest = 0.0_f32;
+        let mut reach = 0.0_f32;
+        for _ in 0..40 {
+            at = frame(&mut s, &mut home, &mut engine, &mut kit, 16);
+            let up = lifts(&engine, at);
+            for c in s.cards.iter().filter(|c| c.focus_id != held) {
+                if let Some((plate, _)) = engine.flow.lifted_plate(c.focus_id, at) {
+                    reach = reach.max(plate.w / c.frame.w);
+                }
+            }
+            crest = crest.max(cards.iter().zip(&up).filter(|(c, _)| **c != held).map(|(_, l)| *l).fold(0.0, f32::max));
+        }
+        assert!(crest > 0.3, "the wave lifted a widget on its way across: {crest}");
+        assert!(reach >= super::super::wave::CREST_SCALE - 0.001, "the wave lifts further than the focus does: {reach}");
+        let at = run(&mut s, &mut home, &mut engine, &mut kit, 1400);
+        rests(&engine, at, Some(held), "after the wave in");
+        assert!(s.reached.is_empty(), "the widgets lift as the focus lifts them again once they are at rest");
+        // leaving: the wave comes back in and ends with only the focused widget up
+        key(&mut home, "back", t.get() + 1);
+        assert!(home.editor.is_none(), "Back left editing");
+        let at = run(&mut s, &mut home, &mut engine, &mut kit, 1500);
+        rests(&engine, at, home.focus.current(), "after the wave out");
+        // editing again, left while the wave in is half across: nothing jumps at the cut
+        enter(&mut home, t.get());
+        let mut at = run(&mut s, &mut home, &mut engine, &mut kit, 250);
+        let before = lifts(&engine, at);
+        assert!(before.iter().zip(&cards).any(|(l, c)| *c != held && *l > 0.05), "the wave is crossing");
+        key(&mut home, "back", t.get() + 1);
+        assert!(home.editor.is_none());
+        at = frame(&mut s, &mut home, &mut engine, &mut kit, 0);
+        no_jump(&engine, &before, at, "leaving in the middle of the wave in");
+        let at = run(&mut s, &mut home, &mut engine, &mut kit, 1500);
+        rests(&engine, at, home.focus.current(), "after the wave out that cut the wave in short");
+        // editing again while the wave out is running
+        key(&mut home, "back", t.get() + 1);
+        enter(&mut home, t.get());
+        run(&mut s, &mut home, &mut engine, &mut kit, 1500);
+        key(&mut home, "back", t.get() + 1);
+        let at = run(&mut s, &mut home, &mut engine, &mut kit, 250);
+        let before = lifts(&engine, at);
+        enter(&mut home, t.get());
+        let at = frame(&mut s, &mut home, &mut engine, &mut kit, 0);
+        no_jump(&engine, &before, at, "editing again in the middle of the wave out");
+        let at = run(&mut s, &mut home, &mut engine, &mut kit, 1500);
+        rests(&engine, at, Some(held), "after the wave in that cut the wave out short");
         drop(h);
     }
 

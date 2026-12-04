@@ -536,11 +536,9 @@ impl SearchSurface {
 }
 
 // ---- the layout editor
-/// How far the widgets shake while editing starts and how far a refused step nudges the chosen one, in px.
-const WIGGLE_PX: f32 = 3.0;
+/// How far a refused step nudges the chosen one, in px.
 const BUMP_PX: f32 = 6.0;
-/// The spring's natural period of each: a wiggle is quick, a bump springs out and back.
-const WIGGLE_RESPONSE_MS: f32 = 70.0;
+/// The spring's natural period: a bump springs out and back.
 const BUMP_RESPONSE_MS: f32 = 60.0;
 const BUMP_BACK_MS: f32 = 110.0;
 /// How long the cue takes to arrive and to leave.
@@ -752,7 +750,7 @@ impl EditorSurface {
         }
     }
 
-    /// The widgets: they shake as editing starts, the chosen one nudges where a step was refused, and it stands lifted on Home's own lift
+    /// The widgets: the chosen one nudges where a step was refused, and it stands lifted on Home's own lift
     /// (the glass rises and lights, which is what marks it) except while it is resized and dips when a step is refused.
     fn cards(&mut self, kit: &Kit, engine: &mut Engine, home: &Home, ed: &Editor, now: u64, now_ns: u64) {
         let reduced = kit.ui.look.reduced_motion;
@@ -762,25 +760,17 @@ impl EditorSurface {
             Target::StatusBar | Target::Plus => None,
         };
         let bump = ed.bump().filter(|b| now < b.until);
-        let wiggle = ed.wiggling() && !reduced;
         let mut want: Vec<Drive> = Vec::new();
         let mut lift = None;
-        for (n, e) in grid::entries(ed.layout()).into_iter().filter(|e| !e.hidden).enumerate() {
+        for e in grid::entries(ed.layout()).into_iter().filter(|e| !e.hidden) {
             let id = if e.is_dock() { Id(DOCK_CARD) } else if let Some(id) = home.widget_id(&e.id) { id } else { continue };
             let Some(group) = engine.flow.group(id).map(Group::id) else { continue };
             let chosen = selected == Some(e.id.as_str());
-            if chosen && !wiggle && !resizing {
+            if chosen && !resizing {
                 lift = Some((id, group));
                 continue;
             }
-            let (dir, amp) = if wiggle {
-                // the dock holds about half of Home's layers: shaking it would put every wiggle frame over the 80-layer budget
-                if e.is_dock() {
-                    continue;
-                }
-                let s = if n % 2 == 0 { 1.0 } else { -1.0 };
-                ((s, -0.5 * s), WIGGLE_PX)
-            } else if chosen && let Some(b) = bump && !reduced {
+            let (dir, amp) = if chosen && let Some(b) = bump && !reduced {
                 ((b.dir.0 as f32, b.dir.1 as f32), BUMP_PX)
             } else {
                 continue;
@@ -820,9 +810,6 @@ impl EditorSurface {
             }
             if let Some(b) = bump.filter(|_| self.drives.iter().any(|d| d.amp == BUMP_PX)) {
                 self.aim((0, b.until), 1.0, BUMP_RESPONSE_MS);
-            } else if self.drives.iter().any(|d| d.amp == WIGGLE_PX) {
-                let step = now / editor::WIGGLE_STEP_MS;
-                self.aim((1, step), if step % 2 == 0 { 1.0 } else { -1.0 }, WIGGLE_RESPONSE_MS);
             }
         }
         match (lift, self.lifted) {
@@ -1019,14 +1006,22 @@ impl EditorSurface {
         Ok(())
     }
 
-    pub fn destroy(mut self, engine: &mut Engine) {
+    /// `kept` is what Home's focus lifts as editing ends (the chosen widget): its lift carries on under the focus rather than dropping and rising again.
+    pub fn destroy(mut self, engine: &mut Engine, kept: Option<Id>) {
         let now_ns = ui::scene::monotonic_ns();
         for d in std::mem::take(&mut self.drives) {
             Self::release(engine, &d);
         }
-        if let Some((id, _)) = self.lifted.take() {
+        if let Some((id, _)) = self.lifted.take()
+            && Some(id) != kept
+        {
             let _ = engine.flow.go(Some(id), None, now_ns);
         }
+    }
+
+    /// The widget the editor holds lifted.
+    pub fn lifted_id(&self) -> Option<Id> {
+        self.lifted.map(|(id, _)| id)
     }
 }
 

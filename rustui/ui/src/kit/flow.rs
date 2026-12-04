@@ -137,9 +137,19 @@ const LEAN_LEAST: f32 = 0.25;
 /// they lie far beyond the few times the lean that a held key adds up to.
 const LEAN_ENDS: f32 = 64.0;
 
+/// A lift's value, speed and direction at an instant.
+#[derive(Clone, Copy, Debug)]
+pub struct Stance {
+    value: f32,
+    speed: f32,
+    up: bool,
+}
+
 struct Slot {
     track: Motion,
     owner: Option<Id>,
+    /// Where the lift was last sent: up (to 1) or down (to rest).
+    up: bool,
     /// What leans the slot's owner; made the first time one does.
     lean: Option<Lean>,
 }
@@ -207,7 +217,7 @@ impl Flow {
     pub fn new(scene: &Scene, spec: Spec, pool: usize) -> Result<Self, UiError> {
         let mut slots = Vec::with_capacity(pool);
         for _ in 0..pool.max(2) {
-            slots.push(Slot { track: scene.motion(0.0, MotionBounds::range(0.0, 1.0, Units::Progress))?, owner: None, lean: None });
+            slots.push(Slot { track: scene.motion(0.0, MotionBounds::range(0.0, 1.0, Units::Progress))?, owner: None, up: false, lean: None });
         }
         Ok(Self { spec, scene: scene.clone(), slots, lifts: Vec::new(), scrollers: Vec::new(), keeps: Vec::new() })
     }
@@ -412,15 +422,52 @@ impl Flow {
             && let Some(i) = self.slots.iter().position(|s| s.owner == Some(from))
         {
             self.slots[i].track.settle(Some(0.0), None, settle)?;
+            self.slots[i].up = false;
         }
         if let Some(to) = to
             && let Some(i) = self.acquire(to, now_ns)?
         {
             self.slots[i].track.settle(Some(1.0), None, settle)?;
+            self.slots[i].up = true;
         }
         if let Some(push) = push {
             self.lean_into(to, &push);
         }
+        Ok(())
+    }
+
+    /// Sets how far `id` lifts, the scale at full lift and the rise in px, for what lifts further than the focus does (the wave).
+    pub fn set_reach(&mut self, id: Id, scale: f32, rise: f32) {
+        let Some((_, l)) = self.lifts.iter_mut().find(|(i, _)| *i == id) else { return };
+        if l.scale == scale && l.rise == rise {
+            return;
+        }
+        l.scale = scale;
+        l.rise = rise;
+        if let Some(slot) = self.slots.iter().find(|s| s.owner == Some(id))
+            && let Some((_, l)) = self.lifts.iter().find(|(i, _)| *i == id)
+        {
+            let _ = l.bind(&slot.track, self.spec.reduced);
+            let _ = self.bind_keep(id, &slot.track);
+        }
+    }
+
+    /// Where `id`'s lift stands at `at_ns` while it is off rest, for [`Flow::carry`]: its value, its speed and whether it was last sent up.
+    pub fn stance(&self, id: Id, at_ns: u64) -> Option<Stance> {
+        let slot = self.slots.iter().find(|s| s.owner == Some(id))?;
+        let (value, speed) = (slot.track.value_at(at_ns), slot.track.velocity_at(at_ns));
+        (value > 0.001 || speed != 0.0).then_some(Stance { value, speed, up: slot.up })
+    }
+
+    /// Takes `id`'s lift up from a [`Flow::stance`] of its own before the card was drawn again, going on the way it was going on the spring, so a
+    /// card made again at a new size does not drop to rest and rise again.
+    pub fn carry(&mut self, id: Id, stance: Stance, at_ns: u64) -> Result<(), UiError> {
+        let Some(i) = self.acquire(id, at_ns)? else { return Ok(()) };
+        let settle = self.spec.settle();
+        let slot = &mut self.slots[i];
+        slot.track.settle(Some(stance.value), Some(0.0), Settle::Timed(MotionToken { duration_ms: 0, ease: Ease::Linear }))?;
+        slot.track.settle(Some(if stance.up { 1.0 } else { 0.0 }), Some(stance.speed), settle)?;
+        slot.up = stance.up;
         Ok(())
     }
 
@@ -429,6 +476,7 @@ impl Flow {
         let Some(i) = self.acquire(id, now_ns)? else { return Ok(()) };
         let target = if lifted { 1.0 } else { 0.0 };
         self.slots[i].track.settle(Some(target), Some(0.0), Settle::Timed(MotionToken { duration_ms: 0, ease: Ease::Linear }))?;
+        self.slots[i].up = lifted;
         Ok(())
     }
 

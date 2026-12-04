@@ -9,8 +9,6 @@ use super::onhome::layout::Metrics;
 use crate::kit::focus::Dir;
 use serde_json::{Value, json};
 
-/// How long the widgets wiggle when editing starts.
-pub const WIGGLE_MS: u64 = 1_000;
 /// Editing ends by itself, kept, after this long with no key or click.
 pub const IDLE_LEAVE_MS: u64 = 180_000;
 /// A key after this long without one shows the cue (the pencil and "Editing Home") for [`CUE_MS`].
@@ -18,9 +16,6 @@ pub const CUE_AFTER_MS: u64 = 5_000;
 pub const CUE_MS: u64 = 2_500;
 /// How long the bump of a refused step lasts.
 pub const BUMP_MS: u64 = 220;
-/// How often the wiggle of editing's start turns: the surface aims the spring at the other side each time, so the compositor does the moving and a
-/// step is the only frame this costs.
-pub const WIGGLE_STEP_MS: u64 = 90;
 /// The size of a corner handle, centred on the corner.
 pub const HANDLE: f32 = 44.0;
 /// The corners, as (-1 left or 1 right, -1 top or 1 bottom).
@@ -111,12 +106,8 @@ pub struct Editor {
     step: Option<Step>,
     drag: Option<Drag>,
     bump: Option<Bump>,
-    wiggle_until: u64,
     cue_until: u64,
     last_key: u64,
-    /// The time of the last tick and the wiggle step it was in.
-    seen: u64,
-    stepped: u64,
     scale: f32,
     metrics: Metrics,
     area: Rect,
@@ -150,11 +141,8 @@ impl Editor {
             step: None,
             drag: None,
             bump: None,
-            wiggle_until: now + WIGGLE_MS,
             cue_until: 0,
             last_key: now,
-            seen: now,
-            stepped: now / WIGGLE_STEP_MS,
             scale,
             metrics: Metrics::nominal(scale),
             area: Rect { x: 0, y: 0, w: 0, h: 0 },
@@ -278,11 +266,6 @@ impl Editor {
         self.bump
     }
 
-    /// The widgets wiggle: editing has just begun.
-    pub fn wiggling(&self) -> bool {
-        self.wiggle_until > 0
-    }
-
     /// The pencil and the "Editing Home" label are showing.
     pub fn cue(&self) -> bool {
         self.cue_until > 0
@@ -314,13 +297,7 @@ impl Editor {
     // ---- time
     /// The next time anything here changes by itself.
     pub fn due_at(&self) -> Option<u64> {
-        let step = self.step_ms().map(|s| (self.seen / s + 1) * s);
-        [Some(self.last_key + IDLE_LEAVE_MS), self.bump.map(|b| b.until), Some(self.cue_until).filter(|&t| t > 0), Some(self.wiggle_until).filter(|&t| t > 0), step].into_iter().flatten().min()
-    }
-
-    /// The length of a wiggle step: only while the wiggle of editing's start lasts.
-    pub fn step_ms(&self) -> Option<u64> {
-        (self.wiggle_until > 0).then_some(WIGGLE_STEP_MS)
+        [Some(self.last_key + IDLE_LEAVE_MS), self.bump.map(|b| b.until), Some(self.cue_until).filter(|&t| t > 0)].into_iter().flatten().min()
     }
 
     /// Time passed: whether to draw again, and the end of editing after [`IDLE_LEAVE_MS`] with no key (a step in flight is undone first).
@@ -331,23 +308,14 @@ impl Editor {
             outs.push(EditorOut::Leave);
             return (true, outs);
         }
-        self.seen = now;
         let mut redraw = false;
-        if let Some(s) = self.step_ms()
-            && now / s != self.stepped
-        {
-            self.stepped = now / s;
-            redraw = true;
-        }
         if self.bump.is_some_and(|b| now >= b.until) {
             self.bump = None;
             redraw = true;
         }
-        for t in [&mut self.cue_until, &mut self.wiggle_until] {
-            if *t > 0 && now >= *t {
-                *t = 0;
-                redraw = true;
-            }
+        if self.cue_until > 0 && now >= self.cue_until {
+            self.cue_until = 0;
+            redraw = true;
         }
         (redraw, outs)
     }
@@ -927,8 +895,6 @@ mod tests {
     #[test]
     fn editing_ends_by_itself_after_three_minutes_without_a_key_and_a_key_after_a_pause_shows_the_cue() {
         let mut ed = Editor::new(&roomy(), "clock", 0, 1.0);
-        assert!(ed.wiggling());
-        assert!(ed.tick(WIGGLE_MS).0 && !ed.wiggling());
         press(&mut ed, &["right"], 10_000);
         assert!(ed.cue());
         assert_eq!(ed.due_at(), Some(10_000 + CUE_MS), "nothing moves while the widget rests: the cue's end is the next change");
