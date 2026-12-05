@@ -80,6 +80,12 @@ Placement, all behind the flag:
 - The activation adopts the stub (`bd_early_in_place`), and after the restart `bd_home_up` waits for WebAppMgr, launches Home and looks for it
   in SAM's list, three tries, and gives LG's Home back when it never runs. `compositor on` by hand puts the stub in before its restart
   (`bd_manual_stub`).
+- With the stub in, `bd_early_leave_input` ends the input app bootd opened, when SAM's `last_foreground_app_id.json` (what was in front before
+  the restart) names no input. bootd opens the last input (HDMI 2) at ~13.4 s on `micomPower` boots because it reads the reasons that open
+  Home from configd's defaults at 10.3 s and configd loads its database at 12.1 s, so a changed `fullHomeBootingPowerOnReasons` has no
+  effect (2026-12-05: the added reason was read back after the boot and bootd still chose the input). Ended at 17.3 s, the Apple TV was
+  never selected or powered by CEC (stock: select 20 s, power-on 21 s) and SAM's Home launch put the stub in front at 20.5 s. eim keeps
+  `mainInputSourceId` HDMI_2; the CEC select goes to the TV (port 0). An input in front before the restart is left as bootd opened it.
 
 ## (c) How LumaTV stands for Home
 

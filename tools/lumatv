@@ -1478,6 +1478,11 @@ BD_STRIKES="$STATE/boot-direct.strikes"
 BD_MAX_STRIKES=2
 # Launches of the stub after a compositor restart before LG's Home is given back.
 BD_HOME_TRIES=3
+# SAM's record of the app that was in front when the set went down, rewritten at every change of the foreground. bootd reads it at 10 s
+# ('Last App AppId'), and so does the early step to tell whether an input was what the owner had. How long (in 0.2 s tries) the early
+# step waits for bootd to open the last input before it leaves it to the activation.
+LAST_FG_FILE=/var/luna/preferences/last_foreground_app_id.json
+BD_LEAVE_TRIES=25
 # This boot's own record, in tmpfs (one `key=value` a line): when the early step began, which Flutter Home processes it found, when the
 # stub was in. The check of a boot (check-boot-direct.py) reads it: LG's Home must never have been running before the stub.
 BD_EARLY="/tmp/.$SHORT_ID-boot-direct-early"
@@ -1684,6 +1689,30 @@ bd_early_boot() {
   LOCK_WAIT=$bd_lw
   bd_early_stub && BD_EARLY_ON=1
   exec 9>&-
+  # Without the lock: ending an input app waits for its sound to close.
+  [ "$BD_EARLY_ON" = 1 ] && bd_early_leave_input
+  return 0
+}
+
+bd_early_leave_input() {
+  # After the stub is in. bootd opens the last input (HDMI 2) at ~13.4 s on a restart and on a power-on by the power key, because the list of
+  # reasons that open Home is read from configd's defaults at 10.3 s, before its database loads (12.1 s): no setting reaches that choice.
+  # The Apple TV behind the input is selected and powered by CEC at ~20 s and is on screen until the activation (~45 s). When SAM's record
+  # of the foreground says the owner was not on an input, the input app is ended now: with the stub holding Home, SAM's own launch of Home
+  # follows, and the CEC select goes to the TV instead (measured 2026-12-05: ended at 17.3 s, Home at 20.5 s, no select or power-on of the
+  # Apple TV). An input in front before, or no record, leaves bootd's choice alone. A launch that never comes costs BD_LEAVE_TRIES tries.
+  bl_prev=$(sed -n 's/.*"appId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$LAST_FG_FILE" 2>/dev/null | head -n1)
+  [ -n "$bl_prev" ] || return 0
+  case " $INPUT_APP_IDS " in *" $bl_prev "*) return 0 ;; esac
+  bl_i=0
+  while [ "$bl_i" -lt "$BD_LEAVE_TRIES" ]; do
+    if [ -n "$(input_apps_running)" ]; then
+      close_input_apps "boot-direct early ($bl_prev was in front)"
+      return 0
+    fi
+    sleep 0.2
+    bl_i=$((bl_i+1))
+  done
   return 0
 }
 

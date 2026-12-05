@@ -186,7 +186,7 @@ class BootDirectShell(unittest.TestCase):
 
     def script(self, body, real_stub=False):
         names = ["bd_enabled", "bd_api", "bd_strikes", "bd_strike", "bd_finish", "bd_fail", "bd_abort", "bd_rec", "bd_now", "bd_worker_alive",
-                 "bd_early_in_place", "bd_early_stub", "bd_early_undo", "bd_early_gone", "bd_early_boot", "bd_manual_stub", "bd_home_up", "bd_json", "verb_boot_direct",
+                 "bd_early_in_place", "bd_early_stub", "bd_early_undo", "bd_early_gone", "bd_early_boot", "bd_early_leave_input", "bd_manual_stub", "bd_home_up", "bd_json", "verb_boot_direct",
                  "bd_wait_active", "bd_wake_home", "foreground_app_id",
                  "escape_lapse", "home_running", "home_in_front", "sam_home_type", "json_escape", "emit_error", "hs_stub_in_front", "hs_open_home",
                  "hs_stage_dir", "hs_kind_setting", "hs_kind_wanted", "hs_kind_set", "hs_kind_json", "verb_stub_kind"]
@@ -204,6 +204,8 @@ comp_enabled() { [ "${ENABLED:-yes}" = yes ]; }
 panel_is_active() { [ "${PANEL:-active}" = active ]; }
 wait_wam_restart() { echo wait_wam >> "$FAKE/calls"; return 1; }
 bd_watch_start() { echo watch >> "$FAKE/calls"; }
+input_apps_running() { cat "$FAKE/input-running" 2>/dev/null; }
+close_input_apps() { echo "close_input_apps $1" >> "$FAKE/calls"; rm -f "$FAKE/input-running"; }
 '''
         if not real_stub:
             fakes += '''
@@ -229,7 +231,7 @@ STUB_NATIVE_COMM=lumatv-homestub; HS_KIND="$STATE/homestub-kind"
 export HOME_APP_DIR STUB_STAGE STUB_NATIVE_STAGE
 '''
         shared = constants("HOME_PKILL_PATTERN", "HOME_LAUNCH_URI", "HOME_LAUNCH_PARAMS", "HOME_APP_ID", "BD_FLAG", "BD_PENDING", "BD_STRIKES",
-                           "BD_MAX_STRIKES", "BD_HOME_TRIES", "BD_WATCH_SECS", "BD_WATCH_MAX", "BD_WAKE_SECS", "BD_WAKE_GRACE") + '\nBD_EARLY="$FAKE/early"\nBD_WORKER_MARK="$FAKE/worker"\nESCAPE_BOOT="$FAKE/escape-boot"'
+                           "BD_MAX_STRIKES", "BD_HOME_TRIES", "BD_WATCH_SECS", "BD_WATCH_MAX", "BD_WAKE_SECS", "BD_WAKE_GRACE", "BD_LEAVE_TRIES", "INPUT_APP_IDS") + '\nBD_EARLY="$FAKE/early"\nBD_WORKER_MARK="$FAKE/worker"\nESCAPE_BOOT="$FAKE/escape-boot"\nLAST_FG_FILE="$FAKE/last-fg"'
         functions = "\n".join(function(n) for n in names)
         if real_stub:
             functions = functions.replace('mount 2>/dev/null | grep -qF -- " on $1 type "', 'grep -qF -- " on $1 type " "$FAKE/mounts"')
@@ -390,6 +392,41 @@ export HOME_APP_DIR STUB_STAGE STUB_NATIVE_STAGE
         self.assertEqual(self.called(), [])
         self.assertFalse(self.has("boot-direct.pending"))
         self.assertIn("no stub for this boot", self.logged())
+
+    def leave(self, was_in_front, input_up=True, **env):
+        """The early step with SAM's record of the foreground before the restart, and bootd's input app up or not."""
+        self.flag()
+        if was_in_front is not None:
+            self.put("last-fg", '{"appId":"%s"}\n' % was_in_front)
+        if input_up:
+            self.put("input-running", "com.webos.app.hdmi2")
+        return self.boot(**env)
+
+    def test_the_input_bootd_opens_is_ended_once_the_stub_is_in_when_the_owner_was_not_on_an_input(self):
+        self.assertEqual(self.leave("com.webos.app.home").stdout.split()[-2:], ["on=1", "lockwait=1"])
+        self.assertEqual(self.called(), ["homestub_up", "watch", "close_input_apps boot-direct early (com.webos.app.home was in front)"])
+
+    def test_an_input_in_front_before_the_restart_stays_as_bootd_opened_it(self):
+        for app in ("com.webos.app.hdmi2", "com.webos.app.livetv"):
+            with self.subTest(app=app):
+                self.leave(app)
+                self.assertNotIn("close_input_apps", " ".join(self.called()))
+                self.calls.unlink(missing_ok=True)
+                (self.state / "boot-direct.pending").unlink(missing_ok=True)
+                (self.tmp / "mounted").unlink(missing_ok=True)
+
+    def test_no_record_of_the_foreground_leaves_the_input_alone(self):
+        self.leave(None)
+        self.assertEqual(self.called(), ["homestub_up", "watch"])
+
+    def test_a_boot_without_the_stub_never_ends_the_input_because_lgs_home_would_take_its_place(self):
+        self.leave("com.webos.app.home", HS_UP="no")
+        self.assertEqual(self.called(), ["homestub_up"])
+
+    def test_a_launch_that_does_not_come_ends_nothing_and_the_wait_is_bounded(self):
+        result = self.leave("com.webos.app.home", input_up=False)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(self.called(), ["homestub_up", "watch"])
 
     def test_the_early_step_reports_no_stub_when_the_stub_step_refuses(self):
         self.flag()

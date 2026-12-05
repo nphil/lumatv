@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+After a restart the TV no longer opens the last HDMI input and wakes the device behind it while LumaTV loads: Home is the first thing on screen, unless an input was what was on screen before the restart.
+
 Home is edited in place: holding OK on a widget starts editing (the widgets wiggle and a toast says so), with no bar over Home. OK on a widget, the dock or the status bar opens its own menu with Move, Resize, Remove and its options; arrows resize on the side pressed and the pointer drags corners; neighbours are pushed aside and glide; every change is kept at once, "Undo changes" puts Home back, and Back or three idle minutes leave. A "+" in the first free space adds widgets or a new dashboard; dashboards are switched, renamed and removed from the profile button.
 
 Settings has nine sections grouped by what a person wants to do (Picture, Sound, Inputs & channels, Network & devices, Remote & pointer, Home & look, People & access, Plugins, System), with plainer names, a rail that never scrolls, and no hand-offs to LG's Settings app. LumaTV runs its own channel scan, single-channel tuning with a live signal meter and a Channel Manager. Locks for apps and inputs use the owner's profile PIN on every LumaTV launch path. Panel protections are shown as their real state. AirPlay shows its state, with one row opening LG's AirPlay & HomeKit screen. Home's cards fade away while Settings is open, leaving the wallpaper behind its glass.
