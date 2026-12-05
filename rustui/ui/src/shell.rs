@@ -223,6 +223,14 @@ impl Kinds {
     }
 }
 
+/// The snooze sheet that is up: the kind of alert it snoozes, the source and name it offers for "this one", and the label of the whole kind.
+struct Snoozing {
+    kind: &'static str,
+    source: String,
+    name: String,
+    all: &'static str,
+}
+
 pub struct Shell {
     pub kit: Kit,
     /// The focus engine every screen of the process shares: the registry of focusables (a modal kind opens a scope of its own) and the
@@ -275,8 +283,9 @@ pub struct Shell {
     panels: Panels,
     /// The press of OK or Back that is being routed was taken by a card (the pop-up's or the overlay queue's): the screens under do not see it.
     cards_took: bool,
-    /// The camera (id, name) whose pop-up opened the snooze sheet that is up: its pick snoozes that camera or them all.
-    snoozing: Option<(String, String)>,
+    /// What opened the snooze sheet that is up: a camera's pop-up (its pick snoozes that camera or them all) or a Ready to watch card (that
+    /// requester, or all of them).
+    snoozing: Option<Snoozing>,
     /// Which buttons of the pointer the screens may hear ([`Guard`]).
     pointer_guard: Guard,
     /// A pointer press that woke the saver retains its release.
@@ -928,12 +937,14 @@ impl Shell {
             // the snooze sheet a held OK on the camera pop-up opened: the snooze is asked for, the card it was for ends, and a toast says so
             if topic == "menu.picked"
                 && data.get("id").and_then(Value::as_str) == Some(crate::dnd::SNOOZE_FORM)
-                && let Some((camera, name)) = self.snoozing.take()
+                && let Some(Snoozing { kind, source, name, all }) = self.snoozing.take()
             {
-                let (source, label, time) = crate::dnd::snooze_picked(&camera, &name, data.get("values").unwrap_or(&Value::Null));
-                self.carry(Effect::Post { path: "/v1/dnd/snooze".into(), body: crate::dnd::snooze_body(crate::dnd::CAMERA, source.as_deref(), &label, time) }, now, acts);
-                for e in self.sys.popup_snoozed(&self.kinds, source.as_deref()) {
-                    self.carry(e, now, acts);
+                let (source, label, time) = crate::dnd::snooze_picked(&source, &name, all, data.get("values").unwrap_or(&Value::Null));
+                self.carry(Effect::Post { path: "/v1/dnd/snooze".into(), body: crate::dnd::snooze_body(kind, source.as_deref(), &label, time) }, now, acts);
+                if kind == crate::dnd::CAMERA {
+                    for e in self.sys.popup_snoozed(&self.kinds, source.as_deref()) {
+                        self.carry(e, now, acts);
+                    }
                 }
                 let toast = json!({"sourceId": "com.webos.app.home", "message": crate::dnd::snoozed_words(&label, time), "noaction": true, "persistent": false});
                 self.carry(Effect::Luna { tag: crate::system::layer::TOAST_TAG, uri: "luna://com.webos.notification/createToast".into(), payload: toast, subscribe: false }, now, acts);
@@ -1799,7 +1810,21 @@ impl Shell {
                     for e in out {
                         self.carry(e, now, acts);
                     }
-                    self.snoozing = Some((camera, name));
+                    self.snoozing = Some(Snoozing { kind: crate::dnd::CAMERA, source: camera, name, all: crate::dnd::ALL_CAMERAS });
+                }
+                // OK on a Ready to watch card opens the app on the title
+                crate::system::layer::Intent::Launch { app, params } => {
+                    let payload = json!({"id": app, "params": params});
+                    self.carry(Effect::Luna { tag: crate::system::layer::LAUNCH_TAG, uri: "luna://com.webos.applicationManager/launch".into(), payload, subscribe: false }, now, acts);
+                }
+                // OK held on a Ready to watch card: the same sheet as the camera's, for who asked
+                crate::system::layer::Intent::SnoozeReady { who } => {
+                    let mut out = Vec::new();
+                    self.panels.open_menu(crate::panels::menu::Spec::from_json(&crate::dnd::snooze_sheet_ready(&who)), &self.kinds, now, &mut out);
+                    for e in out {
+                        self.carry(e, now, acts);
+                    }
+                    self.snoozing = Some(Snoozing { kind: crate::system::ready::KIND, source: who.clone(), name: who, all: crate::dnd::ALL_READY });
                 }
                 crate::system::layer::Intent::OpenDrawer => {
                     let mut out = Vec::new();

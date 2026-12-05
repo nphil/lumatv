@@ -8,6 +8,7 @@ The helper owns the state and the gate (`helper/app/src/dnd.rs`). Every alert ha
 
 - A held camera pop-up is never published; its event goes to the missed list.
 - A held plugin note is published with `held: true`: it is in the notification list and nothing announces it.
+- A held Ready to watch notice (kind `plugin:ready`, source the requester) is recorded as missed with an `open` (`{label, app, params}`); the drawer row has that button, which launches the app. It is held only when every requester's source is snoozed, or Do Not Disturb or a snooze of the whole kind is on.
 - The shell holds outside senders' toasts from LG's feed itself (`rustui/ui/src/system/toast.rs`) and records them with `POST /v1/dnd/missed`. Outside means any `sourceId` but LG's system (`com.webos.*`, `com.lge.*`) and LumaTV's; Home Assistant's `notify` arrives through `com.webos.service.secondscreen.gateway` and is held.
 
 The missed list keeps the newest 20 and is emptied when Do Not Disturb is turned on again. The notification drawer shows it as its own group, "Do Not Disturb"; clearing the last of it sends `DELETE /v1/dnd/missed`.
@@ -26,7 +27,7 @@ Do Not Disturb lasts until turned off, 1 hour, 2 hours, or until tomorrow mornin
 
 | Request | Answer |
 |---|---|
-| `GET /v1/dnd` | the `dnd` topic: `{on, until, letDoorbell, snoozes: [{id, kind, source?, label, until}], missed: [{kind, source, title, body, at, by}]}` |
+| `GET /v1/dnd` | the `dnd` topic: `{on, until, letDoorbell, snoozes: [{id, kind, source?, label, until}], missed: [{kind, source, title, body, at, by, open?}]}` |
 | `POST /v1/dnd/on` | `{until?: ms or "morning", minutes?}`; neither: until turned off |
 | `POST /v1/dnd/off` | turns it off |
 | `POST /v1/dnd/snooze` | `{kind, source?, label?, until? or minutes?}`; without `source` the whole kind; replaces a snooze of the same scope |

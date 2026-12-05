@@ -21,7 +21,7 @@
 //! | `DELETE /v1/dnd/missed` | forgets what was missed |
 //!
 //! The topic `dnd`: `{on, until, letDoorbell, snoozes: [{id, kind, source?, label, until}], missed: [{kind, source, title, body, at, by}]}`;
-//! `until` is null while it lasts until it is turned off, `by` is `dnd` or `snooze`.
+//! `until` is null while it lasts until it is turned off, `by` is `dnd` or `snooze`; a Ready to watch one also has `open`: `{label, app, params}`.
 
 use crate::API_VERSION;
 use crate::ctx::Ctx;
@@ -49,6 +49,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
 pub const TOPIC: &str = "dnd";
 /// The kind of a camera's alert; a plugin's is `plugin:<id>`.
 pub const CAMERA: &str = "camera";
+/// The kind of a Ready to watch alert.
+pub const READY: &str = "plugin:ready";
 const FILE: &str = "dnd.json";
 /// What was held is kept, newest first, up to this many.
 const MAX_MISSED: usize = 20;
@@ -84,6 +86,9 @@ pub struct Missed {
     pub at: u64,
     /// `dnd` or `snooze`.
     pub by: String,
+    /// What the drawer's row opens: `{label, app, params}` (Ready to watch: the title in Marquee).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -251,7 +256,7 @@ impl Dnd {
         let gate = st.gate(alert);
         if let (Gate::Dnd | Gate::Snoozed, Some((title, body))) = (gate, missed) {
             let by = if gate == Gate::Dnd { "dnd" } else { "snooze" };
-            st.miss(Missed { kind: alert.kind.into(), source: alert.source.into(), title, body, at: now, by: by.into() });
+            st.miss(Missed { kind: alert.kind.into(), source: alert.source.into(), title, body, at: now, by: by.into(), open: None });
         } else if !expired {
             return gate;
         }
@@ -337,7 +342,7 @@ impl Dnd {
                 if kind.is_empty() || title.is_empty() {
                     return bad("send {kind, source?, title, body?}");
                 }
-                st.miss(Missed { kind, source: text(body.get("source")), title, body: text(body.get("body")), at: now, by: "dnd".into() });
+                st.miss(Missed { kind, source: text(body.get("source")), title, body: text(body.get("body")), at: now, by: "dnd".into(), open: None });
             }
             ("DELETE", ["missed"]) => st.missed.clear(),
             _ => return error_response(404, "not_found", "no such Do Not Disturb request"),
@@ -392,6 +397,29 @@ pub fn admit_camera(hub: &Hub, camera: &str, doorbell: bool, label: &str, name: 
     let mut chars = label.chars();
     let what: String = chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
     DND.admit_at(hub, Alert { kind: CAMERA, source: camera, doorbell }, Some((format!("{what} at {name}"), String::new())), now_ms())
+}
+
+/// The gate for a Ready to watch alert: held only when every requester's own alerts are snoozed (or Do Not Disturb or a snooze of the
+/// whole kind is on), so one person's snooze never hides what another asked for. A held one is recorded in `missed` with what opens it.
+/// Returns whether it may be shown.
+pub fn admit_ready(hub: &Hub, by: &[String], title: &str, body: &str, open: Value) -> bool {
+    admit_ready_at(&DND, hub, by, title, body, open, now_ms())
+}
+
+fn admit_ready_at(dnd: &Dnd, hub: &Hub, by: &[String], title: &str, body: &str, open: Value, now: u64) -> bool {
+    let mut st = dnd.state.lock();
+    let expired = st.expire(now);
+    let sources: Vec<&str> = if by.is_empty() { vec![""] } else { by.iter().map(String::as_str).collect() };
+    let gates: Vec<Gate> = sources.iter().map(|s| st.gate(Alert { kind: READY, source: s, doorbell: false })).collect();
+    let held = gates.iter().all(|g| *g != Gate::Pass);
+    if held {
+        let why = if gates.contains(&Gate::Dnd) { "dnd" } else { "snooze" };
+        st.miss(Missed { kind: READY.into(), source: sources[0].into(), title: title.into(), body: body.into(), at: now, by: why.into(), open: Some(open) });
+    }
+    if held || expired {
+        dnd.commit(hub, &st);
+    }
+    !held
 }
 
 /// The gate for a plugin's note (`event` is the note as the notification topic has it): whether it is held.
@@ -544,5 +572,27 @@ mod tests {
         assert_eq!(call(&d, &hub, "POST", &["missed"], r#"{"kind": "toast"}"#, NOW).0, 400);
         let (_, cleared) = call(&d, &hub, "DELETE", &["missed"], "", NOW);
         assert_eq!(cleared["missed"], json!([]));
+    }
+
+    #[test]
+    fn a_ready_alert_is_held_only_when_every_requester_is_snoozed_and_keeps_what_opens_it() {
+        let (d, hub) = (Dnd::default(), Hub::new(1));
+        let open = json!({"label": "Open in Marquee", "app": "com.beb.plxnative", "params": {"open": {"tmdb": 7}}});
+        let ready = |by: &[&str], now| {
+            let by: Vec<String> = by.iter().map(|s| s.to_string()).collect();
+            admit_ready_at(&d, &hub, &by, "Dune", "Requested by Sam", open.clone(), now)
+        };
+        call(&d, &hub, "POST", &["snooze"], r#"{"kind": "plugin:ready", "source": "sam", "minutes": 60}"#, NOW);
+        assert!(!ready(&["sam"], NOW), "Sam's own request is held");
+        assert!(ready(&["sam", "alex"], NOW), "Alex asked too: everyone sees every request");
+        assert!(ready(&["alex"], NOW));
+        let (_, s) = call(&d, &hub, "GET", &[], "", NOW);
+        assert_eq!(s["missed"].as_array().map(Vec::len), Some(1));
+        assert_eq!((s["missed"][0]["by"].as_str(), s["missed"][0]["open"]["app"].as_str()), (Some("snooze"), Some("com.beb.plxnative")));
+        // Do Not Disturb holds every requester's; the snooze ending lets the next one through
+        call(&d, &hub, "POST", &["on"], "", NOW);
+        assert!(!ready(&["alex"], NOW));
+        call(&d, &hub, "POST", &["off"], "", NOW);
+        assert!(ready(&["sam"], NOW + 61 * MIN), "the snooze has run out");
     }
 }

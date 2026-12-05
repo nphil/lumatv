@@ -420,6 +420,8 @@ impl Service {
             "beszel",
             crate::beszel::spawn(&ctx, plugins.shared().clone())?,
         ));
+        // Ready to watch: the server is asked nothing until the owner switches it on.
+        threads.push(("ready", crate::ready::spawn(&ctx, plugins.shared().clone())?));
         // The Home Assistant gateway: port 3001 stays LG's until the owner switches it on.
         threads.push((
             "ssgw",

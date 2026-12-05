@@ -454,7 +454,7 @@ mod tests {
         assert_eq!((row.label.as_str(), row.tab, row.index), ("Turn off when nothing is pressed", 0, Some(0)));
         assert!(row.help.contains("LG calls this \u{201c}No Operation Auto Off\u{201d}"));
         assert_eq!(by_id(&r, "option.quickStartMode").label, "Fast start");
-        for gone in ["lg", "safety", "support", "about", "language", "beszel", "ssgw", "gaming"] {
+        for gone in ["lg", "safety", "support", "about", "language", "beszel", "ready", "ssgw", "gaming"] {
             assert!(r.iter().all(|x| x.id != gone), "{gone} is not a row of System");
         }
         assert!(by_id(&r, "poweron").tab == 0 && by_id(&r, "prewarm").tab == 0 && by_id(&r, "clock").tab == 2);

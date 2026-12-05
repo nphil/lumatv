@@ -29,6 +29,7 @@ pub mod plugins;
 pub mod popup;
 pub mod popup_live;
 pub mod popup_surface;
+pub mod ready;
 pub mod saver;
 pub mod toast;
 pub mod toast_surface;

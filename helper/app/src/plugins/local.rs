@@ -38,6 +38,7 @@ pub const FIRST_PARTY_IDS: &[&str] = &[
     "denon-receiver",
     "phone-remote",
     "beszel",
+    "ready",
     "ssgw",
     "gaming",
     "multi-link",

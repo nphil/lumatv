@@ -58,7 +58,7 @@ fn weather_news_and_the_clock_are_plugins_of_the_helper_and_follow_the_feeds() {
     rig.start(test_config(json!({})), script.clone());
 
     // Listed apart from the plugins the owner switched on, all connected through the broker's sessions; the Guide data plugin, Home
-    // Assistant, the Live TV Tuner, the Bluetooth proxy, the cameras, the TV sensors, the Denon receiver and Beszel, which ask first,
+    // Assistant, the Live TV Tuner, the Bluetooth proxy, the cameras, the TV sensors, the Denon receiver, Beszel and Ready to watch, which ask first,
     // listed off.
     assert!(
         wait_until(WAIT, || {
@@ -78,6 +78,7 @@ fn weather_news_and_the_clock_are_plugins_of_the_helper_and_follow_the_feeds() {
                 ("multi-link".to_owned(), "off".to_owned()),
                 ("news".to_owned(), "connected".to_owned()),
                 ("phone-remote".to_owned(), "off".to_owned()),
+                ("ready".to_owned(), "off".to_owned()),
                 ("scrypted-cameras".to_owned(), "off".to_owned()),
                 ("ssgw".to_owned(), "off".to_owned()),
                 ("tv-sensors".to_owned(), "off".to_owned()),

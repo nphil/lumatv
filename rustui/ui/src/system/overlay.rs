@@ -10,15 +10,22 @@
 
 use super::cards::{self, Config, Ctx, Entry, Offer, Queue};
 use super::plugins::{Card, Note};
+use super::ready;
 use crate::kit::screen::Effect;
+use crate::panels::hold::{Hold, Released};
+use crate::panels::layer::HOLD_MS;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// What the cards ask of the shell besides effects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Intent {
     /// OK on a card with no action of its own: the notification drawer.
     OpenDrawer,
+    /// OK on a Ready to watch card: the app, with what it opens.
+    Launch { app: String, params: Value },
+    /// OK held on a Ready to watch card: the snooze sheet, for this requester (empty when nobody is named).
+    SnoozeReady { who: String },
 }
 
 pub struct Overlay {
@@ -33,13 +40,23 @@ pub struct Overlay {
     intents: Vec<Intent>,
     /// Something changed that the next refresh must look at.
     dirty: bool,
+    /// The Ready to watch titles already seen, with the revision: a title is news once, and again when its revision moves.
+    ready_seen: HashMap<String, u64>,
+    /// Full-screen video is playing, and whether the chip is on over it.
+    video: bool,
+    ready_chip: bool,
+    /// The snooze sheet can be opened here.
+    can_snooze: bool,
+    /// OK is down on the card with this key: a tap opens, a hold snoozes.
+    ok: Hold,
+    pressed: Option<String>,
 }
 
 impl Overlay {
     pub fn new(theme_overlays: &Value) -> Self {
         let mut cfg = Config::from_theme(theme_overlays);
         cfg.enabled = true;
-        Self { cfg, queue: Queue::new(), shown: Vec::new(), armed: false, wake_at: 0, dnd: false, camera_up: false, drawer_ready: false, intents: Vec::new(), dirty: false }
+        Self { cfg, queue: Queue::new(), shown: Vec::new(), armed: false, wake_at: 0, dnd: false, camera_up: false, drawer_ready: false, intents: Vec::new(), dirty: false, ready_seen: HashMap::new(), video: false, ready_chip: false, can_snooze: false, ok: Hold::default(), pressed: None }
     }
 
     pub fn config(&self) -> &Config {
@@ -77,6 +94,24 @@ impl Overlay {
         }
     }
 
+    /// Full-screen video is playing.
+    pub fn set_video(&mut self, on: bool) {
+        if self.video != on {
+            self.video = on;
+            self.dirty = true;
+        }
+    }
+
+    /// The snooze sheet can be opened (the menu is a kind of this process).
+    pub fn set_can_snooze(&mut self, on: bool) {
+        self.can_snooze = on;
+    }
+
+    /// Whether the top card is the chip over video: it takes no keys.
+    pub fn chip_up(&self) -> bool {
+        self.video && self.shown.first().is_some_and(|e| e.ready.is_some())
+    }
+
     pub fn drawer_ready(&self) -> bool {
         self.drawer_ready
     }
@@ -97,6 +132,43 @@ impl Overlay {
     fn take(&mut self, e: Entry, now: u64) {
         self.queue.offer(e, &self.cfg, now);
         self.dirty = true;
+    }
+
+    /// The helper's topic `ready` changed: a title that is new, and was published a moment ago, is a card; several that come together are one.
+    pub fn ready(&mut self, data: &Value, now: u64) {
+        let (chip, titles) = ready::parse(data);
+        if chip != self.ready_chip {
+            self.ready_chip = chip;
+            self.dirty = true;
+        }
+        let present: HashSet<&str> = titles.iter().map(|t| t.id.as_str()).collect();
+        self.ready_seen.retain(|id, _| present.contains(id.as_str()));
+        let mut fresh = Vec::new();
+        for t in titles {
+            if self.ready_seen.get(&t.id).is_some_and(|rev| *rev >= t.rev) {
+                continue;
+            }
+            self.ready_seen.insert(t.id.clone(), t.rev);
+            if t.fresh(now) {
+                fresh.push(t);
+            }
+        }
+        if fresh.is_empty() {
+            return;
+        }
+        if let Some(e) = self.queue.ready_batch(now) {
+            let card = e.ready.as_mut().expect("a ready entry");
+            for t in fresh {
+                match card.titles.iter_mut().find(|o| o.id == t.id) {
+                    Some(o) => *o = t,
+                    None => card.titles.push(t),
+                }
+            }
+            e.title = card.featured().title.clone();
+            self.dirty = true;
+        } else if let Some(e) = cards::from_ready(fresh, &self.cfg, now) {
+            self.take(e, now);
+        }
     }
 
     /// The hub's notifications changed: a record the plugin ended (or that expired) takes its card with it.
@@ -141,7 +213,7 @@ impl Overlay {
     /// anchored), `height_of` a card's height as it is drawn.
     pub fn refresh(&mut self, room: (f64, f64), height_of: &mut dyn FnMut(&Entry) -> f64, now: u64) {
         self.dirty = false;
-        let mut ctx = Ctx { dnd: self.dnd, camera: self.camera_up, top: room.0, limit: room.1, height_of };
+        let mut ctx = Ctx { dnd: self.dnd, camera: self.camera_up, video: self.video, chip: self.ready_chip, top: room.0, limit: room.1, height_of };
         let sel = self.queue.select(&mut ctx, &self.cfg, now);
         self.shown = sel.visible.iter().filter_map(|k| self.queue.find(k).cloned()).collect();
         self.armed = self.queue.armed(&sel.visible, &self.cfg, now);
@@ -159,7 +231,7 @@ impl Overlay {
     }
 
     pub fn armed(&self) -> bool {
-        self.armed && !self.shown.is_empty()
+        self.armed && !self.shown.is_empty() && !self.chip_up()
     }
 
     /// The keys the cards take by name while an app has the focus.
@@ -182,6 +254,16 @@ impl Overlay {
                 self.dismiss(&top, now);
                 true
             }
+            // where a hold snoozes, OK is decided on its release
+            "ok" if top.ready.as_ref().is_some_and(|r| !r.test()) && self.can_snooze => {
+                self.ok.press(now, HOLD_MS);
+                self.pressed = Some(top.key.clone());
+                true
+            }
+            "ok" if top.ready.is_some() => {
+                self.open_ready(&top, now);
+                true
+            }
             "ok" => {
                 let ok = cards::ok_of(&top, self.drawer_ready);
                 self.dismiss(&top, now);
@@ -202,13 +284,43 @@ impl Overlay {
         }
     }
 
+    /// The release of OK: a tap on a Ready to watch card opens its title, after a hold it is nothing more.
+    pub fn key_up(&mut self, name: &str, now: u64) {
+        if name != "ok" || self.ok.release() != Released::Tap {
+            return;
+        }
+        if let Some(e) = self.pressed.take().and_then(|k| self.shown.iter().find(|e| e.key == k).cloned()) {
+            self.open_ready(&e, now);
+        }
+    }
+
+    /// The timers: the hold of OK that asks for the snooze sheet.
+    pub fn tick(&mut self, now: u64) {
+        if !self.ok.tick(now) {
+            return;
+        }
+        if let Some(e) = self.pressed.take().and_then(|k| self.shown.iter().find(|e| e.key == k).cloned()) {
+            let who = e.ready.as_ref().and_then(|r| r.featured().who()).unwrap_or("").to_string();
+            self.intents.push(Intent::SnoozeReady { who });
+            self.dismiss(&e, now);
+        }
+    }
+
+    /// OK on a Ready to watch card: Marquee opens on the title (the Settings page's test opens nothing), and the card is done.
+    fn open_ready(&mut self, e: &Entry, now: u64) {
+        if let Some(r) = e.ready.as_ref().filter(|r| !r.test()) {
+            self.intents.push(Intent::Launch { app: ready::MARQUEE.into(), params: r.featured().open() });
+        }
+        self.dismiss(e, now);
+    }
+
     fn dismiss(&mut self, e: &Entry, now: u64) {
         self.queue.dismiss(&e.key, now);
         self.dirty = true;
     }
 
     pub fn due_at(&self) -> Option<u64> {
-        if self.dirty { Some(0) } else { (self.wake_at > 0).then_some(self.wake_at) }
+        if self.dirty { Some(0) } else { [(self.wake_at > 0).then_some(self.wake_at), self.ok.due_at()].into_iter().flatten().min() }
     }
 
     pub fn state(&self) -> Value {
@@ -385,5 +497,91 @@ mod tests {
         }, T0 + 3_000);
         assert_eq!(o.shown().len(), 1, "one slot beside the window");
         assert!(!seen.is_empty(), "the heights were asked for");
+    }
+
+    fn ready_topic(items: Value) -> Value {
+        json!({"chip": true, "items": items})
+    }
+
+    fn title(id: &str, rev: u64, by: &[&str], pub_at: u64) -> Value {
+        json!({"id": id, "rev": rev, "kind": "movie", "title": id, "ratingKey": "42", "tmdb": 7, "by": by, "pubAt": pub_at})
+    }
+
+    #[test]
+    fn a_ready_title_is_news_once_and_not_when_it_was_published_before_this_screen_came() {
+        let mut o = Overlay::new(&json!({}));
+        o.ready(&ready_topic(json!([title("old", 1, &["Sam"], T0 - 120_000)])), T0);
+        refresh(&mut o, T0);
+        assert!(o.shown().is_empty(), "published two minutes ago");
+        o.ready(&ready_topic(json!([title("new", 1, &["Sam"], T0)])), T0);
+        refresh(&mut o, T0);
+        assert_eq!(o.shown().len(), 1);
+        let mut fx = Vec::new();
+        refresh(&mut o, T0 + 700);
+        assert!(o.key("back", T0 + 800, &mut fx));
+        refresh(&mut o, T0 + 800);
+        o.ready(&ready_topic(json!([title("new", 1, &["Sam"], T0)])), T0 + 900);
+        refresh(&mut o, T0 + 900);
+        assert!(o.shown().is_empty(), "the same revision is not news again");
+        o.ready(&ready_topic(json!([title("new", 2, &["Sam"], T0 + 1000)])), T0 + 1000);
+        refresh(&mut o, T0 + 1000);
+        assert_eq!(o.shown().len(), 1, "a title whose revision moved is");
+    }
+
+    #[test]
+    fn titles_that_arrive_together_share_a_card_and_later_ones_are_cards_of_their_own() {
+        let mut o = Overlay::new(&json!({}));
+        o.ready(&ready_topic(json!([title("a", 1, &["Sam"], T0)])), T0);
+        refresh(&mut o, T0);
+        o.ready(&ready_topic(json!([title("a", 1, &["Sam"], T0), title("b", 1, &["Isabel"], T0 + 1000)])), T0 + 1000);
+        refresh(&mut o, T0 + 1000);
+        assert_eq!(o.shown().len(), 1);
+        assert_eq!(o.shown()[0].ready.as_ref().unwrap().titles.len(), 2);
+        o.ready(&ready_topic(json!([title("c", 1, &["Sam"], T0 + 9000)])), T0 + 9000);
+        refresh(&mut o, T0 + 9000);
+        assert_eq!(o.shown().len(), 2, "after the first has stood a while a new one is its own card");
+    }
+
+    #[test]
+    fn ok_on_a_ready_card_opens_marquee_on_the_title_and_held_asks_to_snooze_that_requester() {
+        let mut o = Overlay::new(&json!({}));
+        o.set_can_snooze(true);
+        o.ready(&ready_topic(json!([title("a", 1, &["Sam"], T0)])), T0);
+        refresh(&mut o, T0);
+        refresh(&mut o, T0 + 700);
+        let mut fx = Vec::new();
+        assert!(o.key("ok", T0 + 800, &mut fx));
+        o.key_up("ok", T0 + 900);
+        refresh(&mut o, T0 + 900);
+        assert!(o.shown().is_empty(), "a tap opens the title and ends the card");
+        let launch = o.take_intents();
+        assert!(matches!(&launch[..], [Intent::Launch { app, params }] if app == "com.beb.plxnative" && params["open"]["plex"]["ratingKey"] == "42"), "{launch:?}");
+        o.ready(&ready_topic(json!([title("b", 1, &["Isabel"], T0 + 5000)])), T0 + 5000);
+        refresh(&mut o, T0 + 5000);
+        refresh(&mut o, T0 + 5700);
+        assert!(o.key("ok", T0 + 5800, &mut fx));
+        assert!(o.due_at().is_some_and(|d| d <= T0 + 5800 + HOLD_MS), "it looks again when the hold is up");
+        o.tick(T0 + 5800 + HOLD_MS);
+        o.key_up("ok", T0 + 5800 + HOLD_MS + 50);
+        assert_eq!(o.take_intents(), vec![Intent::SnoozeReady { who: "Isabel".into() }], "a hold is not also a tap");
+    }
+
+    #[test]
+    fn over_video_the_chip_takes_no_keys_and_without_the_chip_the_notice_waits_for_the_video_to_end() {
+        let mut o = Overlay::new(&json!({}));
+        o.set_video(true);
+        o.ready(&ready_topic(json!([title("a", 1, &["Sam"], T0)])), T0);
+        refresh(&mut o, T0);
+        refresh(&mut o, T0 + 700);
+        assert_eq!(o.shown().len(), 1);
+        assert!(!o.armed() && o.takes().is_empty(), "the chip is not asked anything");
+        let mut quiet = Overlay::new(&json!({}));
+        quiet.set_video(true);
+        quiet.ready(&json!({"chip": false, "items": [title("a", 1, &["Sam"], T0)]}), T0);
+        refresh(&mut quiet, T0);
+        assert!(quiet.shown().is_empty(), "the chip is off: it waits");
+        quiet.set_video(false);
+        refresh(&mut quiet, T0 + 1000);
+        assert_eq!(quiet.shown().len(), 1, "and comes when the video ends");
     }
 }

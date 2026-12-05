@@ -8,8 +8,11 @@
 //! again quicker; one whose words change is made again in place, one that moves up to the first place glides there.
 
 use super::cards::{self, Entry, Score};
+use super::ready::{self, Card};
 use super::parts::{Sheet, hint_into, hint_width, tile};
+use crate::kit::button::faded;
 use crate::kit::hint::{Action, Hint, Key};
+use crate::kit::picture::{self, Fit};
 use crate::kit::icon;
 use crate::kit::lint::Lint;
 use crate::kit::pane::{Pane, PaneKind};
@@ -17,11 +20,13 @@ use crate::kit::text::{Text, role_style, width_of};
 use crate::kit::{Kit, wrap};
 use compositor_protocol::Rgba;
 use lumatv_placement::{Frame as PlacementFrame, Rect as PlaceRect, Registry, Size, Sizes, User};
-use lumatv_tokens::TypeRole;
+use lumatv_tokens::{Radius, TypeRole};
 use serde_json::{Value, json};
+use std::path::PathBuf;
 use ui::components::{Align, Style, plate};
 use ui::geometry::Frame;
 use ui::lucent::palette::PaletteRole;
+use ui::scene::ImageLayer;
 use ui::text::Weight;
 
 /// The tile's side: 56 at 100 % text, growing with the type but not as fast (a tile twice as big at 200 % is a billboard).
@@ -36,14 +41,27 @@ enum Item {
     Text { at: Frame, style: Style, text: String },
     Dot { at: (f32, f32) },
     Hint { at: (f32, f32), h: f32, hint: Hint },
+    /// A title's poster: its file, or a plate where there is none.
+    Poster { at: Frame, path: Option<PathBuf> },
+    /// A small pill of words (a score, a rating, how many more): `star` puts the star before the words, `accent` fills it with the accent.
+    Badge { at: Frame, text: String, style: Style, star: bool, accent: bool },
 }
 
 /// What a card is made of at a width: its height and each piece's place.
 struct Plan {
     height: f32,
+    /// Narrower than the column for the chip over video, which sits at the column's right edge.
+    width: f32,
     items: Vec<Item>,
     icon: String,
     tone: String,
+    ready: Option<ReadyLook>,
+}
+
+/// What a Ready to watch card has that another does not: the featured title's backdrop under the words, or that it is the chip.
+struct ReadyLook {
+    backdrop: Option<PathBuf>,
+    chip: bool,
 }
 
 fn icon_name(kit: &mut Kit, e: &Entry) -> String {
@@ -75,7 +93,45 @@ fn meta_of(s: &Score) -> String {
     }
 }
 
-fn plan(kit: &mut Kit, e: &Entry, w: f32, drawer_ready: bool) -> Plan {
+/// Under the words: who said it, and the keys: on one line when they fit, else the keys take a line of their own, and at large text each key
+/// takes one (a key's words are never cut). Lays them from `foot_y` and returns their height.
+fn foot(kit: &mut Kit, items: &mut Vec<Item>, hints: Vec<Hint>, source: &str, w: f32, foot_y: f32) -> f32 {
+    let pad = kit.space(5);
+    let ink2 = kit.ui.look.ink2();
+    let foot_w = w - 2.0 * pad;
+    let caption = role_style(kit, TypeRole::Caption, None, ink2, Align::Left);
+    let hint_h = crate::kit::hint::glyph_side(kit, TypeRole::Caption).max(kit.line(TypeRole::Caption) as u32) as f32;
+    let widths: Vec<f32> = hints.iter().map(|h| hint_width(kit, h, TypeRole::Caption)).collect();
+    let sp = kit.space(5);
+    let keys_w = widths.iter().sum::<f32>() + sp * widths.len().saturating_sub(1) as f32;
+    let has_src = !source.is_empty();
+    let src_w = if has_src { width_of(kit, caption, source).min(foot_w) } else { 0.0 };
+    let one_line = if has_src { src_w + sp + keys_w <= foot_w } else { keys_w <= foot_w };
+    let stacked = keys_w > foot_w;
+    let src_h = kit.line(TypeRole::Caption);
+    let foot_h = (if has_src && !one_line { src_h + kit.space(1) } else { 0.0 })
+        + if stacked { hints.len() as f32 * hint_h + hints.len().saturating_sub(1) as f32 * kit.space(1) } else { hint_h };
+    if has_src {
+        let src = wrap::elide(kit, caption, source, foot_w);
+        items.push(Item::Text { at: Frame::new(pad, foot_y, foot_w, src_h), style: caption, text: src });
+    }
+    let mut y = foot_y + if has_src && !one_line { src_h + kit.space(1) } else { 0.0 };
+    let mut x = if one_line && !stacked { pad + foot_w - keys_w } else { pad };
+    for (hint, hw) in hints.into_iter().zip(widths) {
+        items.push(Item::Hint { at: (x, y), h: hint_h, hint });
+        if stacked {
+            y += hint_h + kit.space(1);
+        } else {
+            x += hw + sp;
+        }
+    }
+    foot_h
+}
+
+fn plan(kit: &mut Kit, e: &Entry, w: f32, drawer_ready: bool, video: bool) -> Plan {
+    if let Some(card) = &e.ready {
+        return if video { chip_plan(kit, card, w) } else { ready_plan(kit, card, w) };
+    }
     let pad = kit.space(5);
     let who_x = pad + lead(kit) + kit.space(4);
     let who_w = w - who_x - pad;
@@ -126,39 +182,233 @@ fn plan(kit: &mut Kit, e: &Entry, w: f32, drawer_ready: bool) -> Plan {
         }
         who_h = title_h + if body.is_empty() { 0.0 } else { kit.space(1) + body.len() as f32 * bh };
     }
-    // under the words: who said it, and the keys: on one line when they fit, else the keys take a line of their own, and at large text each
-    // key takes one (a key's words are never cut)
-    let foot_w = w - 2.0 * pad;
     let foot_y = pad + lead(kit).max(who_h) + kit.space(3);
-    let caption = role_style(kit, TypeRole::Caption, None, ink2, Align::Left);
-    let hints = hints_of(e, drawer_ready);
-    let hint_h = crate::kit::hint::glyph_side(kit, TypeRole::Caption).max(kit.line(TypeRole::Caption) as u32) as f32;
-    let widths: Vec<f32> = hints.iter().map(|h| hint_width(kit, h, TypeRole::Caption)).collect();
-    let sp = kit.space(5);
-    let keys_w = widths.iter().sum::<f32>() + sp * widths.len().saturating_sub(1) as f32;
     let source = if e.score.is_some() { String::new() } else { e.source.clone() };
-    let has_src = !source.is_empty();
-    let src_w = if has_src { width_of(kit, caption, &source).min(foot_w) } else { 0.0 };
-    let one_line = if has_src { src_w + sp + keys_w <= foot_w } else { keys_w <= foot_w };
-    let stacked = keys_w > foot_w;
-    let src_h = kit.line(TypeRole::Caption);
-    let foot_h = (if has_src && !one_line { src_h + kit.space(1) } else { 0.0 })
-        + if stacked { hints.len() as f32 * hint_h + hints.len().saturating_sub(1) as f32 * kit.space(1) } else { hint_h };
-    if has_src {
-        let src = wrap::elide(kit, caption, &source, foot_w);
-        items.push(Item::Text { at: Frame::new(pad, foot_y, foot_w, src_h), style: caption, text: src });
+    let foot_h = foot(kit, &mut items, hints_of(e, drawer_ready), &source, w, foot_y);
+    Plan { height: foot_y + foot_h + pad, width: w, items, icon: icon_name(kit, e), tone: e.tone.clone(), ready: None }
+}
+
+/// The keys of a Ready to watch card: OK opens the title in Marquee and held snoozes (the Settings page's test only dismisses), Back dismisses.
+fn ready_hints(card: &Card) -> Vec<Hint> {
+    if card.test() {
+        return vec![Hint::key(Key::Ok, Action::Close)];
     }
-    let mut y = foot_y + if has_src && !one_line { src_h + kit.space(1) } else { 0.0 };
-    let mut x = if one_line && !stacked { pad + foot_w - keys_w } else { pad };
-    for (hint, hw) in hints.into_iter().zip(widths) {
-        items.push(Item::Hint { at: (x, y), h: hint_h, hint });
-        if stacked {
-            y += hint_h + kit.space(1);
-        } else {
-            x += hw + sp;
+    vec![Hint::labelled(Key::Ok, "Open in Marquee"), Hint { keys: vec![(Key::Ok, true)], action: None, label: Some("Snooze".into()) }, Hint::key(Key::Back, Action::Close)]
+}
+
+/// How much of the backdrop is the theme's canvas colour: the words over it read as over the plain card.
+const SCRIM: f32 = 0.86;
+
+/// A badge's size: its words, the star before them, and the room round them.
+fn badge_frame(kit: &mut Kit, style: Style, text: &str, star: bool, at: (f32, f32)) -> Frame {
+    let h = kit.line(TypeRole::Label) + kit.space(2);
+    let star_w = if star { (h * 0.6).round() + kit.space(1) } else { 0.0 };
+    Frame::new(at.0, at.1, width_of(kit, style, text) + star_w + 2.0 * kit.space(3), h)
+}
+
+/// The poster's size at this text size: 128 by 192 at 100 %, growing with the type but not as fast as it.
+fn poster_size(kit: &Kit, base: f32) -> (f32, f32) {
+    let w = (base * (1.0 + 0.6 * (kit.text_scale - 1.0))).round();
+    (w, (w * 1.5).round())
+}
+
+/// A Ready to watch card: the featured title with its poster, words, score and rating, who asked; the other titles of a stack as rows below;
+/// then the keys.
+fn ready_plan(kit: &mut Kit, card: &Card, w: f32) -> Plan {
+    let pad = kit.space(5);
+    let (ink, ink2) = (kit.ui.look.ink(), kit.ui.look.ink2());
+    let accent = tone_ink(kit, "accent");
+    // at large text the words need the whole width: the card is words and backdrop, with no poster beside them
+    let big = kit.text_scale > 1.5;
+    let (pw, ph) = if big { (0.0, 0.0) } else { poster_size(kit, 128.0) };
+    let tx = if big { pad } else { pad + pw + kit.space(4) };
+    let tw = w - tx - pad;
+    let f = card.featured();
+    let eyebrow = role_style(kit, TypeRole::Caption, Some(Weight::SemiBold), accent, Align::Left);
+    let title = role_style(kit, TypeRole::Title, Some(Weight::SemiBold), ink, Align::Left);
+    let label = role_style(kit, TypeRole::Label, None, ink2, Align::Left);
+    let caption = role_style(kit, TypeRole::Caption, None, ink2, Align::Left);
+    let mut items = Vec::new();
+    if !big {
+        items.push(Item::Poster { at: Frame::new(pad, pad, pw, ph), path: f.poster.clone() });
+    }
+    let mut y = pad;
+    let eh = kit.line(TypeRole::Caption);
+    items.push(Item::Text { at: Frame::new(tx, y, tw, eh), style: eyebrow, text: "READY TO WATCH".into() });
+    y += eh + kit.space(1);
+    let th = kit.line(TypeRole::Title);
+    for l in wrap::lines(kit, title, &f.title, tw, if big { 1 } else { 2 }) {
+        items.push(Item::Text { at: Frame::new(tx, y, tw, th), style: title, text: l });
+        y += th;
+    }
+    y += kit.space(1);
+    let lh = kit.line(TypeRole::Label);
+    let meta = f.group().map_or_else(|| f.meta(), |g| format!("{g} \u{b7} {}", f.meta()));
+    for l in wrap::lines(kit, label, &meta, tw, if big { 1 } else { 2 }) {
+        items.push(Item::Text { at: Frame::new(tx, y, tw, lh), style: label, text: l });
+        y += lh;
+    }
+    y += kit.space(2);
+    let star = kit.icons.has("star");
+    let mut x = tx;
+    let badges = [(f.score > 0).then(|| (format!("{}%", f.score), star)), (!f.cert.is_empty()).then(|| (f.cert.clone(), false))];
+    let mut badge_h = 0.0;
+    let bold = role_style(kit, TypeRole::Label, Some(Weight::SemiBold), ink, Align::Left);
+    for (text, star) in badges.into_iter().flatten() {
+        let frame = badge_frame(kit, bold, &text, star, (x, y));
+        if x + frame.w > tx + tw {
+            break;
+        }
+        x += frame.w + kit.space(2);
+        badge_h = frame.h;
+        items.push(Item::Badge { at: frame, text, style: bold, star, accent: false });
+    }
+    if badge_h > 0.0 {
+        y += badge_h + kit.space(2);
+    }
+    let cap_h = kit.line(TypeRole::Caption);
+    let genres = f.genres.iter().take(if big { 0 } else { 3 }).cloned().collect::<Vec<_>>().join(" \u{b7} ");
+    for line in [genres, f.requested()].into_iter().filter(|l| !l.is_empty()) {
+        let line = wrap::elide(kit, caption, &line, tw);
+        items.push(Item::Text { at: Frame::new(tx, y, tw, cap_h), style: caption, text: line });
+        y += cap_h + kit.space(1);
+    }
+    // a show's new episodes are one card: how many, on the poster
+    if !big && f.kind == ready::Kind::Show && f.episodes > 1 {
+        let style = role_style(kit, TypeRole::Label, Some(Weight::SemiBold), kit.ui.look.accent_ink(), Align::Left);
+        let text = format!("+{}", f.episodes);
+        let size = badge_frame(kit, style, &text, false, (0.0, 0.0));
+        items.push(Item::Badge { at: Frame::new(pad + pw - size.w - kit.space(1), pad + kit.space(1), size.w, size.h), text, style, star: false, accent: true });
+    }
+    let mut bottom = (pad + ph).max(y - kit.space(1));
+    // the rest of a stack: a compact row each, the others counted
+    if card.titles.len() > 1 {
+        let (rw, rh) = poster_size(kit, 40.0);
+        let name = role_style(kit, TypeRole::Body, Some(Weight::SemiBold), ink, Align::Left);
+        let (nh, mh) = (kit.line(TypeRole::Body), kit.line(TypeRole::Label));
+        bottom += kit.space(3);
+        // at large text the column has room for fewer rows (it ends above the bottom quarter of the screen)
+        let rows = if big { 1 } else { ready::STACK_ROWS };
+        for t in card.titles.iter().skip(1).take(rows - 1) {
+            let rx = pad + rw + kit.space(3);
+            let room = w - rx - pad;
+            items.push(Item::Poster { at: Frame::new(pad, bottom, rw, rh), path: t.poster.clone() });
+            let top = bottom + ((rh - nh - mh) / 2.0).max(0.0).round();
+            let line = wrap::elide(kit, name, &t.title, room);
+            items.push(Item::Text { at: Frame::new(rx, top, room, nh), style: name, text: line });
+            let meta = wrap::elide(kit, label, &t.meta(), room);
+            items.push(Item::Text { at: Frame::new(rx, top + nh, room, mh), style: label, text: meta });
+            bottom += rh.max(nh + mh) + kit.space(2);
+        }
+        if let Some(more) = card.titles.len().checked_sub(rows).filter(|m| *m > 0) {
+            items.push(Item::Text { at: Frame::new(pad, bottom, w - 2.0 * pad, cap_h), style: caption, text: format!("+{more} more") });
+            bottom += cap_h + kit.space(2);
+        }
+        bottom -= kit.space(2);
+    }
+    let foot_y = bottom + kit.space(3);
+    let foot_h = foot(kit, &mut items, ready_hints(card), "", w, foot_y);
+    Plan { height: foot_y + foot_h + pad, width: w, items, icon: String::new(), tone: String::new(), ready: Some(ReadyLook { backdrop: f.backdrop.clone(), chip: false }) }
+}
+
+/// The small chip over full-screen video: the poster, "Ready to watch" over the title, how many more. It has no keys, so no hints.
+fn chip_plan(kit: &mut Kit, card: &Card, w: f32) -> Plan {
+    let (ink, ink2) = (kit.ui.look.ink(), kit.ui.look.ink2());
+    let accent = tone_ink(kit, "accent");
+    let v = kit.space(2);
+    let (pw, ph) = poster_size(kit, 36.0);
+    let tx = v + pw + kit.space(3);
+    let eyebrow = role_style(kit, TypeRole::Caption, Some(Weight::SemiBold), accent, Align::Left);
+    let name = role_style(kit, TypeRole::Body, Some(Weight::SemiBold), ink, Align::Left);
+    let more_style = role_style(kit, TypeRole::Body, Some(Weight::SemiBold), ink2, Align::Left);
+    let (eh, nh) = (kit.line(TypeRole::Caption), kit.line(TypeRole::Body));
+    let more = (card.titles.len() > 1).then(|| format!("+{}", card.titles.len() - 1));
+    let more_w = more.as_ref().map_or(0.0, |m| width_of(kit, more_style, m) + kit.space(3));
+    let max_w = w.min(520.0);
+    let room = max_w - tx - kit.space(5) - more_w;
+    let title = wrap::elide(kit, name, &card.featured().title, room);
+    let lead_in = wrap::elide(kit, eyebrow, "READY TO WATCH", room);
+    let words_w = width_of(kit, eyebrow, &lead_in).max(width_of(kit, name, &title));
+    let width = (tx + words_w + more_w + kit.space(5)).min(max_w).ceil();
+    let h = (ph + 2.0 * v).max(eh + nh + 2.0 * v);
+    let top = ((h - eh - nh) / 2.0).round();
+    let mut items = vec![
+        Item::Poster { at: Frame::new(v, ((h - ph) / 2.0).round(), pw, ph), path: card.featured().poster.clone() },
+        Item::Text { at: Frame::new(tx, top, words_w, eh), style: eyebrow, text: lead_in },
+        Item::Text { at: Frame::new(tx, top + eh, words_w, nh), style: name, text: title },
+    ];
+    if let Some(m) = more {
+        let mw = width_of(kit, more_style, &m);
+        items.push(Item::Text { at: Frame::new(width - kit.space(5) - mw, ((h - nh) / 2.0).round(), mw, nh), style: more_style, text: m });
+    }
+    Plan { height: h, width, items, icon: String::new(), tone: String::new(), ready: Some(ReadyLook { backdrop: None, chip: true }) }
+}
+
+/// The backdrop under a card's words: the picture across the card with the theme's canvas colour over it, in the card's corners.
+fn backdrop_layer(kit: &mut Kit, path: &std::path::Path, frame: Frame, radius: f32, z: i32) -> std::io::Result<Option<ImageLayer>> {
+    let Some(pic) = std::fs::read(path).ok().and_then(|b| picture::decode(&b).ok()) else { return Ok(None) };
+    let (w, h) = (frame.w.round() as u32, frame.h.round() as u32);
+    let mut fitted = pic.fitted(w, h, Fit::Cover);
+    let c = kit.ui.look.canvas();
+    let canvas = [f32::from(c.0), f32::from(c.1), f32::from(c.2)];
+    for p in fitted.rgba.chunks_exact_mut(4) {
+        let cover = f32::from(p[3]) / 255.0;
+        for k in 0..3 {
+            p[k] = (f32::from(p[k]) * (1.0 - SCRIM) + canvas[k] * SCRIM * cover + 0.5) as u8;
         }
     }
-    Plan { height: foot_y + foot_h + pad, items, icon: icon_name(kit, e), tone: e.tone.clone() }
+    fitted.round_corners(radius);
+    let mut layer = kit.ui.scene.image(w, h, z, super::parts::HIDDEN)?;
+    fitted.paint(&mut layer);
+    Ok(Some(layer))
+}
+
+/// A poster at `f`: its picture in round corners, or a plain plate when the title has none (or it does not decode).
+fn poster_into(kit: &mut Kit, sheet: &mut Sheet, path: Option<&std::path::Path>, f: Frame, z: i32) -> std::io::Result<()> {
+    let pic = path.and_then(|p| std::fs::read(p).ok()).and_then(|b| picture::decode(&b).ok());
+    match pic {
+        Some(pic) => {
+            let (w, h) = (f.w.round() as u32, f.h.round() as u32);
+            let mut fitted = pic.fitted(w, h, Fit::Cover);
+            fitted.round_corners(kit.tokens.radius(Radius::Control));
+            let mut layer = kit.ui.scene.image(w, h, z, super::parts::HIDDEN)?;
+            fitted.paint(&mut layer);
+            sheet.image(layer, (f.x, f.y));
+        }
+        None => {
+            let fill = faded(kit.ui.look.ink(), kit.tokens.states.selected_wash);
+            let plate = super::parts::plate_of(kit, Frame::new(0.0, 0.0, f.w, f.h), z, fill, Radius::Control);
+            sheet.shape(plate, (f.x, f.y));
+        }
+    }
+    Ok(())
+}
+
+/// A badge at `f`: its pill, the star when it has one, and its words (which the lint reads).
+#[allow(clippy::too_many_arguments)]
+fn badge_into(kit: &mut Kit, sheet: &mut Sheet, words: &mut Vec<Word>, f: Frame, text: &str, style: Style, star: bool, accent: bool, z: i32) -> std::io::Result<()> {
+    let look = &kit.ui.look;
+    let (fill, border) = if accent { (look.accent(), Rgba(0, 0, 0, 0)) } else { (faded(look.ink(), kit.tokens.states.selected_wash), look.colour(PaletteRole::Edge)) };
+    let warm = look.colour(PaletteRole::Warning);
+    let shape = compositor_protocol::Shape { corner_radius: (f.h / 2.0).floor(), fill: compositor_protocol::Fill::Solid(fill), border_width: if accent { 0.0 } else { 1.0 }, border };
+    let pill = kit.ui.scene.shape(f.w.round() as u32, f.h.round() as u32, z, shape, super::parts::HIDDEN);
+    sheet.shape(pill, (f.x, f.y));
+    let mut x = f.x + kit.space(3);
+    if star {
+        let side = (f.h * 0.6).round() as u32;
+        if let Some(g) = icon::layer(kit, "star", side, warm, z + 1, super::parts::HIDDEN)? {
+            sheet.image(g, (x, f.y + ((f.h - side as f32) / 2.0).round()));
+        }
+        x += side as f32 + kit.space(1);
+    }
+    let lh = kit.line(TypeRole::Label);
+    let frame = Frame::new(x, f.y + ((f.h - lh) / 2.0).round(), f.x + f.w - kit.space(3) - x, lh);
+    sheet.text(Text::new(kit, frame, z + 1, style, text)?);
+    // words on the accent plate are the theme's own accent pair, not the card's ink on the card
+    if !accent {
+        words.push(Word { text: text.to_string(), frame, style });
+    }
+    Ok(())
 }
 
 fn darker(c: Rgba, by: f32) -> Rgba {
@@ -178,8 +428,8 @@ fn tone_ink(kit: &Kit, tone: &str) -> Rgba {
 }
 
 /// What makes two renderings of a card the same card.
-fn signature(e: &Entry, drawer_ready: bool, w: f32) -> String {
-    format!("{:?}", (&e.key, &e.title, &e.body, &e.source, &e.tone, &e.icon, &e.icon_name, &e.score, e.actions.first(), drawer_ready, w as i32))
+fn signature(e: &Entry, drawer_ready: bool, w: f32, video: bool) -> String {
+    format!("{:?}", (&e.key, &e.title, &e.body, &e.source, &e.tone, &e.icon, &e.icon_name, &e.score, e.actions.first(), (&e.ready, drawer_ready, w as i32, video && e.ready.is_some())))
 }
 
 struct Word {
@@ -208,6 +458,8 @@ pub struct Column {
     pub popup: Option<Size>,
     pub drawer_ready: bool,
     pub over_video: bool,
+    /// Full-screen video is playing: a Ready to watch notice is the small chip.
+    pub video: bool,
 }
 
 pub struct CardsSurface {
@@ -233,8 +485,8 @@ impl CardsSurface {
     }
 
     /// A card's height as it will be drawn: what the queue needs to know how many fit.
-    pub fn height_of(kit: &mut Kit, e: &Entry, width: f32, drawer_ready: bool) -> f32 {
-        plan(kit, e, width, drawer_ready).height
+    pub fn height_of(kit: &mut Kit, e: &Entry, width: f32, drawer_ready: bool, video: bool) -> f32 {
+        plan(kit, e, width, drawer_ready, video).height
     }
 
     /// Where the column of cards of `size` is: beside the camera window (its size, when it is up) where the two meet. `waits`: it would leave its
@@ -272,14 +524,14 @@ impl CardsSurface {
     /// Fits the screen to `shown` (top first): cards that came are made and slide in, those that went slide out, the rest stay or glide.
     /// `popup`: the camera window's size while it is up. Returns whether anything of it is on the screen.
     pub fn apply(&mut self, kit: &mut Kit, shown: &[Entry], col: &Column, now_ms: u64) -> std::io::Result<bool> {
-        let Column { width, gap, popup, drawer_ready, over_video } = *col;
+        let Column { width, gap, popup, drawer_ready, over_video, video } = *col;
         // what is made for another look or another text size is made again
         let stale: Vec<usize> = (0..self.slots.len()).filter(|i| self.slots[*i].generation != kit.generation() || self.slots[*i].over_video != over_video).collect();
         for i in stale.into_iter().rev() {
             let s = self.slots.remove(i);
             drop(s);
         }
-        let plans: Vec<Plan> = shown.iter().map(|e| plan(kit, e, width, drawer_ready)).collect();
+        let plans: Vec<Plan> = shown.iter().map(|e| plan(kit, e, width, drawer_ready, video)).collect();
         let total = plans.iter().map(|p| p.height).sum::<f32>() + gap * plans.len().saturating_sub(1) as f32;
         let (rect, _) = self.column(popup, Size::new(width as i32, total.ceil().max(1.0) as i32));
         // cards that are no longer shown go
@@ -313,8 +565,8 @@ impl CardsSurface {
         }
         let x = rect.x as f32;
         for (k, (e, p)) in shown.iter().zip(&plans).enumerate() {
-            let sig = signature(e, drawer_ready, width);
-            let at = (x, ys[k]);
+            let sig = signature(e, drawer_ready, width, video);
+            let at = (x + (width - p.width), ys[k]);
             let existing = self.slots.iter().position(|s| s.key == e.key);
             match existing {
                 Some(k) if self.slots[k].sig == sig => {
@@ -337,7 +589,7 @@ impl CardsSurface {
                         let old = self.slots.remove(k);
                         drop(old);
                     }
-                    let slot = Self::build(kit, self.z, e, p, width, at, sig, over_video)?;
+                    let slot = Self::build(kit, self.z, e, p, at, sig, over_video)?;
                     let mut slot = slot;
                     slot.sheet.slide_in(kit, slide, !came);
                     self.slots.push(slot);
@@ -353,18 +605,30 @@ impl CardsSurface {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build(kit: &mut Kit, z: i32, e: &Entry, p: &Plan, w: f32, at: (f32, f32), sig: String, over_video: bool) -> std::io::Result<Slot> {
-        let frame = Frame::new(at.0, at.1, w, p.height);
+    fn build(kit: &mut Kit, z: i32, e: &Entry, p: &Plan, at: (f32, f32), sig: String, over_video: bool) -> std::io::Result<Slot> {
+        let frame = Frame::new(at.0, at.1, p.width, p.height);
         let mut sheet = Sheet::new();
-        sheet.pane(Pane::new(kit, frame, z, PaneKind::Card, over_video));
-        let pad = kit.space(5);
         let ink2 = kit.ui.look.ink2();
-        let (plate_layer, glyph) = tile(kit, lead(kit), z + 1, &p.icon, false, tone_ink(kit, &p.tone))?;
-        sheet.shape(plate_layer, (at.0 + pad, at.1 + pad));
-        if let Some(g) = glyph {
-            sheet.image(g, super::parts::tile_glyph_at((at.0 + pad, at.1 + pad), lead(kit)));
-        } else if let Some(fallback) = icon::layer(kit, "bell", (lead(kit) * 0.55).round() as u32, tone_ink(kit, &p.tone), z + 2, super::parts::HIDDEN)? {
-            sheet.image(fallback, super::parts::tile_glyph_at((at.0 + pad, at.1 + pad), lead(kit)));
+        match &p.ready {
+            // the chip over video is a reading surface, no blur
+            Some(ReadyLook { chip: true, .. }) => sheet.pane(Pane::reading(kit, frame, z, PaneKind::Pill)),
+            _ => sheet.pane(Pane::new(kit, frame, z, PaneKind::Card, over_video)),
+        };
+        if let Some(path) = p.ready.as_ref().and_then(|r| r.backdrop.as_ref()) {
+            let radius = kit.tokens.radius(Radius::Card);
+            if let Some(layer) = backdrop_layer(kit, path, frame, radius, z + 1)? {
+                sheet.image(layer, at);
+            }
+        }
+        if p.ready.is_none() {
+            let pad = kit.space(5);
+            let (plate_layer, glyph) = tile(kit, lead(kit), z + 1, &p.icon, false, tone_ink(kit, &p.tone))?;
+            sheet.shape(plate_layer, (at.0 + pad, at.1 + pad));
+            if let Some(g) = glyph {
+                sheet.image(g, super::parts::tile_glyph_at((at.0 + pad, at.1 + pad), lead(kit)));
+            } else if let Some(fallback) = icon::layer(kit, "bell", (lead(kit) * 0.55).round() as u32, tone_ink(kit, &p.tone), z + 2, super::parts::HIDDEN)? {
+                sheet.image(fallback, super::parts::tile_glyph_at((at.0 + pad, at.1 + pad), lead(kit)));
+            }
         }
         let mut words = Vec::new();
         for item in &p.items {
@@ -381,6 +645,11 @@ impl CardsSurface {
                 }
                 Item::Hint { at: h, h: hh, hint } => {
                     hint_into(kit, &mut sheet, hint, TypeRole::Caption, at.0 + h.0, at.1 + h.1, *hh, z + 2, ink2)?;
+                }
+                Item::Poster { at: f, path } => poster_into(kit, &mut sheet, path.as_deref(), Frame::new(at.0 + f.x, at.1 + f.y, f.w, f.h), z + 2)?,
+                Item::Badge { at: f, text, style, star, accent } => {
+                    let frame = Frame::new(at.0 + f.x, at.1 + f.y, f.w, f.h);
+                    badge_into(kit, &mut sheet, &mut words, frame, text, *style, *star, *accent, z + 3)?;
                 }
             }
         }
@@ -477,12 +746,12 @@ mod tests {
             ],
             T0,
         );
-        o.refresh((32.0, 810.0), &mut |e| f64::from(CardsSurface::height_of(kit, e, 560.0, false)), T0);
+        o.refresh((32.0, 810.0), &mut |e| f64::from(CardsSurface::height_of(kit, e, 560.0, false, false)), T0);
         o.shown().to_vec()
     }
 
     fn col(popup: Option<Size>) -> Column {
-        Column { width: 560.0, gap: 16.0, popup, drawer_ready: false, over_video: false }
+        Column { width: 560.0, gap: 16.0, popup, drawer_ready: false, over_video: false, video: false }
     }
 
     fn lint_of(kit: &mut Kit, s: &CardsSurface) -> Vec<String> {
@@ -528,7 +797,7 @@ mod tests {
             let mut o = Overlay::new(&json!({}));
             let score = json!({"league": "Premier League", "status": "78'", "live": true, "home": {"name": "Arsenal", "abbr": "ARS", "score": 2}, "away": {"name": "Chelsea", "abbr": "CHE", "score": 1}});
             o.posted(&[note("s", "score", "Arsenal 2, Chelsea 1", "", json!([]), score)], T0);
-            o.refresh((32.0, 810.0), &mut |e| f64::from(CardsSurface::height_of(&mut kit, e, 560.0, false)), T0);
+            o.refresh((32.0, 810.0), &mut |e| f64::from(CardsSurface::height_of(&mut kit, e, 560.0, false, false)), T0);
             assert!(s.apply(&mut kit, o.shown(), &col(None), 1000).unwrap());
             assert_eq!(o.shown()[0].cls, "score");
             let found = lint_of(&mut kit, &s);
@@ -610,5 +879,47 @@ mod tests {
         assert_eq!(drawer.iter().map(Hint::name).collect::<Vec<_>>(), vec!["OK, open".to_string(), "Back, close".to_string()]);
         let none = hints_of(&e(json!([])), false);
         assert_eq!(none.iter().map(Hint::name).collect::<Vec<_>>(), vec!["OK, close".to_string()]);
+    }
+
+    fn title(id: &str, name: &str, kind: &str, by: &[&str], episodes: u32) -> Value {
+        json!({"id": id, "rev": 1, "kind": kind, "title": name, "year": 2024, "tmdb": 1, "ratingKey": "9", "runtime": 110, "score": 88, "cert": "PG-13",
+               "genres": ["Drama", "Sci-Fi", "Thriller"], "by": by, "season": 2, "epFrom": 1, "epTo": episodes, "episodes": episodes, "pubAt": T0})
+    }
+
+    fn ready_cards(kit: &mut Kit, items: Vec<Value>, video: bool) -> Vec<Entry> {
+        let mut o = Overlay::new(&json!({}));
+        o.set_video(video);
+        o.ready(&json!({"chip": true, "items": items}), T0);
+        o.refresh((32.0, 810.0), &mut |e| f64::from(CardsSurface::height_of(kit, e, 560.0, false, video)), T0);
+        o.shown().to_vec()
+    }
+
+    #[test]
+    fn the_ready_card_the_grouped_card_the_stack_and_the_chip_read_clean_and_the_chip_is_the_smallest() {
+        for mode in [Mode::Dark, Mode::Light] {
+            for scale in [1.0, 2.0] {
+                let mut heights = Vec::new();
+                for (items, video) in [
+                    (vec![title("movie-1", "Dune: Part Two", "movie", &["Sam"], 0)], false),
+                    (vec![title("tv-1", "Severance with a title long enough that it has to wrap onto a second line", "show", &["Sam", "Isabel"], 6)], false),
+                    (vec![title("movie-1", "Dune", "movie", &["Sam"], 0), title("movie-2", "Arrival", "movie", &["Sam"], 0), title("tv-1", "Severance", "show", &["Isabel"], 6), title("movie-3", "Heat", "movie", &[], 0), title("movie-4", "Alien", "movie", &[], 0)], false),
+                    (vec![title("movie-1", "Dune", "movie", &["Sam"], 0), title("movie-2", "Arrival", "movie", &["Sam"], 0)], true),
+                ] {
+                    let (_h, mut kit, mut s) = rig(mode, scale);
+                    let shown = ready_cards(&mut kit, items, video);
+                    assert_eq!(shown.len(), 1, "titles that come together are one card");
+                    let column = Column { video, over_video: video, ..col(None) };
+                    assert!(s.apply(&mut kit, &shown, &column, 1000).unwrap());
+                    let found = lint_of(&mut kit, &s);
+                    assert!(found.is_empty(), "{mode:?} at {scale} (video {video}): {found:?}");
+                    let g = s.geometry();
+                    let c = &g.as_array().unwrap()[0];
+                    assert!(c["y"].as_f64().unwrap() + c["h"].as_f64().unwrap() <= 810.0, "the column ends above the bottom quarter: {c}");
+                    assert_eq!(c["x"].as_f64().unwrap() + c["w"].as_f64().unwrap(), 1888.0, "flush with the column's right edge: {c}");
+                    heights.push((c["w"].as_f64().unwrap(), c["h"].as_f64().unwrap()));
+                }
+                assert!(heights[3].0 <= 520.0 && heights[3].1 < heights[0].1 && heights[2].1 > heights[0].1, "chip < card < stack at {scale}: {heights:?}");
+            }
+        }
     }
 }

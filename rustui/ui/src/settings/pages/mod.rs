@@ -7,6 +7,7 @@ pub mod access;
 pub mod ai;
 pub mod ambient;
 pub mod beszel;
+pub mod ready;
 pub mod bluetooth;
 pub mod buttons;
 pub mod cameras;
@@ -97,6 +98,7 @@ pub fn all() -> Vec<Page> {
         access::captions(),
         logging::page(),
         beszel::page(),
+        ready::page(),
         ssgw::page(),
         gaming::page(),
         multi_link::page(),

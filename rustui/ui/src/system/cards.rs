@@ -132,6 +132,8 @@ pub struct Entry {
     pub source: String,
     pub actions: Vec<Value>,
     pub score: Option<Score>,
+    /// A title that finished downloading ([`super::ready`]): drawn as its own card, or as the chip over full-screen video.
+    pub ready: Option<super::ready::Card>,
     pub arrived_at: u64,
     /// Milliseconds, 0 for none.
     pub expires_at: u64,
@@ -195,6 +197,7 @@ fn blank(key: String, src: &'static str, cls: &'static str, cfg: &Config) -> Ent
         source: String::new(),
         actions: Vec::new(),
         score: None,
+        ready: None,
         arrived_at: 0,
         expires_at: 0,
         dwell_ms: spec.dwell_ms as u64,
@@ -269,6 +272,28 @@ pub fn from_card(c: &Card, cfg: &Config, now: u64) -> Option<Entry> {
     Some(e)
 }
 
+impl Entry {
+    /// How long it stands: the chip over video is shorter than the card.
+    pub fn dwell_for(&self, video: bool) -> u64 {
+        if video && self.ready.is_some() { self.dwell_ms.min(super::ready::CHIP_MS) } else { self.dwell_ms }
+    }
+}
+
+/// A Ready to watch card for `titles` (the featured one first). It is its own kind of card with the alert class's place in the order; a
+/// later title of the same id replaces the old card's, so the revision is when it came.
+pub fn from_ready(titles: Vec<super::ready::Title>, cfg: &Config, now: u64) -> Option<Entry> {
+    let first = titles.first()?;
+    let mut e = blank(format!("r:{}", first.id), "ready", "alert", cfg);
+    e.id = first.id.clone();
+    e.revision = now;
+    e.title = first.title.clone();
+    e.source = "Ready to watch".into();
+    e.dwell_ms = super::ready::CARD_MS;
+    e.wait_ms = super::ready::WAIT_MS;
+    e.ready = Some(super::ready::Card { titles });
+    Some(e)
+}
+
 /// What `offer` did with an entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Offer {
@@ -294,6 +319,9 @@ pub struct Ctx<'a> {
     pub dnd: bool,
     /// The camera pop-up is up: it takes a slot and the top of the column.
     pub camera: bool,
+    /// Full-screen video is playing: a Ready to watch notice is the small chip, or waits when the chip is off.
+    pub video: bool,
+    pub chip: bool,
     /// The room the column has: where its first card may start (the zone's top, or under the camera's card) and where its last may end (the
     /// zone's foot, or above the camera's card). A column of any height that fits is placed whole inside the zone, so the check is on the
     /// cards' total height and does not depend on which edge the column is anchored to.
@@ -360,6 +388,7 @@ impl Queue {
             m.actions = e.actions;
             m.tone = e.tone;
             m.score = e.score;
+            m.ready = e.ready;
             m.expires_at = e.expires_at;
             m.icon_name = e.icon_name;
             // a score that moved is news again: it has its time on the screen afresh, though never more than three times over
@@ -408,6 +437,12 @@ impl Queue {
             }
         }
         Offer::New
+    }
+
+    /// The Ready to watch card a title that has just come may join: one still waiting, or one that has only just gone up (several titles that
+    /// finish together are one stacked card, not three).
+    pub fn ready_batch(&mut self, now: u64) -> Option<&mut Entry> {
+        self.list.iter_mut().find(|e| e.ready.is_some() && (!e.visible || now.saturating_sub(e.born_at) < super::ready::BATCH_MS))
     }
 
     /// A record the plugin ended (or that expired): its card goes, and a later record of the same id is news.
@@ -472,7 +507,7 @@ impl Queue {
             i -= 1;
             let e = &self.list[i];
             let over = e.expires_at > 0 && now >= e.expires_at;
-            let used = Self::shown_for(e, now) >= e.dwell_ms;
+            let used = Self::shown_for(e, now) >= e.dwell_for(ctx.video);
             let stale =
                 !e.visible && e.src != "card" && e.wait_ms > 0 && now.saturating_sub(if e.hidden_at > 0 { e.hidden_at } else { e.arrived_at }) >= e.wait_ms;
             if over || used || stale {
@@ -505,6 +540,10 @@ impl Queue {
                 let e = &self.list[i];
                 if e.priority > best {
                     break;
+                }
+                // over full-screen video with the chip off, a Ready to watch notice waits for the video to end
+                if e.ready.is_some() && ctx.video && !ctx.chip {
+                    continue;
                 }
                 if e.cls == "score" && have_score {
                     continue;
@@ -547,7 +586,7 @@ impl Queue {
                 soon(e.expires_at);
             }
             if e.visible {
-                soon(e.shown_at + e.dwell_ms.saturating_sub(e.shown_ms));
+                soon(e.shown_at + e.dwell_for(ctx.video).saturating_sub(e.shown_ms));
                 soon(e.arm_at + cfg.arm_ms as u64);
             } else if e.src != "card" && e.wait_ms > 0 {
                 soon((if e.hidden_at > 0 { e.hidden_at } else { e.arrived_at }) + e.wait_ms);
@@ -646,7 +685,7 @@ mod tests {
         fn ctx(&mut self, dnd: bool, camera: bool, top: f64) -> Selection {
             let h = self.h;
             let mut f = move |_: &Entry| h;
-            let mut ctx = Ctx { dnd, camera, top, limit: self.cfg.limit, height_of: &mut f };
+            let mut ctx = Ctx { dnd, camera, video: false, chip: false, top, limit: self.cfg.limit, height_of: &mut f };
             self.q.select(&mut ctx, &self.cfg, self.t)
         }
         fn now(&mut self) -> Selection {

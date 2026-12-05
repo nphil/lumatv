@@ -69,6 +69,10 @@ pub enum Intent {
     Snooze { camera: String, name: String },
     /// OK on a card with no action of its own: the notification drawer.
     OpenDrawer,
+    /// OK on a Ready to watch card: an app opened on a title.
+    Launch { app: String, params: Value },
+    /// OK held on a Ready to watch card: the snooze sheet for this requester (empty when nobody is named).
+    SnoozeReady { who: String },
     /// Inputs on a banner: the input picker.
     OpenPicker,
     /// Picture on a banner: the quick panel.
@@ -100,6 +104,8 @@ fn hit_of(hit: super::extras_surface::Hit) -> super::extras::Click {
 pub struct Foreground {
     pub app: String,
     pub home: bool,
+    /// The app in front is playing full-screen video (the channel's `video` names this app).
+    pub video: bool,
 }
 
 /// The saver's settings out of the merged theme: the owner's `screensaver` block, and the reduced-motion setting.
@@ -249,6 +255,7 @@ impl Layer {
         }
         if kinds.cards {
             self.overlay.set_dnd(busy || self.viewer_up);
+            self.overlay.set_video(self.foreground.video && self.screen_on);
         }
         out
     }
@@ -347,6 +354,7 @@ impl Layer {
         self.popup.set_can_expand(kinds.cameras);
         self.popup.set_can_snooze(kinds.menu);
         self.overlay.set_drawer_ready(kinds.drawer);
+        self.overlay.set_can_snooze(kinds.menu);
         let mut out = Vec::new();
         if kinds.alert {
             out.extend(self.alerts.subscribe());
@@ -377,12 +385,20 @@ impl Layer {
                     self.foreground = Foreground {
                         app: data.get("app").and_then(Value::as_str).unwrap_or("").to_string(),
                         home: data.get("home").and_then(Value::as_bool).unwrap_or(false),
+                        video: data.get("video").and_then(|v| Some((v.get("context")?.as_str()?, v.get("app")?.as_str()?))).is_some_and(|(context, app)| {
+                            !context.is_empty() && !app.is_empty() && data.get("app").and_then(Value::as_str) == Some(app) && data.get("home").and_then(Value::as_bool) != Some(true)
+                        }),
                     };
                 }
                 "screen" => self.screen_on = data.get("on").and_then(Value::as_bool) != Some(false),
                 "keyboard" => self.keyboard_up = data.get("up").and_then(Value::as_bool) == Some(true),
                 _ => {}
             },
+            Input::Helper { topic, data } if topic == super::ready::TOPIC => {
+                if kinds.cards {
+                    self.overlay.ready(data, now);
+                }
+            }
             Input::Helper { topic, data } if topic == "weather" && *data != self.weather => {
                 self.weather = data.clone();
                 self.redraw |= kinds.saver && self.saver.up();
@@ -479,9 +495,17 @@ impl Layer {
             {
                 self.overlay.key(name, now, &mut out);
             }
+            if let Input::Key { name, down: false, .. } = input {
+                self.overlay.key_up(name, now);
+            }
+            if matches!(input, Input::Tick) {
+                self.overlay.tick(now);
+            }
             for i in self.overlay.take_intents() {
                 match i {
                     overlay::Intent::OpenDrawer => self.intents.push(Intent::OpenDrawer),
+                    overlay::Intent::Launch { app, params } => self.intents.push(Intent::Launch { app, params }),
+                    overlay::Intent::SnoozeReady { who } => self.intents.push(Intent::SnoozeReady { who }),
                 }
             }
         }
@@ -606,7 +630,7 @@ impl Layer {
             channel_kind: String::new(),
         };
         if let Some(entry) = super::cards::from_note(&note, &cfg_entry, 0) {
-            sizes.set("cards", lumatv_placement::Size::new(width as i32, CardsSurface::height_of(kit, &entry, width, false).ceil() as i32));
+            sizes.set("cards", lumatv_placement::Size::new(width as i32, CardsSurface::height_of(kit, &entry, width, false, false).ceil() as i32));
         }
     }
 
@@ -727,11 +751,12 @@ impl Layer {
             let popup = if kinds.popup && self.popup.up() { self.popup_surface.frame().map(|r| lumatv_placement::Size::new(r.w, r.h)) } else { None };
             let (width, gap) = (self.overlay.config().width as f32, self.overlay.config().gap as f32);
             let drawer_ready = self.overlay.drawer_ready();
+            let video = self.foreground.video && self.screen_on;
             if self.overlay.needs_refresh(now_ms) {
                 let room = self.cards_surface.room(popup, width);
-                self.overlay.refresh(room, &mut |e| f64::from(CardsSurface::height_of(kit, e, width, drawer_ready)), now_ms);
+                self.overlay.refresh(room, &mut |e| f64::from(CardsSurface::height_of(kit, e, width, drawer_ready, video)), now_ms);
             }
-            let column = Column { width, gap, popup, drawer_ready, over_video: over };
+            let column = Column { width, gap, popup, drawer_ready, over_video: over, video };
             match self.cards_surface.apply(kit, self.overlay.shown(), &column, now_ms) {
                 Ok(on) => live |= on,
                 Err(e) => { self.interactive_visible |= interactive; return Err(format!("cards: {e}")); },

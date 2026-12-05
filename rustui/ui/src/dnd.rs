@@ -22,6 +22,9 @@ pub const SNOOZE_FORM: &str = "snooze";
 /// The sheet's choices of scope; the second is also the label of a snooze of every camera.
 pub const THIS_CAMERA: &str = "This camera";
 pub const ALL_CAMERAS: &str = "All camera alerts";
+/// The same for Ready to watch alerts, whose sources are the people who asked.
+pub const THIS_PERSON: &str = "This person";
+pub const ALL_READY: &str = "All Ready to watch alerts";
 /// The notification drawer's group of what was held.
 pub const MISSED_GROUP: &str = "Do Not Disturb";
 
@@ -41,6 +44,16 @@ pub struct Missed {
     pub title: String,
     pub body: String,
     pub at: u64,
+    /// What a button of the drawer's row opens, when the alert came with one.
+    pub open: Option<Open>,
+}
+
+/// An app a held alert can be opened in, and the launch parameters it was posted with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Open {
+    pub label: String,
+    pub app: String,
+    pub params: Value,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -75,7 +88,13 @@ impl Dnd {
                 .collect(),
             missed: list("missed")
                 .iter()
-                .map(|m| Missed { kind: text(m, "kind"), title: text(m, "title"), body: text(m, "body"), at: m.get("at").and_then(Value::as_u64).unwrap_or(0) })
+                .map(|m| Missed {
+                    kind: text(m, "kind"),
+                    title: text(m, "title"),
+                    body: text(m, "body"),
+                    at: m.get("at").and_then(Value::as_u64).unwrap_or(0),
+                    open: m.get("open").and_then(|o| Some(Open { label: o.get("label")?.as_str()?.to_string(), app: o.get("app")?.as_str().filter(|a| !a.is_empty())?.to_string(), params: o.get("params").cloned().unwrap_or(Value::Null) })),
+                })
                 .collect(),
         }
     }
@@ -157,18 +176,27 @@ pub fn snoozed_words(label: &str, time: usize) -> String {
 
 /// The sheet a held OK on a camera's pop-up opens (a form of `panels/menu.rs`), under the camera's name: whose alerts, then for how long.
 pub fn snooze_sheet(name: &str) -> Value {
-    json!({"form": SNOOZE_FORM, "title": "Snooze camera alerts", "sub": name, "icon": SNOOZE_GLYPH, "items": [
-        {"id": "from", "label": "From", "options": [THIS_CAMERA, ALL_CAMERAS], "index": 0},
+    sheet("Snooze camera alerts", name, [THIS_CAMERA, ALL_CAMERAS])
+}
+
+/// The sheet a held OK on a Ready to watch card opens, under the name of who asked for the title.
+pub fn snooze_sheet_ready(who: &str) -> Value {
+    sheet("Snooze Ready to watch alerts", who, [THIS_PERSON, ALL_READY])
+}
+
+fn sheet(title: &str, sub: &str, scopes: [&str; 2]) -> Value {
+    json!({"form": SNOOZE_FORM, "title": title, "sub": sub, "icon": SNOOZE_GLYPH, "items": [
+        {"id": "from", "label": "From", "options": scopes, "index": 0},
         {"id": "for", "label": "For", "options": SNOOZE_TIMES, "index": SNOOZE_DEFAULT},
     ]})
 }
 
-/// What the sheet's pick (`values`, each row's choice) snoozes for camera `camera` called `name`: the source (none for every camera), the
-/// snooze's label and its time (an index of [`SNOOZE_TIMES`]).
-pub fn snooze_picked(camera: &str, name: &str, values: &Value) -> (Option<String>, String, usize) {
+/// What the sheet's pick (`values`, each row's choice) snoozes for source `source` called `name` (an empty source is nobody in particular, so
+/// the whole kind): the source (none for the whole kind, whose label is `all`), the snooze's label and its time (an index of [`SNOOZE_TIMES`]).
+pub fn snooze_picked(source: &str, name: &str, all: &str, values: &Value) -> (Option<String>, String, usize) {
     let at = |i: usize| values.get(i).and_then(Value::as_u64).map(|v| v as usize);
     let time = at(1).filter(|t| *t < SNOOZE_TIMES.len()).unwrap_or(SNOOZE_DEFAULT);
-    if at(0) == Some(1) { (None, ALL_CAMERAS.into(), time) } else { (Some(camera.into()), name.into(), time) }
+    if at(0) == Some(1) || source.is_empty() { (None, all.into(), time) } else { (Some(source.into()), name.into(), time) }
 }
 
 /// What a list of missed alerts is called on the tile's card.
@@ -248,7 +276,9 @@ mod tests {
 
     #[test]
     fn a_snooze_of_every_camera_has_no_source() {
-        assert_eq!(snooze_picked("275", "Front door", &json!([1, 3])), (None, ALL_CAMERAS.to_string(), 3));
+        assert_eq!(snooze_picked("275", "Front door", ALL_CAMERAS, &json!([1, 3])), (None, ALL_CAMERAS.to_string(), 3));
+        assert_eq!(snooze_picked("Sam", "Sam", ALL_READY, &json!([0, 0])), (Some("Sam".to_string()), "Sam".to_string(), 0));
+        assert_eq!(snooze_picked("", "", ALL_READY, &json!([0, 2])), (None, ALL_READY.to_string(), 2), "nobody named: the whole kind");
         assert_eq!(snooze_body(CAMERA, None, ALL_CAMERAS, 3), json!({"until": "morning", "kind": "camera", "label": "All camera alerts"}));
         assert_eq!(snoozed_words(ALL_CAMERAS, 3), "All camera alerts snoozed until 07:00");
     }

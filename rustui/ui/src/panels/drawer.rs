@@ -35,6 +35,8 @@ pub enum Do {
     /// Resume a paused assistant (the helper then asks on the TV, and only the physical remote answers).
     Resume { assistant: String },
     Plugin { plugin: String, action: String, target: Option<String> },
+    /// Open an app (a missed alert's button), and leave the drawer.
+    Open { app: String, params: Value },
     /// A button of an entry of the TV's own log: told to whoever posted it.
     Own { id: String, action: String },
 }
@@ -297,7 +299,8 @@ impl Drawer {
                 continue;
             }
             let icon = if m.kind == crate::dnd::CAMERA { "camera" } else { "bell" };
-            add(crate::dnd::MISSED_GROUP, crate::dnd::GLYPH, Item::new(key, icon, m.title.clone(), m.body.clone(), m.at, Vec::new(), false));
+            let actions = m.open.iter().map(|o| Action { label: o.label.clone(), run: Do::Open { app: o.app.clone(), params: o.params.clone() } }).collect();
+            add(crate::dnd::MISSED_GROUP, crate::dnd::GLYPH, Item::new(key, icon, m.title.clone(), m.body.clone(), m.at, actions, false));
         }
         for l in self.log.items() {
             let actions = l.actions.iter().map(|a| Action { label: a.label.clone(), run: Do::Own { id: l.id.clone(), action: a.id.clone() } }).collect();
@@ -449,6 +452,10 @@ impl Drawer {
             Do::Plugin { plugin, action, target } => {
                 let body = target.as_ref().map_or_else(|| json!({}), |t| json!({"target": t}));
                 Out::effects(vec![Effect::Post { path: format!("/v1/plugins/{plugin}/actions/{action}"), body }])
+            }
+            Do::Open { app, params } => {
+                let launch = Effect::Luna { tag: tags::LAUNCH, uri: "luna://com.webos.applicationManager/launch".into(), payload: json!({"id": app, "params": params}), subscribe: false };
+                Out { effects: vec![launch], close: true, ..Out::default() }
             }
             Do::Own { id, action } => {
                 let mut out = Out::default();
@@ -982,5 +989,24 @@ pub(crate) mod tests {
         let out = d.key(K::Ok, &env);
         assert_eq!(out.effects, vec![Effect::Request { tag: tags::DND, method: "DELETE".into(), path: "/v1/dnd/missed".into(), body: None }]);
         assert!(d.groups(&env).iter().all(|g| g.source != crate::dnd::MISSED_GROUP));
+    }
+
+    #[test]
+    fn a_held_alert_that_says_what_opens_it_has_that_button_and_it_launches_the_app_and_leaves_the_drawer() {
+        let mut env = env();
+        let opens = json!({"label": "Open in Marquee", "app": "com.beb.plxnative", "params": {"open": {"plex": {"ratingKey": "23400"}}}});
+        feed(
+            &mut env,
+            crate::dnd::TOPIC,
+            json!({"on": false, "missed": [{"kind": "plugin:ready", "title": "Severance", "body": "Season 2 is ready", "at": NOW - 60_000, "by": "snooze", "open": opens}]}),
+        );
+        let mut d = open(&env);
+        go_to(&mut d, &env, "Severance");
+        let out = d.key(K::Ok, &env);
+        assert_eq!(
+            out.effects,
+            vec![Effect::Luna { tag: tags::LAUNCH, uri: "luna://com.webos.applicationManager/launch".into(), payload: json!({"id": "com.beb.plxnative", "params": {"open": {"plex": {"ratingKey": "23400"}}}}), subscribe: false }]
+        );
+        assert!(out.close);
     }
 }

@@ -20,7 +20,7 @@ fn receiver_state(c: &Ctx) -> String {
     if super::receiver::on(c) { "On" } else { "Off" }.into()
 }
 
-const ENTRIES: [Entry; 14] = [
+const ENTRIES: [Entry; 15] = [
     Entry { page: "homeassistant", label: "Home Assistant", icon: "house-wifi", tab: "Smart home", state: super::homeassistant::words },
     Entry { page: "hadevice", label: "Home Assistant device", icon: "radio", tab: "Smart home", state: super::ha_device::summary },
     Entry { page: "ssgw", label: "Home Assistant gateway", icon: "router", tab: "Smart home", state: super::ssgw::summary },
@@ -35,6 +35,7 @@ const ENTRIES: [Entry; 14] = [
     Entry { page: "phoneremote", label: "Phone remote", icon: "smartphone", tab: "TV & network", state: super::phone_remote::summary },
     Entry { page: "gaming", label: "Gaming", icon: "gamepad-2", tab: "TV & network", state: super::gaming::summary },
     Entry { page: "beszel", label: "Beszel", icon: "gauge", tab: "TV & network", state: super::beszel::summary },
+    Entry { page: "ready", label: "Ready to watch", icon: "film", tab: "Sound & media", state: super::ready::summary },
 ];
 
 pub fn page() -> Page {

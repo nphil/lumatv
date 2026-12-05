@@ -118,6 +118,7 @@ pub mod paneldim;
 pub mod picture;
 pub mod privacy;
 pub mod profiles;
+pub mod ready;
 pub mod receiver;
 pub mod receiver_plugin;
 mod receiver_settings;
