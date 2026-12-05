@@ -231,7 +231,7 @@ STUB_NATIVE_COMM=lumatv-homestub; HS_KIND="$STATE/homestub-kind"
 export HOME_APP_DIR STUB_STAGE STUB_NATIVE_STAGE
 '''
         shared = constants("HOME_PKILL_PATTERN", "HOME_LAUNCH_URI", "HOME_LAUNCH_PARAMS", "HOME_APP_ID", "BD_FLAG", "BD_PENDING", "BD_STRIKES",
-                           "BD_MAX_STRIKES", "BD_HOME_TRIES", "BD_WATCH_SECS", "BD_WATCH_MAX", "BD_WAKE_SECS", "BD_WAKE_GRACE", "BD_LEAVE_TRIES", "INPUT_APP_IDS") + '\nBD_EARLY="$FAKE/early"\nBD_WORKER_MARK="$FAKE/worker"\nESCAPE_BOOT="$FAKE/escape-boot"\nLAST_FG_FILE="$FAKE/last-fg"'
+                           "BD_MAX_STRIKES", "BD_HOME_TRIES", "BD_WATCH_SECS", "BD_WATCH_MAX", "BD_WAKE_SECS", "BD_WAKE_GRACE", "BD_LEAVE_TRIES", "INPUT_APP_IDS") + '\nBD_EARLY="$FAKE/early"\nBD_WORKER_MARK="$FAKE/worker"\nESCAPE_BOOT="$FAKE/escape-boot"\nBOOTD_LOG="$FAKE/bootd.log"'
         functions = "\n".join(function(n) for n in names)
         if real_stub:
             functions = functions.replace('mount 2>/dev/null | grep -qF -- " on $1 type "', 'grep -qF -- " on $1 type " "$FAKE/mounts"')
@@ -394,10 +394,10 @@ export HOME_APP_DIR STUB_STAGE STUB_NATIVE_STAGE
         self.assertIn("no stub for this boot", self.logged())
 
     def leave(self, was_in_front, input_up=True, **env):
-        """The early step with SAM's record of the foreground before the restart, and bootd's input app up or not."""
+        """The early step with bootd's record of what was in front before the restart, and bootd's input app up or not."""
         self.flag()
         if was_in_front is not None:
-            self.put("last-fg", '{"appId":"%s"}\n' % was_in_front)
+            self.put("bootd.log", "INFO(  9.9) : BootSequencer) Create\nDEBUG( 10.28) : Event) Add new event : 'Last App AppId' [Status : trigger] \"%s\"\n" % was_in_front)
         if input_up:
             self.put("input-running", "com.webos.app.hdmi2")
         return self.boot(**env)
