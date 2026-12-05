@@ -401,9 +401,14 @@ impl Smart {
                 self.colours.insert(i.id.clone(), rgb);
             }
         }
-        // what the person asked for that the topic now says is done is no longer needed
-        self.over.retain(|o| base.iter().find(|i| i.id == o.id).is_some_and(|i| i.on != o.on));
-        self.levels.retain(|(id, v, _)| base.iter().find(|i| i.id == *id).is_some_and(|i| i.ctl.brightness != Some(*v)));
+        // what the person asked for stands only until the topic says something of the item: done, or changed by someone else, either way the
+        // topic is newer. It stands over a topic that has not heard of the item yet (the others' changes come by the same topic).
+        let said = |id: &str| match (self.base.iter().find(|i| i.id == id), base.iter().find(|i| i.id == id)) {
+            (Some(old), Some(new)) => old != new,
+            _ => true,
+        };
+        self.over.retain(|o| !said(&o.id));
+        self.levels.retain(|(id, ..)| !said(id));
         self.base = base;
         self.rebuild();
         true
@@ -1388,6 +1393,37 @@ mod tests {
         assert_eq!(s.due_at(), Some(1100 + CONFIRM_MS));
         assert!(s.tick(1100 + CONFIRM_MS));
         assert!(!s.item("light.a").unwrap().on, "eased back to what Home Assistant says");
+    }
+
+    /// A change made elsewhere shows at once, over what the person asked for here and Home Assistant has not yet said; a topic that says
+    /// nothing of the item leaves what was asked standing.
+    #[test]
+    fn a_change_from_outside_wins_over_what_was_asked_here_and_other_items_do_not_clear_it() {
+        let mut s = smart(json!([lamp("light.a", false), lamp("light.b", false)]), Value::Null);
+        s.enter();
+        let Out::Act { seq, .. } = s.key("ok", 1000).unwrap() else { panic!() };
+        s.answered(seq, None, 1100);
+        assert!(s.item("light.a").unwrap().on);
+        assert!(!s.set_topics(&json!({"state": "connected", "tiles": [lamp("light.a", false), lamp("light.b", false)]}), &Value::Null), "same topic");
+        s.set_topics(&json!({"state": "connected", "tiles": [lamp("light.a", false), lamp("light.b", true)]}), &Value::Null);
+        assert!(s.item("light.a").unwrap().on, "another item's change leaves the asked state standing");
+        assert!(s.item("light.b").unwrap().on);
+        // someone else puts the lamp at 30 % while it is still off for the topic: that is newer than the asked-for state
+        let mut dim = lamp("light.a", true);
+        dim["ctl"]["brightness"] = json!(30);
+        s.set_topics(&json!({"state": "connected", "tiles": [dim, lamp("light.b", true)]}), &Value::Null);
+        let a = s.item("light.a").unwrap();
+        assert_eq!((a.on, a.ctl.brightness), (true, Some(30)));
+        assert!(s.due_at().is_none(), "nothing is left standing over the topic");
+        // and a level that was asked is replaced by one set elsewhere
+        let mut s = smart(json!([lamp("light.a", true)]), Value::Null);
+        s.levels.push(("light.a".into(), 80, 1000 + AWAIT_MS));
+        s.rebuild();
+        assert_eq!(s.item("light.a").unwrap().ctl.brightness, Some(80));
+        let mut other = lamp("light.a", true);
+        other["ctl"]["brightness"] = json!(20);
+        s.set_topics(&json!({"state": "connected", "tiles": [other]}), &Value::Null);
+        assert_eq!(s.item("light.a").unwrap().ctl.brightness, Some(20));
     }
 
     #[test]

@@ -736,6 +736,13 @@ impl Card {
     }
 
 
+    /// What each card in the window says of its state, for the tests of what the screen shows.
+    #[cfg(test)]
+    pub fn words_drawn(&self) -> Vec<(String, String)> {
+        let Some(b) = &self.built else { return Vec::new() };
+        b.views.iter().filter_map(|v| v.drawn.as_ref().map(|d| (v.key.clone(), d.words.clone()))).collect()
+    }
+
     /// The cards in front whose lift is made and on the screen.
     pub fn focus_shown(&self, engine: &Engine, at_ns: u64) -> Vec<String> {
         let Some(b) = &self.built else { return Vec::new() };

@@ -3051,6 +3051,47 @@ mod tests {
         }
     }
 
+    /// What another app changes shows in the first frame after the topic arrives, with Home idle or the card entered, and over a change this
+    /// card asked for that Home Assistant has not yet said: nothing waits for a timer.
+    #[test]
+    fn a_change_made_elsewhere_is_drawn_in_the_first_frame_after_its_topic() {
+        let (h, mut kit) = testkit::kit_in(Mode::Dark, 1.0);
+        let mut engine = Engine::new(&kit).expect("an engine");
+        let mut home = smart_home(json!({"state": "connected", "words": "9 things", "tiles": smart_tiles(9)}));
+        let mut s = HomeSurface::new(1000);
+        s.dirs(&testkit::module_dir(), std::path::Path::new("/nonexistent"));
+        s.apply(&mut kit, &mut engine, &mut home, 2300).expect("Home drawn");
+        let words = |s: &HomeSurface, id: &str| -> Option<String> {
+            s.cards.iter().find_map(|c| if let Content::OnHome(oh) = &c.content { oh.words_drawn().into_iter().find(|(k, _)| k == id).map(|(_, w)| w) } else { None })
+        };
+        let said = |level: u8, on: bool| {
+            let mut tiles = smart_tiles(9);
+            tiles[0]["words"] = json!(if on { format!("On \u{b7} {level}%") } else { "Off".to_owned() });
+            tiles[0]["ctl"]["on"] = json!(on);
+            tiles[0]["ctl"]["brightness"] = json!(level);
+            json!({"state": "connected", "words": "9 things", "tiles": tiles})
+        };
+        let mut at = 2400;
+        for (when, level) in [("idle", 20u8), ("again", 70)] {
+            at += 5000;
+            home.update(&Input::Helper { topic: "onhome".into(), data: said(level, true) }, at);
+            s.apply(&mut kit, &mut engine, &mut home, at).expect("the topic drawn");
+            assert_eq!(words(&s, "light.lamp"), Some(format!("On \u{b7} {level}%")), "{when}: the first frame after the topic");
+        }
+        // the card is entered and a toggle is on its way: someone else's change is newer
+        let mut e = enter_smart_card_at(&mut home, "light.lamp", at + 100);
+        e += 100;
+        s.apply(&mut kit, &mut engine, &mut home, e).expect("entered");
+        press(&mut home, "ok", e + 50);
+        e += 100;
+        s.apply(&mut kit, &mut engine, &mut home, e).expect("asked");
+        e += 1000;
+        home.update(&Input::Helper { topic: "onhome".into(), data: said(35, true) }, e);
+        s.apply(&mut kit, &mut engine, &mut home, e).expect("the topic drawn");
+        assert_eq!(words(&s, "light.lamp"), Some("On \u{b7} 35%".to_owned()), "entered, over what was asked");
+        std::mem::forget(h);
+    }
+
     /// A long card with every kind, walked down to its end and back, stays inside what the scene may hold (512 layers, 256 groups, 64 tracks).
     #[test]
     fn a_full_smart_home_card_walked_to_its_end_stays_inside_the_scene_limits() {
