@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-UniFi no longer reports "multiple devices are using the same IP address" for the TV after a restart: the boot step limits ARP answers to the interface that owns each address before the network comes up, instead of when the helper's guard starts.
+UniFi no longer reports "multiple devices are using the same IP address" for the TV after a restart: the boot step limits ARP answers to the interface that owns each address before the network comes up, instead of when the helper's guard starts. LAN traffic now leaves through the wired interface with its address: while Wi-Fi shares the subnet, its connected route is kept 100 metric steps behind the wire's.
 
 After a restart the TV no longer opens the last HDMI input and wakes the device behind it while LumaTV loads: Home is the first thing on screen, unless an input was what was on screen before the restart.
 

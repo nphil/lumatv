@@ -20,7 +20,7 @@ pub fn uptime_ms() -> Result<u64> {
     Ok((time.tv_sec as u64).saturating_mul(1_000) + time.tv_nsec as u64 / 1_000_000)
 }
 
-fn ip(args: &[String]) -> Result<String> {
+pub(crate) fn ip(args: &[String]) -> Result<String> {
     let output = Command::new("/sbin/ip").arg("-4").args(args).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
     if !output.status.success() { return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()); }
     String::from_utf8(output.stdout).map_err(|e| e.to_string())
@@ -122,7 +122,7 @@ impl Linux {
     }
 }
 
-fn hex_address(s: &str) -> Option<Ipv4Addr> { Some(Ipv4Addr::from(u32::from_str_radix(s, 16).ok()?.to_le_bytes())) }
+pub(crate) fn hex_address(s: &str) -> Option<Ipv4Addr> { Some(Ipv4Addr::from(u32::from_str_radix(s, 16).ok()?.to_le_bytes())) }
 
 pub fn default_route(table: &str) -> Option<(String, Ipv4Addr)> {
     let mut best: Option<(u32, String, Ipv4Addr)> = None;
