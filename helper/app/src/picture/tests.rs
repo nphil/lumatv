@@ -10,6 +10,10 @@ struct State {
     values: BTreeMap<String, BTreeMap<String, String>>,
     mode_writes: Vec<String>,
     key_writes: usize,
+    /// Reads of the picture in force, mode writes tried, and mode writes to fail with a timeout before one goes through.
+    reads: usize,
+    attempts: usize,
+    fail_writes: usize,
 }
 
 #[derive(Default)]
@@ -21,6 +25,7 @@ impl Settings for Arc<Tv> {
         let dim = payload.get("dimension");
         if uri == READ_URI {
             let Some(mode) = dim.and_then(|d| d["pictureMode"].as_str()) else {
+                s.reads += 1;
                 return Ok(json!({"returnValue": true, "settings": {"pictureMode": s.mode}, "dimension": {"input": s.input, "dynamicRange": s.range}}));
             };
             let have = s.values.get(mode).cloned().unwrap_or_default();
@@ -39,6 +44,11 @@ impl Settings for Arc<Tv> {
                 }
             }
             None => {
+                s.attempts += 1;
+                if s.fail_writes > 0 {
+                    s.fail_writes -= 1;
+                    return Err("luna-send did not answer".into());
+                }
                 let mode = settings["pictureMode"].as_str().unwrap().to_owned();
                 s.mode.clone_from(&mode);
                 s.mode_writes.push(mode);
@@ -282,21 +292,117 @@ const NETFLIX: &str = "netflix";
 const HOME: &str = "com.webos.app.home";
 
 #[test]
-fn a_video_app_in_front_uses_the_video_slot_until_it_leaves() {
+fn the_app_in_front_is_written_at_once_with_no_read_first() {
     let mut r = Rig::new("eco", Some("eco"), Some("filmMaker"));
+    r.e.set_live(true);
     r.tick(0);
     r.e.set_front(r.at(10_000), Some(NETFLIX.into()));
-    r.tick(10_900);
-    assert!(r.writes().is_empty(), "under APP");
-    r.tick(11_000);
-    r.echo(11_100);
-    assert_eq!(r.writes(), ["filmMaker"], "no playback needed");
+    r.tick(10_000);
+    assert_eq!(r.writes(), ["filmMaker"], "no wait and no playback needed");
+    assert_eq!(r.tv.0.lock().reads, 0, "the subscription says which picture is in force");
+    r.echo(10_040);
     assert_eq!(r.e.active(), Some(Slot::Video));
+    assert_eq!(r.e.status()["last"]["afterFrontMs"], 40);
     r.e.set_front(r.at(20_000), Some(HOME.into()));
-    r.tick(20_199);
-    assert_eq!(r.writes().len(), 1, "under HOME");
-    r.tick(20_200);
-    assert_eq!(r.writes(), ["filmMaker", "eco"], "Home switches 0.2 s after it took the front, not after STOP");
+    r.tick(20_000);
+    assert_eq!(r.writes(), ["filmMaker", "eco"], "Home takes the ui slot as it comes up");
+    // without the subscriptions the picture is read first
+    r.echo(20_040);
+    r.e.set_live(false);
+    r.e.set_front(r.at(30_000), Some(NETFLIX.into()));
+    r.tick(30_000);
+    assert_eq!(r.tv.0.lock().reads, 1);
+    assert_eq!(r.writes().len(), 3);
+}
+
+#[test]
+fn home_is_the_ui_slot_even_while_video_still_plays_behind_it() {
+    let mut r = Rig::new("eco", Some("eco"), Some("filmMaker"));
+    r.e.video(r.at(1_000), film(MARQUEE));
+    r.tick(3_000);
+    r.echo(3_040);
+    assert_eq!(r.writes(), ["filmMaker"]);
+    r.e.set_front(r.at(10_000), Some(HOME.into()));
+    r.tick(10_000);
+    assert_eq!(r.writes(), ["filmMaker", "eco"]);
+    r.echo(10_040);
+    r.tick(30_000);
+    assert_eq!(r.writes().len(), 2);
+}
+
+#[test]
+fn quick_switches_each_write_and_end_in_the_mode_of_the_app_in_front() {
+    let mut r = Rig::new("eco", Some("eco"), Some("filmMaker"));
+    r.e.set_live(true);
+    r.tick(0);
+    for (at, app) in [(0, NETFLIX), (50, HOME), (100, NETFLIX), (150, HOME)] {
+        r.e.set_front(r.at(10_000 + at), Some(app.into()));
+        r.tick(10_000 + at);
+        r.echo(10_000 + at + 20);
+    }
+    assert_eq!(r.writes(), ["filmMaker", "eco", "filmMaker", "eco"], "no wait, no rate limit");
+    assert_eq!(r.e.active(), Some(Slot::Ui));
+}
+
+#[test]
+fn a_change_of_mind_overtakes_the_write_in_flight_and_its_echo_is_not_a_choice() {
+    let mut r = Rig::new("eco", Some("eco"), Some("filmMaker"));
+    r.e.set_live(true);
+    r.tick(0);
+    r.e.set_front(r.at(10_000), Some(NETFLIX.into()));
+    r.tick(10_000);
+    // the launch is cancelled before the TV has shown the first mode
+    r.e.set_front(r.at(10_030), Some(HOME.into()));
+    r.tick(10_030);
+    assert_eq!(r.writes(), ["filmMaker", "eco"], "the write in flight does not hold the second back");
+    r.e.picture(r.at(10_050), ctx("filmMaker"));
+    r.tick(10_050);
+    r.e.picture(r.at(10_070), ctx("eco"));
+    r.tick(15_000);
+    assert_eq!(r.writes().len(), 2, "nothing is written again once the last shows");
+    assert_eq!(r.e.active(), Some(Slot::Ui));
+    assert_eq!(r.e.saved().ui.as_deref(), Some("eco"));
+    assert_eq!(r.e.saved().video.as_deref(), Some("filmMaker"));
+}
+
+#[test]
+fn a_switch_held_back_by_another_input_is_written_when_the_picture_is_back() {
+    let mut r = Rig::new("eco", Some("eco"), Some("filmMaker"));
+    r.e.set_live(true);
+    r.tick(0);
+    r.e.set_front(r.at(10_000), Some(NETFLIX.into()));
+    r.tick(10_000);
+    r.echo(10_020);
+    r.e.picture(r.at(10_100), Context { mode: "filmMaker".into(), input: "hdmi2".into(), range: "sdr".into() });
+    r.e.set_front(r.at(10_200), Some(HOME.into()));
+    r.tick(10_200);
+    assert_eq!(r.writes(), ["filmMaker"], "an HDMI picture is LG's");
+    r.e.picture(r.at(10_300), ctx("filmMaker"));
+    r.tick(10_300);
+    assert_eq!(r.writes(), ["filmMaker", "eco"], "asked for 0.1 s ago: not held to the 2 s between re-asserts");
+}
+
+#[test]
+fn a_failed_write_is_tried_again_soon_and_the_third_failure_waits_a_minute() {
+    let mut r = Rig::new("eco", Some("eco"), Some("filmMaker"));
+    r.e.set_live(true);
+    r.tick(0);
+    r.tv.0.lock().fail_writes = 3;
+    r.e.set_front(r.at(10_000), Some(NETFLIX.into()));
+    let attempts = |r: &Rig| r.tv.0.lock().attempts;
+    r.tick(10_000);
+    r.tick(10_499);
+    assert_eq!(attempts(&r), 1, "RETRY");
+    r.tick(10_500);
+    r.tick(11_499);
+    assert_eq!(attempts(&r), 2, "twice RETRY");
+    r.tick(11_500);
+    r.tick(71_499);
+    assert_eq!(attempts(&r), 3, "BACKOFF");
+    assert!(r.e.status()["error"].is_string());
+    r.tick(71_500);
+    assert_eq!(r.writes(), ["filmMaker"]);
+    assert!(r.e.status()["error"].is_null());
 }
 
 #[test]
@@ -314,42 +420,16 @@ fn another_app_after_a_video_app_still_waits_the_full_stop() {
 }
 
 #[test]
-fn home_after_another_app_counts_its_hold_from_the_moment_it_took_the_front() {
+fn home_after_another_app_takes_the_ui_slot_without_waiting_for_stop() {
     let mut r = Rig::new("eco", Some("eco"), Some("filmMaker"));
     r.tick(0);
     r.e.set_front(r.at(10_000), Some(NETFLIX.into()));
     r.tick(11_000);
     r.echo(11_100);
     r.e.set_front(r.at(20_000), Some("com.example.settings".into()));
-    r.e.set_front(r.at(22_950), Some(HOME.into()));
-    r.tick(23_000);
-    assert_eq!(r.writes(), ["filmMaker"], "STOP is over, but Home has only just come up");
-    r.tick(23_149);
-    assert_eq!(r.writes(), ["filmMaker"]);
-    r.tick(23_150);
+    r.e.set_front(r.at(22_000), Some(HOME.into()));
+    r.tick(22_000);
     assert_eq!(r.writes(), ["filmMaker", "eco"]);
-}
-
-#[test]
-fn a_quick_pass_through_another_app_writes_nothing() {
-    let mut r = Rig::new("eco", Some("eco"), Some("filmMaker"));
-    r.tick(0);
-    r.e.set_front(r.at(10_000), Some(NETFLIX.into()));
-    r.e.set_front(r.at(10_500), Some(HOME.into()));
-    r.e.set_front(r.at(10_800), Some(NETFLIX.into()));
-    r.tick(11_700);
-    assert!(r.writes().is_empty(), "the debounce restarted");
-    r.tick(11_800);
-    r.echo(11_900);
-    assert_eq!(r.writes(), ["filmMaker"]);
-    // Home for less than its hold and back: neither switch back nor a second write
-    r.e.set_front(r.at(20_000), Some(HOME.into()));
-    r.tick(20_150);
-    r.e.set_front(r.at(20_190), Some(NETFLIX.into()));
-    for ms in [20_199, 20_500, 21_500, 22_500, 24_000, 30_000] {
-        r.tick(ms);
-    }
-    assert_eq!(r.writes(), ["filmMaker"]);
 }
 
 #[test]

@@ -3,12 +3,15 @@
 //!
 //! LG keeps one picture mode per input and dynamic range (`pictureMode`'s dimension is `[input, dynamicRange]`), and LumaTV, Home
 //! and every app share the input `default`. So the colourful shell and a film in Marquee or Netflix get the same mode unless
-//! something switches it. This module does: a video app in front ([`VIDEO_APPS`] with theme.json's `apps.video`, for [`APP`]) or
-//! SDR video playing full screen in any other app (for [`PLAY`]) switches to the `video` slot's mode. Home (or another LumaTV
-//! surface) taking the front without either switches back to the `ui` slot's after [`HOME`], the compositor's return animation;
-//! any other app in front waits [`STOP`]. HDMI inputs and Live TV have inputs of their own and keep LG's memory; HDR and Dolby Vision
-//! have their own range and are LG's; nothing is switched while a game is in front or LG's Game mode is in force. A mode the
-//! owner picks while a slot is in force (LG's menu, Quick Settings, Settings) becomes that slot's.
+//! something switches it. This module does, the moment the app in front changes, so that the write lands while the compositor's
+//! transition still covers the screen: a video app in front ([`VIDEO_APPS`] with theme.json's `apps.video`) switches to the `video`
+//! slot's mode, Home (or another LumaTV surface) to the `ui` slot's. In any other app, SDR video playing full screen for [`PLAY`]
+//! switches to the `video` slot's mode and [`STOP`] without it back. The app in front is the compositor's own foreground push,
+//! not SAM's, which is about 50 ms later. One write is in flight at a time: a change of mind meanwhile is written when the first
+//! shows in the subscription, so quick switches, a cancelled launch and a failed call all end in the mode of the app in front.
+//! HDMI inputs and Live TV have inputs of their own and keep LG's memory; HDR and Dolby Vision have their own range and are LG's;
+//! nothing is switched while a game is in front or LG's Game mode is in force. A mode the owner picks while a slot is in force
+//! (LG's menu, Quick Settings, Settings) becomes that slot's.
 //!
 //! A preset is a mode and the keys LumaTV writes into it ([`PRESETS`]); each preset has a mode of its own, so a switch is one
 //! `pictureMode` write and keys the owner changes later stay. Every value a preset replaces is journalled in `picture.json` of
@@ -37,6 +40,9 @@ const WRITE_URI: &str = "luna://com.webos.service.settings/setSystemSettings";
 const PICTURE_PAYLOAD: &str = r#"{"category":"picture","keys":["pictureMode"],"subscribe":true}"#;
 const VIDEO_URI: &str = "luna://com.webos.service.videooutput/getStatus";
 const VIDEO_PAYLOAD: &str = r#"{"subscribe":true}"#;
+/// The compositor's own foreground push, which SAM follows too: the app in front the moment the scene changes.
+const FRONT_URI: &str = "luna://com.webos.surfacemanager/getForegroundAppInfo";
+const FRONT_PAYLOAD: &str = r#"{"extraInfo":true,"subscribe":true}"#;
 /// The input LG files LumaTV's and every app's picture under.
 pub const APPS_INPUT: &str = "default";
 /// LG's Game mode (Game Optimizer, ALLM): its low-latency processing is left alone.
@@ -46,12 +52,6 @@ const LG_GAME: &str = "game";
 pub const PLAY: Duration = Duration::from_secs(2);
 /// No playback this long switches back: a seek, a rebuffer or the gap to the next episode does not.
 pub const STOP: Duration = Duration::from_secs(3);
-/// Home in front this long, with neither playback nor a video app, switches back to the ui slot at once: long enough that a
-/// pass through Home to another app writes nothing (the compositor's own leave animation is 180 ms), short enough that the
-/// shell is already in its own mode by the time the person looks at it.
-pub const HOME: Duration = Duration::from_millis(200);
-/// A video app in front this long switches to the video slot: a quick pass through it to another app changes nothing.
-pub const APP: Duration = Duration::from_secs(1);
 /// The streaming and player apps whose whole time in front, menus included, belongs to the video slot. Ids are from the TV's own
 /// app list (docs/research/arch/x4), Marquee's from its install; Jellyfin's is the jellyfin-webos app id. Add or remove one per
 /// profile with `apps.video` of theme.json: `{"add": ["app.id"], "remove": ["netflix"]}`.
@@ -89,10 +89,13 @@ pub const VIDEO_APPS: [&str; 28] = [
 pub const SETTLE: Duration = Duration::from_secs(5);
 /// How long a mode write has to show in the subscription before it counts as not taken.
 const ECHO: Duration = Duration::from_secs(4);
-/// At least this long between mode writes, and at most [`PER_MINUTE`] in a minute.
+/// A re-assert (the mode taken away while the app in front is the same) waits this long after a write, and at most [`PER_MINUTE`]
+/// a minute: a fight with LG's own switching ends in a few writes. A switch the app in front asks for is not limited.
 const MIN_GAP: Duration = Duration::from_secs(2);
 const PER_MINUTE: usize = 6;
-/// Three writes that did not take stop the switching this long.
+/// A read or write that failed (luna-send timed out, the service refused) is tried again after this long, then twice that long.
+const RETRY: Duration = Duration::from_millis(500);
+/// The third failure in a row, or three writes that did not take, stop the switching this long.
 const BACKOFF: Duration = Duration::from_secs(60);
 /// How often the switch and the game state are read while nothing else happens.
 const POLL: Duration = Duration::from_secs(5);
@@ -312,6 +315,20 @@ pub enum Cmd {
     Restore(String),
 }
 
+/// A mode write waiting to show in the subscription.
+struct Pending {
+    mode: String,
+    at: Instant,
+    /// How long after the app in front changed the write went out, for a switch that change asked for.
+    after_front: Option<Duration>,
+    /// How long luna-send took to return.
+    call: Duration,
+}
+
+fn ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
 pub struct Engine {
     tv: Box<dyn Settings + Send>,
     saved: Saved,
@@ -325,21 +342,30 @@ pub struct Engine {
     /// The app in front, and whether it is a video app (and since when that has been so); `None` before it is first known.
     front: Option<String>,
     front_video: Option<(bool, Instant)>,
-    /// When the app in front last changed: [`HOME`] is counted from it.
+    /// When the app in front last changed.
     front_since: Option<Instant>,
     /// theme.json's `apps.video`: apps added to and removed from [`VIDEO_APPS`].
     video_add: Vec<String>,
     video_remove: Vec<String>,
     active: Option<Slot>,
-    /// A mode write waiting to show in the subscription.
-    pending: Option<(String, Instant)>,
+    /// A mode write waiting to show in the subscription: the TV counts as being in that mode meanwhile.
+    pending: Option<Pending>,
+    /// The slot changed and its mode is not in force yet. That write goes out at once and is not rate limited, however long a
+    /// block (another input, HDR) or a failed call delays it.
+    switching: bool,
+    /// The subscriptions are up: the picture in force is what their last answer said, so a switch needs no read first.
+    live: bool,
     settle_until: Option<Instant>,
     writes: VecDeque<Instant>,
     misses: u32,
+    /// Reads and writes that failed in a row.
+    fails: u32,
     hold_until: Option<Instant>,
     separate: bool,
     game: bool,
     error: Option<String>,
+    /// The latest switch's timing, for the status.
+    last: Option<Value>,
 }
 
 impl Engine {
@@ -365,6 +391,10 @@ impl Engine {
             hold_until: None,
             separate,
             game: false,
+            live: false,
+            switching: false,
+            fails: 0,
+            last: None,
             error: None,
         }
     }
@@ -405,16 +435,6 @@ impl Engine {
         self.front.as_deref().is_some_and(|a| !a.is_empty() && self.is_ours(a))
     }
 
-    /// The moment and the wait for the ui slot, once neither playback nor a video app holds the video slot: [`HOME`] after Home
-    /// took the front, else [`STOP`] after the last of them ended.
-    fn ui_due(&self, play_since: Instant, app_since: Instant) -> (Instant, Duration) {
-        let ended = play_since.max(app_since);
-        match self.front_since {
-            Some(at) if self.front_is_ours() => (ended.max(at), HOME),
-            _ => (ended, STOP),
-        }
-    }
-
     fn refresh_front(&mut self, now: Instant) {
         let video = self.front.as_deref().is_some_and(|a| self.is_video_app(a));
         if self.front_video.is_none_or(|(was, _)| was != video) {
@@ -422,7 +442,7 @@ impl Engine {
         }
     }
 
-    /// The app in front, from the foreground-priority topic (`None` when none is).
+    /// The app in front, from the compositor's foreground push (`None` when none is).
     pub fn set_front(&mut self, now: Instant, app: Option<String>) {
         if self.front != app {
             self.front_since = Some(now);
@@ -443,9 +463,13 @@ impl Engine {
     /// The picture subscription's answer, or a read's.
     pub fn picture(&mut self, now: Instant, ctx: Context) {
         let prev = self.ctx.replace(ctx.clone());
-        if self.pending.as_ref().is_some_and(|(m, _)| *m == ctx.mode) {
-            self.pending = None;
+        if let Some(p) = self.pending.take_if(|p| p.mode == ctx.mode) {
             self.misses = 0;
+            let shown = now.saturating_duration_since(p.at);
+            self.last = Some(json!({"mode": p.mode, "afterFrontMs": p.after_front.map(|a| ms(a + shown)), "callMs": ms(p.call), "shownMs": ms(shown)}));
+            if let Some(a) = p.after_front {
+                crate::log_info!("picture: {} showed {} ms after the app in front changed (call {} ms)", p.mode, ms(a + shown), ms(p.call));
+            }
             return;
         }
         if self.saved.video.is_none() && ctx.ours() && ctx.mode != LG_GAME {
@@ -489,6 +513,11 @@ impl Engine {
         self.game = game;
     }
 
+    /// Whether the subscriptions are up.
+    pub fn set_live(&mut self, live: bool) {
+        self.live = live;
+    }
+
     /// The owner's switch. Turning it off puts the video slot's mode back as the one mode.
     pub fn set_separate(&mut self, now: Instant, on: bool) {
         if self.separate == on {
@@ -501,16 +530,19 @@ impl Engine {
         }
     }
 
-    /// The video slot once a video app has been in front for [`APP`] or video has played for [`PLAY`]; the ui slot once neither
-    /// has been so for [`STOP`] (or [`HOME`] with Home in front); otherwise the slot in force.
+    /// What is on screen decides at once: Home (or another LumaTV surface) is the ui slot's, a video app the video slot's. In any
+    /// other app the video slot's once video has played full screen for [`PLAY`], the ui slot's once neither that nor a video app
+    /// has been so for [`STOP`]; otherwise the slot in force.
     fn want(&self, now: Instant) -> Option<Slot> {
         let (playing, play_since) = self.eligible?;
+        if self.front_is_ours() {
+            return Some(Slot::Ui);
+        }
         let (app, app_since) = self.front_video.unwrap_or((false, play_since));
         let held = |since: Instant, wait: Duration| now.saturating_duration_since(since) >= wait;
-        let (ui_since, ui_wait) = self.ui_due(play_since, app_since);
-        if (playing && held(play_since, PLAY)) || (app && held(app_since, APP)) {
+        if app || (playing && held(play_since, PLAY)) {
             Some(Slot::Video)
-        } else if !playing && !app && held(ui_since, ui_wait) {
+        } else if !playing && held(play_since.max(app_since), STOP) {
             Some(Slot::Ui)
         } else {
             self.active
@@ -518,9 +550,7 @@ impl Engine {
     }
 
     pub fn tick(&mut self, now: Instant) {
-        if let Some((_, at)) = &self.pending
-            && now.saturating_duration_since(*at) >= ECHO
-        {
+        if self.pending.as_ref().is_some_and(|p| now.saturating_duration_since(p.at) >= ECHO) {
             self.pending = None;
             self.misses += 1;
             if self.misses >= 3 {
@@ -535,8 +565,9 @@ impl Engine {
         {
             self.active = Some(want);
             self.settle_until = Some(now + SETTLE);
+            self.switching = true;
         }
-        if !self.separate || self.hold_until.is_some_and(|t| now < t) || self.pending.is_some() {
+        if !self.separate || self.hold_until.is_some_and(|t| now < t) {
             return;
         }
         let Some(slot) = self.active else { return };
@@ -552,15 +583,26 @@ impl Engine {
                 }
             }
         }
-        if let Some(mode) = self.saved.slot(slot).cloned() {
+        // a write in flight for this very mode is waited for; one for another mode is overtaken at once
+        if let Some(mode) = self.saved.slot(slot).cloned()
+            && !self.pending.as_ref().is_some_and(|p| p.mode == mode)
+        {
             self.go(now, &mode, false);
         }
     }
 
+    /// A failed call is tried again after [`RETRY`], then twice that; the third in a row waits [`BACKOFF`].
     fn fail(&mut self, now: Instant, e: String) {
         crate::log_warn!("picture: {e}");
         self.error = Some(e);
-        self.hold_until = Some(now + BACKOFF);
+        self.fails += 1;
+        let wait = if self.fails >= 3 {
+            self.fails = 0;
+            BACKOFF
+        } else {
+            RETRY * self.fails
+        };
+        self.hold_until = Some(now + wait);
     }
 
     /// Why nothing is switched now, if so.
@@ -592,34 +634,52 @@ impl Engine {
         self.writes.len() < PER_MINUTE && self.writes.back().is_none_or(|t| now.saturating_duration_since(*t) >= MIN_GAP)
     }
 
-    /// Switches to `mode` when the apps' SDR picture is in force and it is another; `asked` is the owner's request (no rate limit).
-    fn go(&mut self, now: Instant, mode: &str, asked: bool) {
-        if self.blocked().is_some() || self.ctx.as_ref().is_none_or(|c| c.mode == mode) {
+    /// Switches to `mode` when the apps' SDR picture is in force and it is another. `owner` is the owner's request: no rate limit,
+    /// and the picture read first. A switch the app in front asks for goes out at once, without the read while the subscriptions
+    /// are up; a re-assert waits for the rate limit and reads first.
+    fn go(&mut self, now: Instant, mode: &str, owner: bool) {
+        // the write in flight counts as in force: the subscription has not shown it yet
+        let Some(in_force) = self.pending.as_ref().map(|p| p.mode.as_str()).or(self.ctx.as_ref().map(|c| c.mode.as_str())) else {
+            return;
+        };
+        let same = in_force == mode;
+        if same {
+            self.switching = false;
+        }
+        if same || self.blocked().is_some() {
             return;
         }
-        if !asked && !self.rate_ok(now) {
+        if !owner && !self.switching && !self.rate_ok(now) {
             return;
         }
-        // read the picture in force first: the input or range may have changed since the last answer, and an unpinned write lands
-        // wherever the TV is now
-        match self.tv.call(READ_URI, &json!({"category": "picture", "keys": ["pictureMode"]})).ok().as_ref().and_then(Context::parse) {
-            Some(fresh) => {
-                let stop = !fresh.ours() || fresh.mode == mode || fresh.mode == LG_GAME;
-                self.ctx = Some(fresh);
-                if stop {
-                    return;
+        let after_front = if self.switching && !owner { self.front_since.map(|f| now.saturating_duration_since(f)) } else { None };
+        if owner || !self.switching || !self.live {
+            // read the picture in force first: the input or range may have changed since the last answer, and an unpinned write
+            // lands wherever the TV is now
+            match self.tv.call(READ_URI, &json!({"category": "picture", "keys": ["pictureMode"]})).ok().as_ref().and_then(Context::parse) {
+                Some(fresh) => {
+                    let stop = !fresh.ours() || fresh.mode == mode || fresh.mode == LG_GAME;
+                    self.ctx = Some(fresh);
+                    if stop {
+                        return;
+                    }
                 }
+                None => return self.fail(now, "the TV did not say which picture mode is in force".into()),
             }
-            None => return self.fail(now, "the TV did not say which picture mode is in force".into()),
         }
         // unpinned, as Quick Settings writes it: a write carrying the old mode's dimension left the TV on the old mode (r19w)
         let write = json!({"category": "picture", "settings": {"pictureMode": mode}});
         self.writes.push_back(now);
-        match self.tv.call(WRITE_URI, &write) {
+        let started = Instant::now();
+        let result = self.tv.call(WRITE_URI, &write);
+        let call = started.elapsed();
+        match result {
             Ok(r) if r.get("returnValue").and_then(Value::as_bool) != Some(false) => {
                 crate::log_info!("picture: {mode} for the {} slot", self.active.map_or("video", Slot::name));
-                self.pending = Some((mode.to_owned(), now));
+                self.pending = Some(Pending { mode: mode.to_owned(), at: now, after_front, call });
                 self.error = None;
+                self.fails = 0;
+                self.switching = false;
             }
             Ok(r) => self.fail(now, format!("the TV refused {mode}: {}", r.get("errorText").and_then(Value::as_str).unwrap_or("refused"))),
             Err(e) => self.fail(now, e),
@@ -715,26 +775,24 @@ impl Engine {
         }
     }
 
-    /// When the next thing is due: a debounce ending, a write's echo, the settle, the hold or the rate limit.
+    /// When the next thing is due: playback or its absence long enough, a write's echo, the settle, the hold or the rate limit.
     pub fn next(&self, now: Instant) -> Option<Instant> {
         let mut due: Vec<Instant> = Vec::new();
-        if let Some((playing, play_since)) = self.eligible {
+        if let Some((playing, play_since)) = self.eligible
+            && !self.front_is_ours()
+        {
             let (app, app_since) = self.front_video.unwrap_or((false, play_since));
-            if self.active != Some(Slot::Video) {
-                if playing {
+            if !app {
+                if playing && self.active != Some(Slot::Video) {
                     due.push(play_since + PLAY);
                 }
-                if app {
-                    due.push(app_since + APP);
+                if !playing && self.active != Some(Slot::Ui) {
+                    due.push(play_since.max(app_since) + STOP);
                 }
             }
-            if !playing && !app && self.active != Some(Slot::Ui) {
-                let (since, wait) = self.ui_due(play_since, app_since);
-                due.push(since + wait);
-            }
         }
-        if let Some((_, at)) = &self.pending {
-            due.push(*at + ECHO);
+        if let Some(p) = &self.pending {
+            due.push(p.at + ECHO);
         }
         due.extend(self.settle_until);
         due.extend(self.hold_until);
@@ -764,6 +822,7 @@ impl Engine {
             "front": self.front.as_deref().map(|a| json!({"app": a, "video": self.front_video.is_some_and(|(v, _)| v)})),
             "hold": self.hold(),
             "error": self.error,
+            "last": self.last,
         })
     }
 }
@@ -802,23 +861,6 @@ impl Theme {
             list.into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
         };
         Self { separate: doc.pointer("/system/separatePicture").and_then(Value::as_bool) != Some(false), video_add: ids("add"), video_remove: ids("remove") }
-    }
-}
-
-/// The app in front, sent to the thread when it changes so that a switch of app is not left to the poll.
-fn watch_front(hub: &crate::hub::Hub, stop: &crate::control::Stop, tx: &mpsc::Sender<Msg>) {
-    let topics = [crate::app_priority::TOPIC.to_owned()];
-    let mut last: Option<Option<String>> = None;
-    while !stop.is_set() {
-        let (seq, topic) = hub.topic_at(crate::app_priority::TOPIC);
-        let front = topic.and_then(|a| a.pointer("/front/0").and_then(Value::as_str).map(str::to_owned));
-        if last.as_ref() != Some(&front) {
-            if tx.send(Msg::Front(front.clone())).is_err() {
-                return;
-            }
-            last = Some(front);
-        }
-        hub.wait_events(Some(seq), None, Some(&topics), POLL);
     }
 }
 
@@ -874,18 +916,12 @@ fn run(ctx: &Ctx, remote: &Remote) {
     let mut engine = Engine::new(Box::new(LunaSource::new(&luna)), load(&path), Some(path), ctx.config.brand_app_id.iter().cloned().collect(), switches.separate);
     engine.set_video_apps(Instant::now(), switches.video_add, switches.video_remove);
     remote.0.lock().replace(tx.clone());
-    {
-        let (hub, stop, tx) = (ctx.hub.clone(), ctx.stop.clone(), tx.clone());
-        if let Err(e) = thread::Builder::new().name("picture-front".to_owned()).stack_size(128 * 1024).spawn(move || watch_front(&hub, &stop, &tx)) {
-            crate::log_warn!("picture: watching the app in front: {e}");
-        }
-    }
     let mut follows: Vec<crate::luna::Follow> = Vec::new();
     let mut retry_at: Option<Instant> = None;
     let mut looked = Instant::now();
     loop {
         let now = Instant::now();
-        if follows.len() != 2 || !follows.iter().all(crate::luna::Follow::alive) {
+        if follows.len() != 3 || !follows.iter().all(crate::luna::Follow::alive) {
             follows.clear();
             if retry_at.is_none_or(|t| now >= t) {
                 match subscribe(&luna, &tx) {
@@ -895,6 +931,7 @@ fn run(ctx: &Ctx, remote: &Remote) {
                 retry_at = Some(now + Duration::from_secs(10));
             }
         }
+        engine.set_live(follows.len() == 3);
         let wait = engine.next(now).map_or(POLL, |t| t.saturating_duration_since(now)).min(POLL);
         match rx.recv_timeout(wait) {
             Ok(Msg::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -946,7 +983,19 @@ fn subscribe(luna: &str, tx: &mpsc::Sender<Msg>) -> std::io::Result<Vec<crate::l
             }
         }),
     )?;
-    Ok(vec![picture, video])
+    let front_tx = tx.clone();
+    let front = crate::luna::Follow::start(
+        "picture-front",
+        luna,
+        FRONT_URI,
+        FRONT_PAYLOAD,
+        Box::new(move |reply| {
+            if let Some(front) = crate::app_priority::lg::front(reply) {
+                let _ = front_tx.send(Msg::Front(front.into_iter().next()));
+            }
+        }),
+    )?;
+    Ok(vec![picture, video, front])
 }
 
 #[cfg(test)]
