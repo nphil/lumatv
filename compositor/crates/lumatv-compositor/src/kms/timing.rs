@@ -16,6 +16,8 @@ use crate::refresh::Measure;
 const RATES_HZ: [f64; 11] = [23.976, 24.0, 25.0, 29.97, 30.0, 48.0, 50.0, 59.94, 60.0, 100.0, 120.0];
 /// Consecutive flips that must agree on a new period before the pacer is keyed to it.
 const AGREE: usize = 4;
+/// The most refreshes a flip can skip and still read as a skip: a client committing every fifth refresh at 120 Hz (41.7 ms) is not a 24 Hz panel.
+const MAX_SKIPPED: u64 = 6;
 /// How far an interval may sit from a period (or a multiple of it) and still be taken as that period: the stamps on the
 /// set are within 0.05 ms of a refresh, so this is for the clocks, not the jitter.
 const TOLERANCE: f64 = 0.05;
@@ -223,7 +225,7 @@ impl FlipTiming {
         if self.recent.iter().any(|&i| snap(i) != Some(first)) {
             return None;
         }
-        if (1..=4).any(|k| near_multiple(first, self.period_ns, k)) {
+        if (1..=MAX_SKIPPED).any(|k| near_multiple(first, self.period_ns, k)) {
             return None;
         }
         Some(first)
@@ -325,6 +327,14 @@ mod tests {
     }
 
     const P120: u64 = (1e9 / 120.0) as u64;
+
+    #[test]
+    fn a_client_committing_every_fifth_refresh_at_120_is_not_a_24_hz_panel() {
+        let mut t = FlipTiming::new(P120);
+        let out = run(&mut t, 1_000_000_000, 5 * P120, 12);
+        assert!(out.iter().all(|l| l.rate_change.is_none()), "{out:?}");
+        assert_eq!(t.period_ns(), P120);
+    }
 
     /// Flips every `period` from `from`, `n` of them, each of a frame with a `pipeline` from start to ready.
     fn run_costing(t: &mut FlipTiming, from: u64, period: u64, n: usize, pipeline: u64) -> Vec<Landed> {

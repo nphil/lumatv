@@ -1516,6 +1516,10 @@ impl Output for Kms {
         Ok(hz)
     }
 
+    fn pacer_period_ns(&self) -> Option<u64> {
+        Some(self.timing.period_ns())
+    }
+
     fn reset_refresh_measure(&mut self) {
         self.timing.measure = Default::default();
     }

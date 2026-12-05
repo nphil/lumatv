@@ -496,6 +496,11 @@ pub trait Output {
         Ok(hz)
     }
 
+    /// The period the output's pacer is keyed to, ns; `None` without a pacer.
+    fn pacer_period_ns(&self) -> Option<u64> {
+        None
+    }
+
     /// Clear only refresh measurements, without changing output timing.
     fn reset_refresh_measure(&mut self) {}
 

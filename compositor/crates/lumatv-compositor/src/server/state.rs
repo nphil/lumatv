@@ -768,6 +768,7 @@ impl State {
             self.journal(line);
         }
         self.panel_dim_tick(now_ns);
+        self.refresh_guard_tick(now_ns);
         let presented = match self.output.present() {
             Ok(p) => p,
             Err(e) => {

@@ -30,15 +30,39 @@ pub struct Policy {
     pub manual: bool,
     marquee: bool,
     interactive: bool,
+    /// Since when the pacer has been keyed far slower than the mode (CLOCK_MONOTONIC ns), while no video was on screen.
+    slow_since_ns: Option<u64>,
 }
+
+/// How long the pacer may stay keyed far slower than the mode, with no video on screen, before the mode is applied again.
+pub const GUARD_NS: u64 = 3_000_000_000;
 
 impl Policy {
     pub fn new(default_hz: u32) -> Self {
-        Self { default_hz, manual: false, marquee: false, interactive: false }
+        Self { default_hz, manual: false, marquee: false, interactive: false, slow_since_ns: None }
     }
 
     fn target(&self) -> u32 {
         if self.marquee || self.interactive { 120 } else { self.default_hz }
+    }
+
+    /// Whether the mode must be applied again: the pacer's period (`pacer_ns`) has been over 1.5 times the mode's (`mode_ns`) for
+    /// [`GUARD_NS`] with no video on screen. A client that commits every fifth refresh (Marquee's 24 fps hero swaps, 41.7 ms) leaves the
+    /// pacer keyed to a 24 Hz panel while the panel runs 120 Hz (`osd_irq`), and a still screen sends none of the 8 ms flips that would key it
+    /// back; every frame after that is slotted a whole 24 Hz period late. A faster period is a video's own rate (100 Hz after a 25 fps
+    /// film) and is the retime keeper's to follow, not this.
+    pub fn pacer_stuck(&mut self, now_ns: u64, mode_ns: u64, pacer_ns: Option<u64>, video: bool) -> bool {
+        let slow = !video && pacer_ns.is_some_and(|p| p * 2 > mode_ns * 3);
+        if !slow {
+            self.slow_since_ns = None;
+            return false;
+        }
+        let since = *self.slow_since_ns.get_or_insert(now_ns);
+        if now_ns.saturating_sub(since) < GUARD_NS {
+            return false;
+        }
+        self.slow_since_ns = None;
+        true
     }
 }
 
@@ -71,6 +95,19 @@ impl crate::server::state::State {
                     self.shell_sync_topics();
                 },
                 Err(e) => log::warn!("refresh: automatic {hz} Hz refused: {e}"),
+            }
+        }
+    }
+
+    /// Keys the pacer back to the mode in force when it has been stuck at a slower period (`Policy::pacer_stuck`). Each tick.
+    pub fn refresh_guard_tick(&mut self, now_ns: u64) {
+        let pacer = self.output.pacer_period_ns();
+        let video = self.video_on_screen();
+        if self.refresh_policy.pacer_stuck(now_ns, self.config.tick_ns, pacer, video) {
+            let hz = self.config.refresh_hz;
+            match self.refresh_apply(hz) {
+                Ok(_) => self.journal(format!("refresh: the pacer was keyed to {:.1} ms at {hz} Hz with no video up; keyed to the mode again", pacer.unwrap_or(0) as f64 / 1e6)),
+                Err(e) => log::warn!("refresh: re-keying the pacer to {hz} Hz refused: {e}"),
             }
         }
     }
@@ -335,6 +372,35 @@ impl Measure {
             "frames": {"n": self.frames, "late": self.late, "lost": self.lost, "missed": self.missed},
             "pipeline_ms": {"p50": pct(50), "p99": pct(99), "max": (self.pipeline.n() > 0).then(|| ms(self.pipeline.max_ns()))},
         })
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    const P120: u64 = 8_333_333;
+    const P24: u64 = 41_708_375;
+    const S: u64 = 1_000_000_000;
+
+    #[test]
+    fn a_pacer_stuck_at_24_hz_under_a_120_hz_mode_is_keyed_back_after_three_seconds() {
+        let mut p = Policy::new(60);
+        assert!(!p.pacer_stuck(10 * S, P120, Some(P24), false));
+        assert!(!p.pacer_stuck(12 * S, P120, Some(P24), false), "two seconds are not enough");
+        assert!(p.pacer_stuck(13 * S, P120, Some(P24), false));
+        assert!(!p.pacer_stuck(13 * S + 1, P120, Some(P24), false), "the wait starts again after a re-key");
+    }
+
+    #[test]
+    fn a_video_a_matching_period_or_a_faster_one_is_left_alone_and_resets_the_wait() {
+        let mut p = Policy::new(60);
+        assert!(!p.pacer_stuck(10 * S, P120, Some(P24), false));
+        assert!(!p.pacer_stuck(20 * S, P120, Some(P24), true), "a video's own rate");
+        assert!(!p.pacer_stuck(21 * S, P120, Some(P24), false), "the video reset the wait");
+        assert!(!p.pacer_stuck(30 * S, P120, Some(10_000_000), false), "100 Hz is the keeper's");
+        assert!(!p.pacer_stuck(40 * S, P120, Some(P120), false));
+        assert!(!p.pacer_stuck(50 * S, P120, None, false));
     }
 }
 
