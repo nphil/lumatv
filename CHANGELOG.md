@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+UniFi no longer reports "multiple devices are using the same IP address" for the TV after a restart: the boot step limits ARP answers to the interface that owns each address before the network comes up, instead of when the helper's guard starts.
+
 After a restart the TV no longer opens the last HDMI input and wakes the device behind it while LumaTV loads: Home is the first thing on screen, unless an input was what was on screen before the restart.
 
 Home is edited in place: holding OK on a widget starts editing (the widgets wiggle and a toast says so), with no bar over Home. OK on a widget, the dock or the status bar opens its own menu with Move, Resize, Remove and its options; arrows resize on the side pressed and the pointer drags corners; neighbours are pushed aside and glide; every change is kept at once, "Undo changes" puts Home back, and Back or three idle minutes leave. A "+" in the first free space adds widgets or a new dashboard; dashboards are switched, renamed and removed from the profile button.

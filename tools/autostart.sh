@@ -79,6 +79,17 @@ if [ "$1" = "--worker" ]; then
   LUMA_BOOT=1; export LUMA_BOOT
   LUMATV_WAKE_TOKEN=$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr -d '-')
   export LUMATV_WAKE_TOKEN
+  # Wi-Fi and the wire sit on one subnet. Until ARP answers are limited to the interface that owns the address, wlan0 answers for
+  # the wire's address and the router sees it behind two MACs (UniFi's "multiple devices are using the same IP address"). The
+  # helper's arp-guard only starts at about +34 s and waits for Wi-Fi to have its address, so the window is shut here, before the
+  # network comes up at about +17.5 s; `all` and `default` cover every interface, present or added later.
+  arp_set=
+  for arp_knob in arp_ignore=1 arp_announce=2; do
+    for arp_dir in all default; do
+      echo "${arp_knob#*=}" > "/proc/sys/net/ipv4/conf/$arp_dir/${arp_knob%=*}" 2>/dev/null && arp_set="$arp_set $arp_dir/$arp_knob"
+    done
+  done
+  log "arp early:${arp_set:- none set}"
   # LG's system-update block (the Homebrew Channel's flag and its four /etc/hosts names) goes first of all, in parallel with the
   # rest: the channel's own startup.sh binds it at +27 s, the network is up at +22.7 s and the update check runs then, which raised
   # LG's "update now?" alert on the cold boot of 2026-10-29. Only while the channel's flag is set; it does nothing otherwise.
