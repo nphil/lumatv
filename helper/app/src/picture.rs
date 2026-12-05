@@ -27,6 +27,8 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, VecDeque};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
@@ -329,6 +331,56 @@ fn ms(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// The compositor's veil over an arriving card is held while a mode switch is in flight, so the picture changes while the screen is
+/// covered. A write that LG applies in 60 to 280 ms (measured while an app starts) can outlast the veil's own 150 ms to 220 ms.
+pub trait Cover: Send {
+    /// A switch the app in front asked for is about to be written (`true`), or is shown or given up (`false`).
+    fn hold(&mut self, on: bool);
+}
+
+/// [`Cover`] over the compositor's control socket (`picture-wait on|off`), one connection kept while it works. A compositor that is
+/// not there or does not answer in [`COVER_WAIT`] is not waited for: the switch goes ahead uncovered.
+pub struct ControlCover {
+    path: PathBuf,
+    link: Option<BufReader<UnixStream>>,
+}
+
+const COVER_WAIT: Duration = Duration::from_millis(50);
+
+impl ControlCover {
+    pub fn new(path: &str) -> Self {
+        Self { path: path.into(), link: None }
+    }
+
+    fn exchange(&mut self, line: &str) -> io::Result<()> {
+        if self.link.is_none() {
+            let stream = UnixStream::connect(&self.path)?;
+            stream.set_read_timeout(Some(COVER_WAIT))?;
+            stream.set_write_timeout(Some(COVER_WAIT))?;
+            self.link = Some(BufReader::new(stream));
+        }
+        let link = self.link.as_mut().expect("opened above");
+        link.get_mut().write_all(line.as_bytes())?;
+        let mut answer = String::new();
+        link.take(256).read_line(&mut answer)?;
+        if answer.is_empty() { Err(io::ErrorKind::UnexpectedEof.into()) } else { Ok(()) }
+    }
+}
+
+impl Cover for ControlCover {
+    fn hold(&mut self, on: bool) {
+        let line = if on { "picture-wait on\n" } else { "picture-wait off\n" };
+        // a connection kept from before is tried once more on a new one: the compositor may have restarted since
+        let reused = self.link.is_some();
+        if self.exchange(line).is_err() {
+            self.link = None;
+            if reused && self.exchange(line).is_err() {
+                self.link = None;
+            }
+        }
+    }
+}
+
 pub struct Engine {
     tv: Box<dyn Settings + Send>,
     saved: Saved,
@@ -366,6 +418,10 @@ pub struct Engine {
     error: Option<String>,
     /// The latest switch's timing, for the status.
     last: Option<Value>,
+    /// Told when a switch the app in front asked for is in flight, and whether it was: `hold(false)` is sent once, `hold(true)` with every write
+    /// (the compositor lets go of its own after a while, so a second switch is told again).
+    cover: Option<Box<dyn Cover>>,
+    covering: bool,
 }
 
 impl Engine {
@@ -395,6 +451,8 @@ impl Engine {
             switching: false,
             fails: 0,
             last: None,
+            cover: None,
+            covering: false,
             error: None,
         }
     }
@@ -518,6 +576,20 @@ impl Engine {
         self.live = live;
     }
 
+    /// Where the compositor's veil is told about a switch in flight.
+    pub fn set_cover(&mut self, cover: Box<dyn Cover>) {
+        self.cover = Some(cover);
+    }
+
+    fn cover(&mut self, on: bool) {
+        if on || self.covering {
+            self.covering = on;
+            if let Some(cover) = &mut self.cover {
+                cover.hold(on);
+            }
+        }
+    }
+
     /// The owner's switch. Turning it off puts the video slot's mode back as the one mode.
     pub fn set_separate(&mut self, now: Instant, on: bool) {
         if self.separate == on {
@@ -550,6 +622,14 @@ impl Engine {
     }
 
     pub fn tick(&mut self, now: Instant) {
+        self.step(now);
+        // a switch is covered from just before its write until the subscription shows it (or the write failed or was given up)
+        if self.pending.is_none() {
+            self.cover(false);
+        }
+    }
+
+    fn step(&mut self, now: Instant) {
         if self.pending.as_ref().is_some_and(|p| now.saturating_duration_since(p.at) >= ECHO) {
             self.pending = None;
             self.misses += 1;
@@ -670,6 +750,9 @@ impl Engine {
         // unpinned, as Quick Settings writes it: a write carrying the old mode's dimension left the TV on the old mode (r19w)
         let write = json!({"category": "picture", "settings": {"pictureMode": mode}});
         self.writes.push_back(now);
+        if after_front.is_some() {
+            self.cover(true);
+        }
         let started = Instant::now();
         let result = self.tv.call(WRITE_URI, &write);
         let call = started.elapsed();
@@ -915,6 +998,7 @@ fn run(ctx: &Ctx, remote: &Remote) {
     let switches = Theme::read(&theme);
     let mut engine = Engine::new(Box::new(LunaSource::new(&luna)), load(&path), Some(path), ctx.config.brand_app_id.iter().cloned().collect(), switches.separate);
     engine.set_video_apps(Instant::now(), switches.video_add, switches.video_remove);
+    engine.set_cover(Box::new(ControlCover::new(&ctx.config.capture.control)));
     remote.0.lock().replace(tx.clone());
     let mut follows: Vec<crate::luna::Follow> = Vec::new();
     let mut retry_at: Option<Instant> = None;

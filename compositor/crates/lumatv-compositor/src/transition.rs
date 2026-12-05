@@ -41,6 +41,9 @@ pub const VEIL_SETTLE_MS: u32 = 150;
 /// The longest a veil is held after its card has arrived: an input with no signal, a player that never comes, ends in a dissolve to
 /// whatever the plane shows, not a veil that stays.
 pub const VEIL_CAP_MS: u32 = 1500;
+/// The longest a veil waits for the helper's picture-mode switch (`picture-wait` on the control socket): LG applies the mode in 60 to
+/// 280 ms measured while an app switches, so a helper that never says it is done does not keep the veil up for long.
+pub const PICTURE_WAIT_MS: u32 = 400;
 /// How long after a leave has ended the picture's last pose is still handed out by [`Transitions::take_visual`] (a second Home press).
 pub const RECENT_MS: u32 = 600;
 /// The veil's colour, premultiplied RGB (the dark canvas of the active palette, `#191724`); it is opaque.
@@ -421,6 +424,9 @@ pub struct Transitions {
     late_reported: u64,
     /// The windows whose veil was stepped with a hole in this frame (`veil`); [`Transitions::idle_veils`] steps the others.
     veil_seen: Vec<WindowId>,
+    /// When the helper said a picture-mode switch is in flight (`picture-wait on`): a veil is not let go while it is, for [`PICTURE_WAIT_MS`]
+    /// at most, so the picture changes while the screen is covered.
+    picture_wait: Option<u64>,
 }
 
 /// Most apps whose tiles are remembered.
@@ -923,15 +929,25 @@ impl Transitions {
         }
     }
 
-    /// Whether a veil that waits will be due within `within_ns`: its video's settle time (when the hole is there) or its cap. The tick keeps its
-    /// pace until then, so the fade starts on time rather than at a slowed tick.
+    /// The helper says a picture-mode switch is in flight (`on`) or shown (`off`).
+    pub fn set_picture_wait(&mut self, on: bool, now_ns: u64) {
+        self.picture_wait = on.then_some(now_ns);
+    }
+
+    fn picture_waiting(&self, now_ns: u64) -> bool {
+        self.picture_wait.is_some_and(|since| now_ns < since + ns(PICTURE_WAIT_MS))
+    }
+
+    /// Whether a veil that waits will be due within `within_ns`: its video's settle time (when the hole is there) or its cap, or at once while
+    /// it waits for the picture mode. The tick keeps its pace until then, so the fade starts on time rather than at a slowed tick.
     pub fn due_within(&self, now_ns: u64, within_ns: u64) -> bool {
+        let waiting = self.picture_waiting(now_ns);
         self.tracks.iter().any(|t| match t.veil {
             Some(Veil::Hold { hole_ns }) if t.arriving => {
                 let arrived = t.end_ns();
                 let cap = arrived + ns(VEIL_CAP_MS);
                 let due = hole_ns.map_or(cap, |h| arrived.max(h + ns(VEIL_SETTLE_MS)).min(cap));
-                due <= now_ns + within_ns
+                waiting || due <= now_ns + within_ns
             }
             _ => false,
         })
@@ -939,6 +955,7 @@ impl Transitions {
 
     fn veil_step(&mut self, window: WindowId, now_ns: u64, hole: bool) -> Option<VeilNow> {
         let fade_ns = ns(if self.settings.reduced { REDUCED_MS } else { VEIL_FADE_MS });
+        let waiting = self.picture_waiting(now_ns);
         let i = self.tracks.iter().position(|t| t.window == window)?;
         let t = &mut self.tracks[i];
         if !t.arriving {
@@ -959,7 +976,7 @@ impl Transitions {
                     (true, seen) => seen,
                 };
                 t.veil = Some(Veil::Hold { hole_ns });
-                let settled = hole_ns.is_some_and(|h| now_ns >= arrived_ns && now_ns >= h + ns(VEIL_SETTLE_MS));
+                let settled = !waiting && hole_ns.is_some_and(|h| now_ns >= arrived_ns && now_ns >= h + ns(VEIL_SETTLE_MS));
                 let capped = now_ns >= arrived_ns + ns(VEIL_CAP_MS);
                 if settled || capped {
                     if !settled {

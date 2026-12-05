@@ -237,6 +237,39 @@ fn a_card_on_the_video_plane_arrives_on_a_veil_that_fades_once_the_video_has_had
 }
 
 #[test]
+fn a_veil_waits_for_the_picture_mode_the_helper_is_switching() {
+    let mut t = on();
+    t.begin(Kind::Launch, 0, Some(party(2, "com.webos.app.hdmi2", true)), None, &[(WindowId(1), FULL)]);
+    let w = WindowId(2);
+    t.set_picture_wait(true, 3 * MS);
+    assert_eq!(t.veil(w, 83 * MS, true).map(|v| v.alpha), Some(1.0));
+    // arrived and the video's 150 ms are over at 233 ms, but the picture is not
+    assert!(t.due_within(240 * MS, 0), "the tick keeps its pace while the veil waits");
+    for ms in [233, 260, 300] {
+        assert_eq!(t.veil(w, ms * MS, true).map(|v| v.alpha), Some(1.0), "held at {ms} ms");
+    }
+    // shown: the fade starts on the next frame, at full
+    t.set_picture_wait(false, 310 * MS);
+    assert_eq!(t.veil(w, 311 * MS, true).map(|v| v.alpha), Some(1.0));
+    let half = t.veil(w, (311 + 90) * MS, true).unwrap().alpha;
+    assert!((half - 0.5).abs() < 0.01, "{half}");
+    assert_eq!(t.stats.veil_caps, 0);
+}
+
+#[test]
+fn a_helper_that_never_says_the_picture_is_shown_holds_the_veil_only_so_long() {
+    let mut t = on();
+    t.begin(Kind::Launch, 0, Some(party(2, "com.webos.app.hdmi2", true)), None, &[(WindowId(1), FULL)]);
+    let w = WindowId(2);
+    t.set_picture_wait(true, 3 * MS);
+    t.veil(w, 83 * MS, true);
+    assert_eq!(t.veil(w, 402 * MS, true).map(|v| v.alpha), Some(1.0), "held until 403 ms");
+    assert_eq!(t.veil(w, 403 * MS, true).map(|v| v.alpha), Some(1.0), "the fade starts at full");
+    let half = t.veil(w, (403 + 90) * MS, true).unwrap().alpha;
+    assert!((half - 0.5).abs() < 0.01, "{half}");
+}
+
+#[test]
 fn a_veil_is_not_held_for_ever() {
     let mut t = on();
     t.begin(Kind::Launch, 0, Some(party(2, "com.webos.app.hdmi3", true)), None, &[(WindowId(1), FULL)]);

@@ -14,6 +14,8 @@ struct State {
     reads: usize,
     attempts: usize,
     fail_writes: usize,
+    /// What the compositor was told and what was written, in order.
+    events: Vec<String>,
 }
 
 #[derive(Default)]
@@ -45,16 +47,26 @@ impl Settings for Arc<Tv> {
             }
             None => {
                 s.attempts += 1;
+                let mode = settings["pictureMode"].as_str().unwrap().to_owned();
+                s.events.push(format!("write {mode}"));
                 if s.fail_writes > 0 {
                     s.fail_writes -= 1;
                     return Err("luna-send did not answer".into());
                 }
-                let mode = settings["pictureMode"].as_str().unwrap().to_owned();
                 s.mode.clone_from(&mode);
                 s.mode_writes.push(mode);
             }
         }
         Ok(json!({"returnValue": true}))
+    }
+}
+
+/// The compositor's veil, as the engine tells it.
+struct Told(Arc<Tv>);
+
+impl Cover for Told {
+    fn hold(&mut self, on: bool) {
+        self.0.0.lock().events.push(format!("cover {}", if on { "on" } else { "off" }));
     }
 }
 
@@ -86,6 +98,7 @@ impl Rig {
         }
         let saved = Saved { ui: ui.map(Into::into), video: video.map(Into::into), ..Saved::default() };
         let mut e = Engine::new(Box::new(tv.clone()), saved, None, vec!["com.brand.app".into()], true);
+        e.set_cover(Box::new(Told(tv.clone())));
         let t0 = Instant::now();
         e.picture(t0, ctx(mode));
         e.video(t0, None);
@@ -108,6 +121,10 @@ impl Rig {
 
     fn writes(&self) -> Vec<String> {
         self.tv.0.lock().mode_writes.clone()
+    }
+
+    fn events(&self) -> Vec<String> {
+        self.tv.0.lock().events.clone()
     }
 }
 
@@ -313,6 +330,56 @@ fn the_app_in_front_is_written_at_once_with_no_read_first() {
     r.tick(30_000);
     assert_eq!(r.tv.0.lock().reads, 1);
     assert_eq!(r.writes().len(), 3);
+}
+
+#[test]
+fn a_switch_the_app_in_front_asks_for_is_covered_from_before_its_write_until_it_shows() {
+    let mut r = Rig::new("eco", Some("eco"), Some("filmMaker"));
+    r.e.set_live(true);
+    r.tick(0);
+    assert!(r.events().is_empty(), "nothing to switch, nothing to cover");
+    r.e.set_front(r.at(10_000), Some(NETFLIX.into()));
+    r.tick(10_000);
+    assert_eq!(r.events(), ["cover on", "write filmMaker"], "told before the write, which is the slow part");
+    r.tick(10_100);
+    assert_eq!(r.events().len(), 2, "still waiting for the TV to show it");
+    r.echo(10_150);
+    r.tick(10_150);
+    assert_eq!(r.events(), ["cover on", "write filmMaker", "cover off"]);
+}
+
+#[test]
+fn a_cancelled_launch_stays_covered_until_the_last_mode_shows_and_a_second_switch_is_told_again() {
+    let mut r = Rig::new("eco", Some("eco"), Some("filmMaker"));
+    r.e.set_live(true);
+    r.tick(0);
+    r.e.set_front(r.at(10_000), Some(NETFLIX.into()));
+    r.tick(10_000);
+    r.e.set_front(r.at(10_030), Some(HOME.into()));
+    r.tick(10_030);
+    r.e.picture(r.at(10_050), ctx("filmMaker"));
+    r.tick(10_050);
+    assert_eq!(r.events(), ["cover on", "write filmMaker", "cover on", "write eco"], "the first mode showing is not the end");
+    r.e.picture(r.at(10_070), ctx("eco"));
+    r.tick(10_070);
+    assert_eq!(r.events().last().map(String::as_str), Some("cover off"));
+    // a later switch is told again, whatever came before
+    r.e.set_front(r.at(20_000), Some(NETFLIX.into()));
+    r.tick(20_000);
+    assert_eq!(&r.events()[5..], ["cover on", "write filmMaker"]);
+}
+
+#[test]
+fn a_failed_write_lets_the_cover_go_and_its_retry_covers_again() {
+    let mut r = Rig::new("eco", Some("eco"), Some("filmMaker"));
+    r.e.set_live(true);
+    r.tick(0);
+    r.tv.0.lock().fail_writes = 1;
+    r.e.set_front(r.at(10_000), Some(NETFLIX.into()));
+    r.tick(10_000);
+    assert_eq!(r.events(), ["cover on", "write filmMaker", "cover off"], "no veil is held for a write that did not go through");
+    r.tick(10_500);
+    assert_eq!(&r.events()[3..], ["cover on", "write filmMaker"]);
 }
 
 #[test]

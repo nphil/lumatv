@@ -96,6 +96,16 @@ pub fn handle(state: &mut State, line: &str) -> Reply {
             state.apply_motion();
             state.transitions_report()
         }
+        "picture-wait" => {
+            // picture-wait on | off: the helper's picture-mode switch is in flight or shown; an arriving card's veil is held meanwhile
+            match words.next() {
+                Some(word @ ("on" | "off")) => {
+                    state.scene.transitions.set_picture_wait(word == "on", crate::output::monotonic_ns());
+                    json!({"ok": true})
+                }
+                _ => json!({"ok": false, "error": "picture-wait on|off"}),
+            }
+        }
         "keys" => json!({
             "ok": true,
             "table": state.keys.router.table.named().into_iter().map(|(name, code)| json!({"name": name, "code": code})).collect::<Vec<_>>(),
