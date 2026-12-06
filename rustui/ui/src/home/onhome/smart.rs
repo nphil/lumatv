@@ -55,6 +55,7 @@ pub fn swatches(item: &Item) -> Vec<Swatch> {
 struct Over {
     id: String,
     on: bool,
+    asked: u64,
     until: u64,
 }
 
@@ -175,6 +176,12 @@ pub struct Smart {
     over: Vec<Over>,
     /// Brightness the person set: the card, the percent, until when.
     levels: Vec<(String, u8, u64)>,
+    /// How long each item took to say what was asked of it (ms): a slow lamp is waited for as long as it takes, a quick one is not.
+    lags: HashMap<String, u64>,
+    /// Asked states whose stand ran out before the topic said them: a late answer still tells how slow the item is.
+    lapsed: Vec<Over>,
+    /// The last `now` any call saw: the topic's arrival has no clock of its own.
+    clock: u64,
     drag: Option<Drag>,
     /// The history each sensor card draws its trend or chart from: asked once, and again when it is old.
     series: HashMap<String, (super::sensor::Doc, u64)>,
@@ -222,6 +229,9 @@ impl Smart {
             hover: None,
             over: Vec::new(),
             levels: Vec::new(),
+            lags: HashMap::new(),
+            lapsed: Vec::new(),
+            clock: 0,
             drag: None,
             series: HashMap::new(),
             asked: HashMap::new(),
@@ -401,14 +411,27 @@ impl Smart {
                 self.colours.insert(i.id.clone(), rgb);
             }
         }
-        // what the person asked for stands only until the topic says something of the item: done, or changed by someone else, either way the
-        // topic is newer. It stands over a topic that has not heard of the item yet (the others' changes come by the same topic).
-        let said = |id: &str| match (self.base.iter().find(|i| i.id == id), base.iter().find(|i| i.id == id)) {
-            (Some(old), Some(new)) => old != new,
-            _ => true,
-        };
-        self.over.retain(|o| !said(&o.id));
-        self.levels.retain(|(id, ..)| !said(id));
+        // what the person asked for stands until the topic says it is done. A report of the old state (a slow lamp's echo, the integration's
+        // poll that has not heard of the command yet) is not an answer and does not undo it; the stand ends with its time, and from then on the
+        // topic is the truth, whoever changed the item.
+        let (clock, lags) = (self.clock, &mut self.lags);
+        self.lapsed.retain(|o| clock < o.asked + AWAIT_MS);
+        self.lapsed.retain(|o| {
+            let said = base.iter().any(|i| i.id == o.id && i.on == o.on);
+            if said {
+                lags.insert(o.id.clone(), clock.saturating_sub(o.asked));
+            }
+            !said
+        });
+        self.over.retain(|o| match base.iter().find(|i| i.id == o.id) {
+            Some(i) if i.on != o.on => true,
+            Some(_) => {
+                lags.insert(o.id.clone(), clock.saturating_sub(o.asked));
+                false
+            }
+            None => false,
+        });
+        self.levels.retain(|(id, v, _)| base.iter().find(|i| i.id == *id).is_some_and(|i| !(i.on && i.ctl.brightness.is_some_and(|b| b.abs_diff(*v) <= 1))));
         self.base = base;
         self.rebuild();
         true
@@ -763,7 +786,8 @@ impl Smart {
         self.pressed = None;
     }
 
-    fn act(&mut self, item: &Item, verb: &'static str, value: Value, _now: u64) -> Out {
+    fn act(&mut self, item: &Item, verb: &'static str, value: Value, now: u64) -> Out {
+        self.clock = now;
         self.seq += 1;
         self.acts.push((self.seq, item.id.clone()));
         Out::Act { seq: self.seq, act: Act { id: item.card_id().to_owned(), verb, value } }
@@ -773,8 +797,8 @@ impl Smart {
     fn toggle(&mut self, item: &Item, now: u64) -> Out {
         let on = !item.on;
         self.over.retain(|o| o.id != item.id);
-        self.over.push(Over { id: item.id.clone(), on, until: now + AWAIT_MS });
-        let out = self.act(item, "toggle", Value::Null, now);
+        self.over.push(Over { id: item.id.clone(), on, asked: now, until: now + AWAIT_MS });
+        let out = self.act(item, item.power_verb(on), Value::Null, now);
         self.rebuild();
         out
     }
@@ -786,11 +810,12 @@ impl Smart {
         let (_, id) = self.acts.remove(at);
         match error {
             None => {
+                let wait = self.lags.get(&id).map_or(CONFIRM_MS, |lag| (lag * 2).clamp(CONFIRM_MS, AWAIT_MS));
                 for o in self.over.iter_mut().filter(|o| o.id == id) {
-                    o.until = now + CONFIRM_MS;
+                    o.until = now + wait;
                 }
                 for l in self.levels.iter_mut().filter(|l| l.0 == id) {
-                    l.2 = now + CONFIRM_MS;
+                    l.2 = now + wait;
                 }
             }
             Some(_) => {
@@ -819,8 +844,16 @@ impl Smart {
 
     /// Time passes: what was shown in place of the topic and has outlasted its time goes. Whether anything changed.
     pub fn tick(&mut self, now: u64) -> bool {
+        self.clock = now;
         let before = self.over.len() + self.levels.len();
-        self.over.retain(|o| now < o.until);
+        let lapsed = &mut self.lapsed;
+        self.over.retain(|o| {
+            let stands = now < o.until;
+            if !stands {
+                lapsed.push(o.clone());
+            }
+            stands
+        });
         self.levels.retain(|(.., until)| now < *until);
         let local = self.arr.tick(now);
         if local || self.over.len() + self.levels.len() != before {
@@ -1200,8 +1233,10 @@ impl Smart {
     }
 
     fn send_level(&mut self, now: u64, last: bool) -> Out {
+        // a lamp that has not answered the last value is not sent another: it would replay them all; the final one goes when the finger lifts
+        let in_flight = self.drag.as_ref().is_some_and(|d| self.acts.iter().any(|(_, id)| *id == d.id));
         let Some(d) = self.drag.as_mut() else { return Out::Nothing };
-        if !d.dirty || (!last && d.sent.is_some_and(|at| now < at + DRAG_EVERY_MS)) {
+        if !d.dirty || (!last && (in_flight || d.sent.is_some_and(|at| now < at + DRAG_EVERY_MS))) {
             return Out::Nothing;
         }
         d.sent = Some(now);
@@ -1375,7 +1410,7 @@ mod tests {
         assert_eq!(s.pressed().map(|p| p.0), Some(0), "down is a press before it is a toggle");
         assert!(!s.item("light.a").unwrap().on, "nothing has changed yet");
         let Out::Act { seq, act } = s.press_up(1090) else { panic!("a control") };
-        assert_eq!((act.id.as_str(), act.verb), ("light.a", "toggle"));
+        assert_eq!((act.id.as_str(), act.verb), ("light.a", "on"), "the state the card shows is not wanted: it asks for the other, never a toggle");
         let lamp_now = s.item("light.a").unwrap();
         assert_eq!((lamp_now.on, lamp_now.words.as_str(), lamp_now.rgb), (true, "On", Some(WARM_WHITE)), "shown on in the same step as the key");
         // Home Assistant did it: the state stands a moment more, until the topic says it
@@ -1395,35 +1430,93 @@ mod tests {
         assert!(!s.item("light.a").unwrap().on, "eased back to what Home Assistant says");
     }
 
-    /// A change made elsewhere shows at once, over what the person asked for here and Home Assistant has not yet said; a topic that says
-    /// nothing of the item leaves what was asked standing.
+    fn topics(s: &mut Smart, tiles: Vec<Value>) {
+        s.set_topics(&json!({"state": "connected", "tiles": tiles}), &Value::Null);
+    }
+
+    fn press_ok(s: &mut Smart, now: u64) -> (u64, &'static str) {
+        let Out::Act { seq, act } = s.key("ok", now).unwrap() else { panic!("a control") };
+        (seq, act.verb)
+    }
+
+    /// A slow integration (Govee's cloud) says the old state again after the command, and the new one a moment later: the card does not
+    /// flip back, and the next press asks for what the card shows is not wanted.
     #[test]
-    fn a_change_from_outside_wins_over_what_was_asked_here_and_other_items_do_not_clear_it() {
-        let mut s = smart(json!([lamp("light.a", false), lamp("light.b", false)]), Value::Null);
+    fn a_slow_echo_of_the_old_state_does_not_undo_the_press() {
+        let mut s = smart(json!([lamp("light.a", false)]), Value::Null);
         s.enter();
-        let Out::Act { seq, .. } = s.key("ok", 1000).unwrap() else { panic!() };
+        let (seq, verb) = press_ok(&mut s, 1000);
+        assert_eq!(verb, "on");
         s.answered(seq, None, 1100);
+        // the echo: the lamp is still off for the integration, only something else about it moved
+        let mut echo = lamp("light.a", false);
+        echo["words"] = json!("Off \u{b7} warming");
+        topics(&mut s, vec![echo]);
+        assert!(s.item("light.a").unwrap().on, "the old state is not an answer");
+        s.tick(2000);
         assert!(s.item("light.a").unwrap().on);
-        assert!(!s.set_topics(&json!({"state": "connected", "tiles": [lamp("light.a", false), lamp("light.b", false)]}), &Value::Null), "same topic");
-        s.set_topics(&json!({"state": "connected", "tiles": [lamp("light.a", false), lamp("light.b", true)]}), &Value::Null);
-        assert!(s.item("light.a").unwrap().on, "another item's change leaves the asked state standing");
-        assert!(s.item("light.b").unwrap().on);
-        // someone else puts the lamp at 30 % while it is still off for the topic: that is newer than the asked-for state
-        let mut dim = lamp("light.a", true);
-        dim["ctl"]["brightness"] = json!(30);
-        s.set_topics(&json!({"state": "connected", "tiles": [dim, lamp("light.b", true)]}), &Value::Null);
-        let a = s.item("light.a").unwrap();
-        assert_eq!((a.on, a.ctl.brightness), (true, Some(30)));
-        assert!(s.due_at().is_none(), "nothing is left standing over the topic");
-        // and a level that was asked is replaced by one set elsewhere
+        topics(&mut s, vec![lamp("light.a", true)]);
+        assert!(s.item("light.a").unwrap().on);
+        assert!(s.due_at().is_none(), "answered: nothing left standing");
+    }
+
+    #[test]
+    fn rapid_presses_each_ask_for_the_state_after_the_one_shown_and_never_toggle() {
+        let mut s = smart(json!([lamp("light.a", false)]), Value::Null);
+        s.enter();
+        let verbs: Vec<_> = (0..5).map(|i| press_ok(&mut s, 1000 + i * 120).1).collect();
+        assert_eq!(verbs, ["on", "off", "on", "off", "on"]);
+        assert!(s.item("light.a").unwrap().on, "what the last press asked is what is shown");
+        // a lamp that only offers a toggle is toggled
+        let mut only = lamp("light.b", false);
+        only["verbs"] = json!(["toggle"]);
+        let mut s = smart(json!([only]), Value::Null);
+        s.enter();
+        assert_eq!(press_ok(&mut s, 1000).1, "toggle");
+    }
+
+    /// Someone else flips the lamp while the card waits: it is shown when the wait is over, and a change after the answer is shown at once.
+    #[test]
+    fn an_outside_change_wins_when_the_wait_is_over_and_at_once_after_the_answer() {
+        let mut s = smart(json!([lamp("light.a", false)]), Value::Null);
+        s.enter();
+        let (seq, _) = press_ok(&mut s, 1000);
+        s.answered(seq, None, 1100);
+        assert!(s.tick(1100 + CONFIRM_MS) && !s.item("light.a").unwrap().on, "no answer in the wait: the topic is the truth");
+        let (seq, _) = press_ok(&mut s, 5000);
+        s.answered(seq, None, 5100);
+        topics(&mut s, vec![lamp("light.a", true)]);
+        topics(&mut s, vec![lamp("light.a", false)]);
+        assert!(!s.item("light.a").unwrap().on, "the answer came, and a later change is drawn at once");
+    }
+
+    /// A lamp that took 6 s to answer is given 12 s next time, not 3.
+    #[test]
+    fn a_slow_lamp_is_waited_for_as_long_as_it_has_taken() {
+        let mut s = smart(json!([lamp("light.a", false)]), Value::Null);
+        s.enter();
+        let (seq, _) = press_ok(&mut s, 1000);
+        s.answered(seq, None, 1100);
+        s.tick(7000);
+        topics(&mut s, vec![lamp("light.a", true)]);
+        let (seq, _) = press_ok(&mut s, 8000);
+        s.answered(seq, None, 8100);
+        assert_eq!(s.due_at(), Some(8100 + 12_000));
+    }
+
+    #[test]
+    fn a_brightness_asked_stands_over_the_old_level_and_a_slow_lamp_is_not_sent_a_burst() {
         let mut s = smart(json!([lamp("light.a", true)]), Value::Null);
         s.levels.push(("light.a".into(), 80, 1000 + AWAIT_MS));
         s.rebuild();
-        assert_eq!(s.item("light.a").unwrap().ctl.brightness, Some(80));
-        let mut other = lamp("light.a", true);
-        other["ctl"]["brightness"] = json!(20);
-        s.set_topics(&json!({"state": "connected", "tiles": [other]}), &Value::Null);
-        assert_eq!(s.item("light.a").unwrap().ctl.brightness, Some(20));
+        let mut old = lamp("light.a", true);
+        old["ctl"]["brightness"] = json!(20);
+        topics(&mut s, vec![old]);
+        assert_eq!(s.item("light.a").unwrap().ctl.brightness, Some(80), "the old level is no answer");
+        let mut done = lamp("light.a", true);
+        done["ctl"]["brightness"] = json!(80);
+        topics(&mut s, vec![done]);
+        assert!(s.due_at().is_none());
     }
 
     #[test]
@@ -1798,10 +1891,14 @@ mod tests {
         assert_eq!(s.control_down(&c, at(0.5), 0), Out::Nothing);
         assert_eq!(s.dragging().map(|(i, v)| (i, (v * 100.0).round() as u32)), Some((0, 50)), "shown at once");
         assert_eq!(s.item("light.l0").unwrap().ctl.brightness, Some(50));
-        let Out::Act { act, .. } = s.control_move(at(0.8), 10) else { panic!("the first value goes at once") };
+        let Out::Act { seq, act } = s.control_move(at(0.8), 10) else { panic!("the first value goes at once") };
         assert_eq!((act.verb, act.value), ("brightness", json!(80)));
         assert_eq!(s.control_move(at(0.85), 100), Out::Nothing, "at most one in 250 ms");
-        let Out::Act { act, .. } = s.control_up(at(0.9), 120) else { panic!("the last value is always sent") };
+        assert_eq!(s.control_move(at(0.86), 400), Out::Nothing, "a lamp that has not answered is not sent another value: it would replay them");
+        s.answered(seq, None, 410);
+        let Out::Act { act, .. } = s.control_move(at(0.87), 700) else { panic!("answered: the latest value goes") };
+        assert_eq!((act.verb, act.value), ("brightness", json!(87)));
+        let Out::Act { act, .. } = s.control_up(at(0.9), 720) else { panic!("the last value is always sent") };
         assert_eq!((act.verb, act.value), ("brightness", json!(90)));
         assert!(s.dragging().is_none());
         assert_eq!(s.item("light.l0").unwrap().ctl.brightness, Some(90), "stays until the topic says it");

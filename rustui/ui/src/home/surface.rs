@@ -3078,17 +3078,20 @@ mod tests {
             s.apply(&mut kit, &mut engine, &mut home, at).expect("the topic drawn");
             assert_eq!(words(&s, "light.lamp"), Some(format!("On \u{b7} {level}%")), "{when}: the first frame after the topic");
         }
-        // the card is entered and a toggle is on its way: someone else's change is newer
+        // the card is entered and an off is on its way: the old state said again is no answer, the asked state is, and a change after
+        // that is drawn in the first frame after its topic
         let mut e = enter_smart_card_at(&mut home, "light.lamp", at + 100);
         e += 100;
         s.apply(&mut kit, &mut engine, &mut home, e).expect("entered");
         press(&mut home, "ok", e + 50);
         e += 100;
         s.apply(&mut kit, &mut engine, &mut home, e).expect("asked");
-        e += 1000;
-        home.update(&Input::Helper { topic: "onhome".into(), data: said(35, true) }, e);
-        s.apply(&mut kit, &mut engine, &mut home, e).expect("the topic drawn");
-        assert_eq!(words(&s, "light.lamp"), Some("On \u{b7} 35%".to_owned()), "entered, over what was asked");
+        for (level, on, shown) in [(35u8, true, "Off".to_owned()), (35, false, "Off".to_owned()), (50, true, "On \u{b7} 50%".to_owned())] {
+            e += 300;
+            home.update(&Input::Helper { topic: "onhome".into(), data: said(level, on) }, e);
+            s.apply(&mut kit, &mut engine, &mut home, e).expect("the topic drawn");
+            assert_eq!(words(&s, "light.lamp"), Some(shown), "{on} {level}: the first frame after the topic");
+        }
         std::mem::forget(h);
     }
 

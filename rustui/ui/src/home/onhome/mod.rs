@@ -260,16 +260,11 @@ fn value_text(row: &Row, v: f64) -> String {
 const REST_MS: u64 = 300;
 const HOLD_SHOWN_MS: u64 = 2500;
 const NOTICE_MS: u64 = 4000;
-/// A slider that is dragged is sent this often at the most, and its last value on release.
-const DRAG_EVERY_MS: u64 = 250;
-
 /// The sheet of one tile.
 #[derive(Clone, Debug)]
 pub struct Sheet {
     pub id: String,
     pending: Option<(Act, u64)>,
-    /// When the last slider call was made: a drag is sent at most every [`DRAG_EVERY_MS`].
-    last_sent: Option<u64>,
     /// What the person set, by row id: the text, the number, until when.
     shown: HashMap<&'static str, (String, f64, u64)>,
     pub notice: Option<(String, u64)>,
@@ -290,7 +285,7 @@ pub enum Done {
 
 impl Sheet {
     pub fn new(id: &str) -> Self {
-        Self { id: id.to_owned(), pending: None, last_sent: None, shown: HashMap::new(), notice: None, asking: false }
+        Self { id: id.to_owned(), pending: None, shown: HashMap::new(), notice: None, asking: false }
     }
 
     /// A sheet that opens on the question "Unlock <name>?" (OK on a locked lock's tile).
@@ -329,7 +324,6 @@ impl Sheet {
     pub fn press(&mut self, id: &str) -> Done {
         let send = |me: &Self, verb: &'static str| Done::Send(Act { id: me.id.clone(), verb, value: Value::Null });
         match id {
-            "power" => send(self, "toggle"),
             "cancel" => {
                 self.asking = false;
                 Done::Nothing
@@ -369,7 +363,8 @@ impl Sheet {
         };
         self.shown.insert(row.id, (value_text(row, v), v, now + HOLD_SHOWN_MS));
         let act = Act { id: self.id.clone(), verb, value };
-        let at = if drag { self.pending.as_ref().map_or_else(|| self.last_sent.map_or(now, |l| (l + DRAG_EVERY_MS).max(now)), |p| p.1) } else { now + REST_MS };
+        // a drag is sent when the pointer lifts: a slow lamp that was sent every value on the way would replay them all
+        let at = if drag { u64::MAX } else { now + REST_MS };
         self.pending = Some((act, at));
     }
 
@@ -397,10 +392,7 @@ impl Sheet {
         let rows = self.rows(tile, now);
         let Some(row) = Self::slider(&rows, id) else { return Done::Nothing };
         self.set(row, v, false, now);
-        self.pending.take().map_or(Done::Nothing, |(act, _)| {
-            self.last_sent = Some(now);
-            Done::Send(act)
-        })
+        self.pending.take().map_or(Done::Nothing, |(act, _)| Done::Send(act))
     }
 
     /// The pointer let go: what a drag has set is sent now.
@@ -414,7 +406,6 @@ impl Sheet {
     pub fn due(&mut self, now: u64) -> Option<Act> {
         match &self.pending {
             Some((_, at)) if now >= *at => {
-                self.last_sent = Some(now);
                 self.pending.take().map(|(a, _)| a)
             }
             _ => None,
@@ -422,7 +413,7 @@ impl Sheet {
     }
 
     pub fn waiting(&self) -> Option<u64> {
-        self.pending.as_ref().map(|(_, at)| *at)
+        self.pending.as_ref().map(|(_, at)| *at).filter(|at| *at != u64::MAX)
     }
 
     pub fn say(&mut self, words: &str, now: u64) {
@@ -488,19 +479,17 @@ mod tests {
     }
 
     #[test]
-    fn a_drag_is_sent_at_the_pace_of_a_quarter_second_and_its_last_value_on_release() {
+    fn a_drag_sends_only_its_last_value_when_the_pointer_lifts() {
         let tile = light(true, Some(50));
         let mut s = Sheet::new("light.lamp");
-        s.drag("brightness", 0.2, &tile, 1000);
-        assert_eq!(s.due(1000).map(|a| a.value), Some(json!(20.0)), "the first is sent at once");
-        for (t, share) in [(1050, 0.4), (1100, 0.6), (1200, 0.8)] {
+        for (t, share) in [(1000, 0.2), (1250, 0.4), (1500, 0.6), (3000, 0.8)] {
             s.drag("brightness", share, &tile, t);
-            assert_eq!(s.due(t), None, "{t}: too soon after the last call");
+            assert_eq!(s.due(t + 10_000_000), None, "{t}: still down: nothing goes");
         }
-        assert_eq!(s.due(1250).map(|a| a.value), Some(json!(80.0)), "the latest value when the pace allows");
-        s.drag("brightness", 1.0, &tile, 1300);
-        s.release(1310);
-        assert_eq!(s.due(1310).map(|a| a.value), Some(json!(100.0)), "the last value goes on release");
+        s.drag("brightness", 1.0, &tile, 3300);
+        s.release(3310);
+        assert_eq!(s.due(3310).map(|a| a.value), Some(json!(100.0)), "the last value goes on release");
+        assert_eq!(s.due(3320), None, "and it is the only one");
     }
 
     #[test]
@@ -513,9 +502,8 @@ mod tests {
     }
 
     #[test]
-    fn the_power_row_toggles_and_back_closes() {
+    fn back_closes_the_sheet() {
         let mut s = Sheet::new("light.lamp");
-        assert_eq!(s.press("power"), Done::Send(Act { id: "light.lamp".into(), verb: "toggle", value: Value::Null }));
         assert!(!s.back(), "nothing to take away: Back leaves the sheet");
     }
 

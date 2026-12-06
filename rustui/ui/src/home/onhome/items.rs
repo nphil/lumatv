@@ -83,6 +83,8 @@ pub struct Item {
     pub level: f32,
     /// Why the TV may do nothing to it, in the helper's words (empty when it may).
     pub why: String,
+    /// The helper offers it both `turn_on` and `turn_off`: a press sends the state it wants, never a toggle that inverts whatever the lamp is by then.
+    pub sets: bool,
 }
 
 /// What the helper's `ctl` says in numbers and words: what the read-outs of wide and large cards show and what the pop-up's controls set.
@@ -158,6 +160,15 @@ impl Item {
     /// The id the helper knows the card by: an entity's id, or a camera's own.
     pub fn card_id(&self) -> &str {
         camera_of(&self.id).unwrap_or(&self.id)
+    }
+
+    /// The verb of a press that wants the item `on` or off: that state, not a toggle.
+    pub fn power_verb(&self, on: bool) -> &'static str {
+        match (self.sets, on) {
+            (true, true) => "on",
+            (true, false) => "off",
+            (false, _) => "toggle",
+        }
     }
 
     /// What the item shows and offers by size: a fan is not a plug, a sensor that reads a number is not one that says words.
@@ -306,6 +317,7 @@ pub fn of_tile(tile: &Value) -> Option<Item> {
         rgb: rgb.filter(|_| on && !gone),
         level,
         why,
+        sets: verbs.iter().any(|v| v == "turn_on") && verbs.iter().any(|v| v == "turn_off"),
     };
     item.size = item.face().default_size();
     Some(item)
@@ -342,6 +354,7 @@ pub fn of_camera(cam: &Value, areas: &[&str]) -> Option<Item> {
         rgb: None,
         level: 1.0,
         why: String::new(),
+        sets: false,
     };
     item.size = item.face().default_size();
     Some(item)
@@ -367,6 +380,7 @@ pub fn of_hidden(n: usize) -> Item {
         rgb: None,
         level: 1.0,
         why: String::new(),
+        sets: false,
     }
 }
 

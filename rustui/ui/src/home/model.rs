@@ -5040,7 +5040,7 @@ mod tests {
         into_smart_card(&mut h);
         assert_eq!(item_on(&h, "light.lamp"), Some(true));
         let out = press(&mut h, "ok", 2100);
-        assert_eq!(act_of(&out), Some(json!({"id": "light.lamp", "verb": "toggle", "value": null})));
+        assert_eq!(act_of(&out), Some(json!({"id": "light.lamp", "verb": "off", "value": null})), "asks for the other state, not a toggle");
         assert_eq!(item_on(&h, "light.lamp"), Some(false), "shown off in the step of the key, before Home Assistant has said anything");
         assert_eq!(h.layer, Layer::None);
         // refused: the lamp is what the topic says again, and the card says why for a moment
@@ -5253,7 +5253,7 @@ mod tests {
             at = go_to_item(&mut h, id, at) + 100;
             assert_eq!(item_on(&h, id), Some(was), "{id}");
             let out = press(&mut h, "ok", at);
-            assert_eq!(act_of(&out), Some(json!({"id": id, "verb": "toggle", "value": null})), "{id}: one control, sent in the step of the key");
+            assert_eq!(act_of(&out), Some(json!({"id": id, "verb": if was { "off" } else { "on" }, "value": null})), "{id}: one control, sent in the step of the key");
             assert_eq!(item_on(&h, id), Some(!was), "{id}: shown switched before Home Assistant has said anything");
             assert!(h.layer == Layer::None && h.popup.is_none(), "{id}: no sheet, no other screen");
             at += 100;

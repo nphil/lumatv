@@ -694,6 +694,9 @@ impl Popup {
                         let Some(v) = speeds(&s.rows(ctx.tile, now)).and_then(|v| v.get(index).copied()) else { return Next::Nothing };
                         return done(s.choose("percentage", v, ctx.tile, now));
                     }
+                    if id == "power" {
+                        return Next::Send(Act { id: s.id.clone(), verb: ctx.item.power_verb(!ctx.item.on), value: Value::Null });
+                    }
                     done(s.press(&id))
                 }
                 Ask::Step { id, dir } => {
@@ -717,7 +720,7 @@ impl Popup {
                     _ => None,
                 };
                 match ask {
-                    Ask::Pick { id, .. } if id == "power" => Next::Send(Act { id: s.id.clone(), verb: "toggle", value: Value::Null }),
+                    Ask::Pick { id, .. } if id == "power" => Next::Send(Act { id: s.id.clone(), verb: ctx.item.power_verb(!ctx.item.on), value: Value::Null }),
                     Ask::Pick { id, index } if id == "colour" => {
                         if index >= s.presets.len() {
                             *wheel = true;
