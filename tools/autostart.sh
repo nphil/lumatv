@@ -89,6 +89,9 @@ if [ "$1" = "--worker" ]; then
       echo "${arp_knob#*=}" > "/proc/sys/net/ipv4/conf/$arp_dir/${arp_knob%=*}" 2>/dev/null && arp_set="$arp_set $arp_dir/$arp_knob"
     done
   done
+  # The log collector starts at about +28 s and drops what comes before it, so the step also leaves its time in tmpfs.
+  read -r arp_up _ < /proc/uptime 2>/dev/null
+  echo "up ${arp_up:-?} s:${arp_set:- none set}" > /tmp/.lumatv-arp-early 2>/dev/null
   log "arp early:${arp_set:- none set}"
   # LG's system-update block (the Homebrew Channel's flag and its four /etc/hosts names) goes first of all, in parallel with the
   # rest: the channel's own startup.sh binds it at +27 s, the network is up at +22.7 s and the update check runs then, which raised

@@ -328,8 +328,9 @@ pub fn spawn_arp_guard(ctx: &Ctx) -> std::io::Result<JoinHandle<()>> {
     thread::Builder::new().name("arp-guard".into()).stack_size(128 * 1024).spawn(move || {
         let mut last = String::new();
         while !stop.is_set() {
-            let note = match multilink::arp::apply() { Ok(0) => String::new(), Ok(n) => format!("applied {n} ARP values"), Err(e) => e };
-            if !note.is_empty() && note != last { eprintln!("arp-guard: {note}"); }
+            let note = match multilink::arp::apply() { Ok(0) => String::new(), Ok(n) => format!("applied {n} ARP values and routes"), Err(e) => e };
+            // stderr is /dev/null under the supervisor; the collector is where a boot's timing can be read afterwards.
+            if !note.is_empty() && note != last { crate::log_info!("arp-guard: {note} at uptime {} ms", uptime_ms().unwrap_or(0)); }
             last = note;
             for _ in 0..10 { if stop.is_set() { return; } thread::sleep(Duration::from_millis(500)); }
         }
