@@ -724,6 +724,29 @@ impl Shell {
             // The compositor also replays this topic after attaching the engine.
             self.reported = None;
         }
+        // The Home key returns to Home from every screen: what is up closes and the press is spent, so it does not also open the task manager
+        // that the compositor offered for a press at rest. Each surface closes as its Back would (`Panels`, `Layer`, `Home` hear the topic too).
+        let spent;
+        let input = if let Input::Topic { topic, data } = input
+            && topic == "homekey"
+        {
+            let covered = self.system_wants();
+            if self.kinds.settings && self.settings.is_open() {
+                for e in self.settings.close(now) {
+                    self.carry(e, now, acts);
+                }
+            }
+            if covered {
+                let mut data = data.clone();
+                data["switcher"] = json!(false);
+                spent = Input::Topic { topic: topic.clone(), data };
+                &spent
+            } else {
+                input
+            }
+        } else {
+            input
+        };
         // Who had the keys when this input arrived: a key that answers an alert or wakes the saver was theirs, and the screens under them
         // never see it (the key that wakes the TV does nothing else).
         let key_like = matches!(input, Input::Key { .. } | Input::Pointer { .. });
@@ -4384,6 +4407,45 @@ mod tests {
                 now += 8;
             }
             assert!(shell.due_at().is_none_or(|due| due > now), "{front}: {:?} at {now}", shell.due_at());
+        }
+    }
+
+    /// The Home key returns to Home from every surface in one press: what is up closes (as its Back would) and the press does not also open the
+    /// task manager that the compositor offered for it.
+    #[test]
+    fn the_home_key_closes_every_surface_in_one_press() {
+        type Open = fn(&mut Shell);
+        let surfaces: [(&str, Open); 9] = [
+            ("settings, the rail", |s| { s.channel(&Event::Topic { topic: "show".into(), data: json!({"kind": "settings"}) }, 2_000); }),
+            ("settings, in a page", |s| {
+                s.channel(&Event::Topic { topic: "show".into(), data: json!({"kind": "settings"}) }, 2_000);
+                key(s, "right", 2_100);
+                key(s, "down", 2_200);
+            }),
+            ("settings, a section opened by its page", |s| { s.channel(&Event::Topic { topic: "show".into(), data: json!({"kind": "settings", "page": "network"}) }, 2_000); }),
+            ("quick settings", |s| { s.channel(&Event::Topic { topic: "show".into(), data: json!({"kind": "quick", "n": 1}) }, 2_000); }),
+            ("the notification drawer", |s| { s.channel(&Event::Topic { topic: "show".into(), data: json!({"kind": "drawer", "n": 1}) }, 2_000); }),
+            ("an options menu", |s| { s.channel(&Event::Topic { topic: "menu.open".into(), data: json!({"items": [{"id": "a", "label": "A"}]}) }, 2_000); }),
+            ("a question", |s| { s.channel(&Event::Topic { topic: "confirm.ask".into(), data: json!({"title": "Sure?", "choices": [{"id": "yes", "label": "Yes"}, {"id": "no", "label": "No"}]}) }, 2_000); }),
+            ("an alert", |s| {
+                let doc = json!({"alertAction": "open", "alertInfo": {"sourceId": "x", "title": "Uninstall?", "message": "m", "modal": true, "timeout": 0, "timestamp": 1,
+                    "buttons": [{"label": "OK"}]}});
+                s.channel(&Event::Topic { topic: "luna".into(), data: json!({"tag": ALERT_TAG, "payload": doc}) }, 2_000);
+            }),
+            ("the PIN prompt", |s| {
+                let doc = json!({"pincodePromptAction": "open", "pincodePromptInfo": {"appId": "x", "title": "PIN", "message": "m", "promptType": "parental", "retry": 0, "timestamp": 1}});
+                s.channel(&Event::Topic { topic: "luna".into(), data: json!({"tag": crate::system::alert::PIN_TAG, "payload": doc}) }, 2_000);
+            }),
+        ];
+        for (name, open) in surfaces {
+            let (_h, mut shell) = home_shell("home,settings,quick,drawer,menu,confirm,entry,alert,switcher");
+            open(&mut shell);
+            assert!(shell.system_wants() || shell.panels.up(&shell.kinds).is_some(), "{name} is up");
+            shell.channel(&Event::Topic { topic: "homekey".into(), data: json!({"n": 1, "switcher": true}) }, 3_000);
+            shell.tick(4_000);
+            assert!(!shell.system_wants(), "{name}: the Home key closes it");
+            assert!(!shell.settings.is_open(), "{name}: and Settings is shut");
+            assert!(shell.panels.up(&shell.kinds).is_none(), "{name}: and no panel, the task manager included, is up");
         }
     }
 }

@@ -379,6 +379,9 @@ impl Layer {
     /// An input of the host to every kind of the layer.
     pub fn update(&mut self, kinds: &Kinds, input: &Input, now: u64) -> Vec<Effect> {
         let mut out = Vec::new();
+        if matches!(input, Input::Topic { topic, .. } if topic == "homekey") {
+            self.home_key(kinds, now, &mut out);
+        }
         match input {
             Input::Topic { topic, data } => match topic.as_str() {
                 "foreground" => {
@@ -900,6 +903,34 @@ impl Layer {
             due = [due, self.extras.due_at(self.now_ms), self.extras_surface.due_at()].into_iter().flatten().min();
         }
         due
+    }
+
+    /// The Home key closes what the layer has up, each as its own Back would (a ring is stopped or snoozed, a card dismissed, an alert's close
+    /// action runs). The AI access prompt has no way out and stays; the saver wakes by its own arm.
+    fn home_key(&mut self, kinds: &Kinds, now: u64, out: &mut Vec<Effect>) {
+        let back = Input::Key { name: "back".into(), down: true, repeat: false };
+        if kinds.alert && self.alerts.wants() {
+            out.extend(self.alerts.dismiss_all());
+        }
+        if kinds.clock && self.ring.wants() {
+            out.extend(self.ring.update(&back, now));
+        }
+        if kinds.banner && self.banner.wants() {
+            out.extend(self.banner.update(&back, now));
+            self.take_banner_intents();
+        }
+        if kinds.popup && self.popup.up() {
+            out.extend(self.popup.update(&back, now));
+        }
+        if kinds.cards {
+            // a card at a time, the newest queued behind the one that goes: bounded by what a screen shows
+            for _ in 0..8 {
+                if !self.overlay.key("back", now, out) {
+                    break;
+                }
+            }
+        }
+        out.push(Effect::Redraw);
     }
 
     /// Whether the layer wants every key: an alert, the input popup or a PIN prompt is up, or the saver is (any key wakes it).

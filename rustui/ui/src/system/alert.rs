@@ -388,6 +388,20 @@ impl Alerts {
         self.changed = true;
     }
 
+    /// The Home key: the PIN prompt is cancelled, the input popup goes, and every alert is dismissed as Back dismisses it (its own close action runs).
+    pub fn dismiss_all(&mut self) -> Vec<Effect> {
+        let mut out = Vec::new();
+        if self.pin.is_some() {
+            self.cancel_pin(&mut out);
+        }
+        self.input = None;
+        while !self.alerts.is_empty() {
+            self.drop_front(true, &mut out);
+        }
+        self.changed = true;
+        out
+    }
+
     fn cancel_pin(&mut self, out: &mut Vec<Effect>) {
         self.call(&Action { uri: CLOSE_PIN_URI.into(), params: json!({"closeType": "close"}) }, out);
         self.pin = None;
@@ -925,5 +939,15 @@ mod tests {
         feed(&mut a, ALERT_TAG, doc, 0);
         let View::Alert(v) = a.view() else { panic!("an alert is up") };
         assert_eq!((v.title.as_str(), v.message.as_str()), ("TV message", "Done."));
+    }
+
+    #[test]
+    fn the_home_key_dismisses_the_pin_prompt_and_the_alert_as_back_does() {
+        let mut a = Alerts::new();
+        feed(&mut a, ALERT_TAG, alert_doc(1, "[]", ""), 0);
+        feed(&mut a, PIN_TAG, pin_doc(0, 3), 0);
+        let e = a.dismiss_all();
+        assert!(!a.wants(), "nothing is left up");
+        assert_eq!(calls(&e).len(), 2, "the PIN prompt is closed and the alert's close action ran");
     }
 }

@@ -308,6 +308,12 @@ impl Panels {
         }
         if let Input::Topic { topic, data } = input {
             match topic.as_str() {
+                // the Home key closes every panel but the task manager, which the compositor closes itself: each as Back leaves it
+                "homekey" => {
+                    for w in Which::ALL {
+                        self.hide(w, now, kinds, &mut out);
+                    }
+                }
                 "show" => {
                     self.on_show(kinds, data, now, &mut out);
                     return out;
