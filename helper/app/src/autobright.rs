@@ -17,6 +17,9 @@
 //!   been left alone for [`SETTLE`]; nothing is written over the value meanwhile. A change made while the accepted light is behind
 //!   the room (a lamp just on or off, [`Ambient::behind`]) answers the light the filter has yet to accept: it is learned at that
 //!   light once accepted, and dropped if the room does not settle within [`CATCH_UP`].
+//!   A level more than [`TEMPORARY_BELOW`] of the ceiling under what the curve gives for the light is a dimming of the screen: it is
+//!   kept (topic `temporary`: `{level, until}`) until the light or the scene changes, the screen goes off or wakes, or
+//!   [`TEMPORARY_FOR`], and never learned. Topic `darkLux` and `brightLux` are the ends of the room-light scale.
 //! - **The ramp.** One unit a write toward the target, never more: a unit is the smallest step the panel takes, 2% of a level of 50,
 //!   so what keeps a step unseen is the time between steps. A drift goes at most [`DARKEN_RATE`] (down) or [`BRIGHTEN_RATE`] (up) of
 //!   the level a second, never closer than [`MIN_GAP`], and starts only for a target [`START_DEADBAND`] units away. A sudden shift (a
@@ -109,8 +112,9 @@ pub const FAILS: u32 = 3;
 pub const LATCH: Duration = Duration::from_secs(10 * 60);
 /// At this lux and below the room is dark: the floor.
 pub const DARK_LUX: f64 = 1.0;
-/// At this lux and above the room is lit: the owner's level. A lamp-lit room at night reads 6 to 8.
-pub const BRIGHT_LUX: f64 = 30.0;
+/// At this lux and above the room is lit: the owner's level. A lamp-lit room at night reads 6 to 8 and the same room with every
+/// light on 107, so the scale must reach past 100 to tell them apart (on a log scale 30 made both the same).
+pub const BRIGHT_LUX: f64 = 150.0;
 /// How long a hand-set value is left alone before it counts as a correction (a slider's run of steps is one).
 pub const SETTLE: Duration = Duration::from_secs(5);
 /// How long after [`SETTLE`] a correction made while the room's light was changing waits for the accepted light to catch up before it
@@ -122,6 +126,12 @@ pub const SWITCH_GRACE: Duration = Duration::from_secs(3);
 const WATCH: Duration = Duration::from_secs(1);
 /// Keep a manual choice for this long at most, so a later time-of-day preference can take over without a jump at a minute boundary.
 const HOLD_FOR: Duration = Duration::from_secs(60 * 60);
+/// A manual level more than this share of the ceiling under what the curve gives for the light is a dimming of the screen, not a
+/// correction of the curve: it is kept for [`TEMPORARY_FOR`] at most (until the light or the scene changes, or the screen goes off or
+/// wakes) and not learned. 0.35 is 26 of a ceiling of 75: the owner's dark-room corrections (20 to 30 where the default gives 38)
+/// stay learnable, a drop to 10 in a dark room or to 40 in a lit one (target 70) does not.
+pub const TEMPORARY_BELOW: f64 = 0.35;
+pub const TEMPORARY_FOR: Duration = Duration::from_secs(2 * 60 * 60);
 const READ_LAG: Duration = Duration::from_secs(5);
 
 /// What a decision is made from.
@@ -531,6 +541,10 @@ struct Held {
     lux: f64,
     value: u32,
     until: Instant,
+    /// Unix seconds of `until`, for the topic.
+    until_epoch: u64,
+    /// A dimming far below the curve: kept while the light and the scene hold, never learned.
+    temporary: bool,
 }
 
 impl Engine {
@@ -915,11 +929,23 @@ impl Engine {
         }
         let Some(entry) = self.journal.modes.get(&p.key) else { return };
         let revision = self.journal.revision(&p.key);
+        let ceiling = self.learner.ceiling(&p.key, entry.own, revision);
+        if ceiling == 0 {
+            return;
+        }
+        let wanted = self.learner.target(&Inputs { lux: p.lux, mode: &p.key, scene: &p.scene, minute: p.minute, epoch: p.epoch }, f64::from(ceiling));
+        if wanted - f64::from(p.value) > TEMPORARY_BELOW * f64::from(ceiling) {
+            // far under what this light calls for: the screen was dimmed, not corrected
+            let until_epoch = inputs.epoch + TEMPORARY_FOR.as_secs();
+            self.held = Some(Held { key: p.key, scene: p.scene, lux: p.lux, value: p.value, until: now + TEMPORARY_FOR, until_epoch, temporary: true });
+            return;
+        }
         self.learner.fit_ceiling(&p.key, entry.own, revision, p.value, p.lux, p.epoch);
         let own = self.learner.ceiling(&p.key, entry.own, revision);
         if own > 0 {
             self.learner.add(&p.key, &p.scene, p.lux, f64::from(p.value) / f64::from(own), p.minute, p.epoch);
-            self.held = Some(Held { key: p.key, scene: p.scene, lux: p.lux, value: p.value, until: now + HOLD_FOR });
+            let until_epoch = inputs.epoch + HOLD_FOR.as_secs();
+            self.held = Some(Held { key: p.key, scene: p.scene, lux: p.lux, value: p.value, until: now + HOLD_FOR, until_epoch, temporary: false });
         }
     }
 
@@ -1048,6 +1074,8 @@ impl Engine {
             "profile": self.profile.as_ref().map(|(id, _)| id),
             "hold": self.hold,
             "lux": self.ambient.lux().map(|l| (l * 10.0).round() / 10.0),
+            "darkLux": DARK_LUX,
+            "brightLux": BRIGHT_LUX,
             "level": self.here.as_ref().map(|h| h.value),
             "target": self.target,
             "ceiling": ceiling,
@@ -1056,6 +1084,7 @@ impl Engine {
             "learned": self.learner.adjustments(),
             "apps": self.learner.apps(),
             "error": self.error,
+            "temporary": self.held.as_ref().filter(|h| h.temporary && self.key.as_ref() == Some(&h.key)).map(|h| json!({"level": h.value, "until": h.until_epoch})),
         })
     }
 }

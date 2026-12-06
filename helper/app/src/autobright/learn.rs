@@ -2,7 +2,8 @@
 //!
 //! The fit uses nine knots over log lux. A correction pulls the knots around its light, and regularisation
 //! keeps the curve smooth and near the default where little is known. The last knot stays at its prior
-//! unless a bright-room correction pulls on it. The curve never falls as the room gets brighter or
+//! unless a correction in the brightest room ([`BRIGHT_END`]) pulls on it, so above the brightest learned light the curve rises
+//! from the learned level toward the ceiling rather than staying flat. The curve never falls as the room gets brighter or
 //! exceeds the ceiling.
 //!
 //! Corrections decay with age. Games and other use have separate curves; other modes lend weaker evidence.
@@ -56,6 +57,11 @@ pub const CONTEXT_SMOOTH: f64 = 400.0;
 pub fn prior(reach: f64) -> f64 {
     0.5 + 0.5 * reach
 }
+
+/// The weight a correction must put on the last knot (a tenth of [`NEW_WEIGHT`], reached about a third of a knot from the end, 120
+/// lux at the default scale) before that knot follows the owner's choices instead of rising to the ceiling. A correction near it
+/// but short of it (a little brighter than the rest) otherwise made everything brighter than it flat at its level.
+const BRIGHT_END: f64 = NEW_WEIGHT / 10.0;
 
 /// One settled correction.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -322,7 +328,7 @@ impl Learner {
         if !known {
             return p;
         }
-        if a[last][last] == 0.0 {
+        if a[last][last] < BRIGHT_END {
             a[last][last] += PIN;
             b[last] += PIN;
         }
@@ -462,7 +468,7 @@ fn layer<'a>(base: [f64; KNOTS], mut points: impl Iterator<Item = (&'a Point, f6
         let (j, t) = place(reach(p.lux));
         data(&mut a, &mut b, j, t, weight, p.level - (base[j] * (1.0 - t) + base[j + 1] * t));
     }
-    if a[last][last] == 0.0 {
+    if a[last][last] < BRIGHT_END {
         a[last][last] += PIN;
     }
     for (k, row) in a.iter_mut().enumerate() {

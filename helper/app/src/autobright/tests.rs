@@ -204,7 +204,7 @@ fn a_correction_moves_the_curve_near_its_light_and_barely_the_far_part() {
     assert!((at(1.0) - 20.0).abs() < 1.0, "met where it was made: {}", at(1.0));
     let step = |lux: f64| prior_target(lux, 75.0) - at(lux);
     assert!(step(1.0) > 17.0 && step(2.0) > 5.0, "still lower a lux or two up: {} {}", step(1.0), step(2.0));
-    assert!(step(6.0) < 3.0 && step(12.0) < 1.5 && step(BRIGHT_LUX) < 1e-3, "the lit part is left alone: {} {}", step(6.0), step(12.0));
+    assert!(step(12.0) < 3.0 && step(40.0) < 1.0 && step(BRIGHT_LUX) < 1e-3, "the lit part is left alone: {} {}", step(12.0), step(40.0));
     let mut last = 0.0;
     for i in 0..400 {
         let v = at(f64::from(i) * 0.1);
@@ -457,9 +457,9 @@ fn a_deliberate_raise_lifts_only_the_profile_limit_and_a_lit_room_can_learn_a_lo
         assert!(tv.value("eco") <= 95);
     }
     // A lit-room correction belongs to the curve, not to the shared LG baseline.
-    e.by_hand(now, 60, &on()).unwrap();
+    e.by_hand(now, 70, &on()).unwrap();
     now = run(&mut e, &on(), now, 20);
-    assert_eq!((e.status()["ceiling"].as_u64(), tv.value("eco")), (Some(95), 60));
+    assert_eq!((e.status()["ceiling"].as_u64(), tv.value("eco")), (Some(95), 70));
     assert_eq!(e.status()["learned"], 2);
     e.tick(now, &Env { on: false, ..on() });
     assert_eq!(tv.value("eco"), 80);
@@ -518,6 +518,79 @@ fn taking_over_journals_first_ramps_from_the_value_turns_lg_auto_off_then_steps_
     assert!(load(&path).modes.is_empty());
 }
 
+/// The mode settled at `lux`, the helper running.
+fn settled_at(lux: f64) -> (Tv, Engine, Instant) {
+    let tv = Tv::new("eco", 75, None);
+    tv.0.lock().lux = lux;
+    let t0 = Instant::now();
+    let mut e = engine(&tv, Journal::default(), None, t0);
+    let now = run(&mut e, &on(), t0, 400);
+    (tv, e, now)
+}
+
+#[test]
+fn a_dimming_far_below_the_curve_is_kept_for_two_hours_and_not_learned() {
+    let (tv, mut e, mut now) = settled_at(50.0);
+    let target = e.status()["target"].as_u64().unwrap();
+    assert!(target >= 60, "a lit room: {target}");
+    e.by_hand(now, 20, &on()).unwrap();
+    now = run(&mut e, &on(), now, 60);
+    let status = e.status();
+    assert_eq!((status["learned"].as_u64(), status["temporary"]["level"].as_u64(), status["temporary"]["until"].as_u64()), (Some(0), Some(20), Some(T0 + TEMPORARY_FOR.as_secs())));
+    let writes = tv.backlight_writes().len();
+    now = run(&mut e, &on(), now, 7000);
+    assert_eq!((tv.value("eco"), tv.backlight_writes().len()), (20, writes), "left alone until it expires");
+    run(&mut e, &on(), now, 400);
+    let status = e.status();
+    assert!(status["temporary"].is_null() && tv.value("eco") > 20, "auto resumes: {status}");
+    assert_eq!(status["learned"], 0);
+}
+
+#[test]
+fn a_moderate_drop_and_a_raise_are_still_learned() {
+    let (tv, mut e, now) = settled_at(50.0);
+    e.by_hand(now, 50, &on()).unwrap();
+    run(&mut e, &on(), now, 20);
+    let status = e.status();
+    assert_eq!((status["learned"].as_u64(), tv.value("eco"), status["temporary"].is_null()), (Some(1), 50, true), "a drop of under 35% of the ceiling");
+
+    let (tv, mut e, now) = settled_at(1.0);
+    e.by_hand(now, 70, &on()).unwrap();
+    run(&mut e, &on(), now, 20);
+    assert_eq!((e.status()["learned"].as_u64(), tv.value("eco")), (Some(1), 70));
+}
+
+#[test]
+fn a_change_of_the_room_light_ends_a_temporary_dimming() {
+    let (tv, mut e, mut now) = settled_at(1.0);
+    e.by_hand(now, 10, &on()).unwrap();
+    now = run(&mut e, &on(), now, 120);
+    assert_eq!((e.status()["temporary"]["level"].as_u64(), tv.value("eco"), e.status()["learned"].as_u64()), (Some(10), 10, Some(0)));
+    tv.0.lock().lux = 107.0;
+    run(&mut e, &on(), now, 40);
+    assert!(e.status()["temporary"].is_null() && tv.value("eco") > 30, "the lit room's level is back: {}", tv.value("eco"));
+    assert_eq!(e.status()["learned"], 0);
+}
+
+#[test]
+fn above_the_brightest_learned_light_the_curve_rises_toward_the_ceiling() {
+    // a lamp-lit room (7 lux) and a fully lit one (107) are told apart, and one choice a little short of the scale's end (90 lux) does not flatten the rest
+    let default = Learner::default();
+    let s = Scene::default();
+    let at = |l: &Learner, lux: f64| l.target(&Inputs { lux, mode: ECO, scene: &s, minute: None, epoch: T0 }, 75.0);
+    assert!(at(&default, 107.0) - at(&default, 7.0) > 15.0, "{} against {}", at(&default, 107.0), at(&default, 7.0));
+    let mut l = Learner::default();
+    l.add(ECO, &s, 90.0, 0.68, None, T0);
+    assert!((at(&l, 90.0) - 51.0).abs() < 1.5, "met where it was made: {}", at(&l, 90.0));
+    assert!(at(&l, 107.0) > at(&l, 90.0) + 3.0 && at(&l, BRIGHT_LUX) > 70.0, "107 lux {}, {} lux {}", at(&l, 107.0), BRIGHT_LUX, at(&l, BRIGHT_LUX));
+    let mut last = 0.0;
+    for i in 0..300 {
+        let v = at(&l, f64::from(i));
+        assert!(v >= last - 1e-9 && v <= 75.0, "non-decreasing and under the ceiling at {i}: {last} then {v}");
+        last = v;
+    }
+}
+
 #[test]
 fn a_hand_set_value_is_kept_and_learned_and_never_raises_the_level_above_it() {
     let tv = Tv::new("filmMaker", 80, None);
@@ -562,7 +635,7 @@ fn hdr_and_panel_dim_hold_the_value_and_sdr_coming_back_goes_to_its_target_at_on
     let mut e = engine(&tv, Journal::default(), None, t0);
     let mut now = run(&mut e, &on(), t0, 5);
     let n = tv.backlight_writes().len();
-    tv.0.lock().lux = 50.0;
+    tv.0.lock().lux = 500.0;
     now = run(&mut e, &Env { panel_dim: true, ..on() }, now, 60);
     assert_eq!(tv.backlight_writes().len(), n);
     {
@@ -903,7 +976,7 @@ fn a_raise_cannot_change_another_profile_or_revive_after_the_physical_limit_chan
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(STATE);
     let tv = Tv::new("eco", 80, None);
-    tv.0.lock().lux = 50.0;
+    tv.0.lock().lux = 500.0;
     let t0 = Instant::now();
     let mut e = engine(&tv, Journal::default(), Some(path.clone()), t0);
     let (nitin, isabel) = (on(), profile_env(ISABEL, 1));
