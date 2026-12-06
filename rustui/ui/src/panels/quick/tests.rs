@@ -1,6 +1,6 @@
 use super::*;
 use crate::kit::screen::Input;
-use serde_json::json;
+use serde_json::{Value, json};
 
 const TILES: &str = r#"{"items": [{"id": "ambient", "label": "Ambient light", "icon": "base.icons/lamp", "state": {"type": "on"}, "action": "toggle", "hint": "Follows the picture"}]}"#;
 const LOCK_TILES: &str = r#"{"items": [
@@ -70,7 +70,7 @@ fn native_picture_modes_step_with_keys_and_pointer_and_reopen_from_readback() {
     dolby_modes(&mut env);
     press(&mut q, &mut env, K::Right);
     assert_eq!(env.sio.text("picture.pictureMode"), "filmMaker");
-    q.click(Target::Row(0), Some(-1), &mut env, 101);
+    q.click(Target::Row(0), Some(Hit::Step(-1)), &mut env, 101);
     assert_eq!(env.sio.text("picture.pictureMode"), "dolbyHdrCinema");
     env.sio.learn("picture", &json!({"settings": {"pictureMode": "filmMaker"}}));
     q.open(&mut env, 200);
@@ -143,7 +143,7 @@ fn unavailable_picture_modes_keep_native_readback_without_inventing_choices() {
     let row = &q.rows(&env)[0];
     assert!(row.options.is_empty());
     assert_eq!(row.value, "Cinema · Dark room");
-    assert!(q.click(Target::Row(0), Some(1), &mut env, 201).effects.is_empty());
+    assert!(q.click(Target::Row(0), Some(Hit::Step(1)), &mut env, 201).effects.is_empty());
     assert_eq!(env.sio.text("picture.pictureMode"), "dolbyHdrCinema");
 }
 
@@ -278,11 +278,11 @@ fn plugin_stepper_dispatches_stable_values_only_while_available_and_connected() 
     assert_eq!(rows[i].options, ["Off", "Compact", "Full"]);
     assert_eq!((rows[i].kind, rows[i].index, rows[i].enabled), (Kind::Stepper, None, false));
     let act = rows[i].act.clone();
-    assert!(q.click(Target::Row(i), Some(1), &mut env, 1).effects.is_empty());
+    assert!(q.click(Target::Row(i), Some(Hit::Step(1)), &mut env, 1).effects.is_empty());
     assert!(q.act(&act, Val::Index(2), &mut env, 1).effects.is_empty());
     tile["state"]["index"] = json!(1);
     feed(&mut env, "plugin.gaming.tiles", json!({"items":[tile.clone()]}), 2);
-    assert_eq!(q.click(Target::Row(i), Some(1), &mut env, 2).effects,
+    assert_eq!(q.click(Target::Row(i), Some(Hit::Step(1)), &mut env, 2).effects,
         vec![Effect::Post { path: "/v1/plugins/gaming/actions/stats-mode".into(), body: json!({"target":"full"}) }]);
     assert!(q.act(&act, Val::Index(3), &mut env, 2).effects.is_empty());
     tile["state"]["index"] = Value::Null;
@@ -447,54 +447,87 @@ fn the_sleep_cards_choices_say_when_the_tv_would_turn_off() {
 }
 
 #[test]
-fn the_oled_tile_opens_a_slider_whose_keys_move_the_backlight_by_five_and_the_card_follows_the_tv() {
+fn the_oled_row_is_a_track_whose_left_and_right_move_the_backlight_by_five_and_ok_does_nothing() {
     let (mut q, mut env) = rig(true);
-    // an arrangement that has the tile
     env.theme = json!({"remote": {"quickPanelEdit": true}, "quickPanel": {"tiles": ["oled", "picture"]}});
     q.open(&mut env, 10);
-    assert_eq!(q.rows(&env)[0].id, "oled");
-    assert_eq!(q.rows(&env)[0].value, "40");
-    press(&mut q, &mut env, K::Ok);
-    let Some(PopupView::Slider { value, from, to, step, .. }) = q.view(&env, 0).popup else { panic!("a slider card") };
-    assert_eq!((value, from, to, step), (40.0, 0.0, 100.0, 5.0));
+    let r = &q.rows(&env)[0];
+    assert_eq!((r.id.as_str(), r.value.as_str(), r.kind, r.on, r.room), ("oled", "40", Kind::Level, false, None));
+    assert!(press(&mut q, &mut env, K::Ok).effects.is_empty(), "the track has nothing to open");
+    assert!(!q.popup_open());
     let out = press(&mut q, &mut env, K::Right);
     let Effect::Luna { payload, .. } = &out.effects[0] else { panic!() };
     assert_eq!(payload["settings"]["backlight"], "45");
-    let Some(PopupView::Slider { value, .. }) = q.view(&env, 0).popup else { panic!() };
-    assert_eq!(value, 45.0);
-    // at the end it does not go on
-    for _ in 0..20 {
-        press(&mut q, &mut env, K::Right);
-    }
-    let Some(PopupView::Slider { value, .. }) = q.view(&env, 0).popup else { panic!() };
-    assert_eq!(value, 100.0);
-    // the TV says something else (a remote's own key): the card follows once no key has moved it for 800 ms
-    env.sio.write("picture.backlight", &json!(30), None, 100);
-    q.tick(&mut env, 100 + 500);
-    let Some(PopupView::Slider { value, .. }) = q.view(&env, 0).popup else { panic!() };
-    assert_eq!(value, 100.0, "a key moved it a moment ago");
-    q.tick(&mut env, 100 + 1000);
-    let Some(PopupView::Slider { value, .. }) = q.view(&env, 0).popup else { panic!() };
-    assert_eq!(value, 30.0);
-    press(&mut q, &mut env, K::Ok);
-    assert!(!q.popup_open());
+    let out = press(&mut q, &mut env, K::Left);
+    let Effect::Luna { payload, .. } = &out.effects[0] else { panic!() };
+    assert_eq!(payload["settings"]["backlight"], "40");
+    assert_eq!(q.view(&env, 0).focus, Some(Focus::Row(0)));
+}
+
+fn following_the_room(env: &mut Env) {
+    env.theme = json!({"remote": {"quickPanelEdit": true}, "quickPanel": {"tiles": ["oled", "picture"]}, "system": {"autoBrightness": true}});
+    let data = json!({"on": true, "active": true, "level": 22, "lux": 7.0, "darkLux": 1.0, "brightLux": 30.0});
+    env.update(&Input::Helper { topic: crate::autobright::TOPIC.into(), data }, 0);
 }
 
 #[test]
-fn with_auto_brightness_driving_the_picture_the_slider_shows_and_sends_the_helpers_level_and_the_tile_beside_it_switches_it() {
+fn with_auto_brightness_driving_the_picture_the_row_shows_the_helpers_level_and_the_room_and_auto_is_the_stop_above_the_track() {
     let (mut q, mut env) = rig(true);
-    env.theme = json!({"remote": {"quickPanelEdit": true}, "quickPanel": {"tiles": ["oled", "autobright"]}, "system": {"autoBrightness": true}});
-    env.update(&Input::Helper { topic: crate::autobright::TOPIC.into(), data: json!({"on": true, "active": true, "level": 22}) }, 0);
+    following_the_room(&mut env);
     q.open(&mut env, 10);
-    press(&mut q, &mut env, K::Ok);
-    let Some(PopupView::Slider { value, .. }) = q.view(&env, 0).popup else { panic!("a slider card") };
-    assert_eq!(value, 22.0, "the value on the panel, not LG's last answer");
+    let r = &q.rows(&env)[0];
+    assert_eq!((r.value.as_str(), r.on, r.room), ("22", true, Some(57)), "the value on the panel, not LG's last answer");
     let out = press(&mut q, &mut env, K::Right);
     assert!(matches!(&out.effects[..], [Effect::Post { path, body }] if path == crate::autobright::LEVEL && body["value"] == 27.0));
-    press(&mut q, &mut env, K::Ok);
-    press(&mut q, &mut env, K::Down);
+    press(&mut q, &mut env, K::Up);
+    assert_eq!(q.view(&env, 0).focus, Some(Focus::Auto(0)));
+    assert!(press(&mut q, &mut env, K::Right).effects.is_empty(), "Left and Right are the track's, not Auto's");
     let out = press(&mut q, &mut env, K::Ok);
     assert!(matches!(&out.effects[..], [Effect::Theme { patch, .. }] if patch["system"]["autoBrightness"] == false));
+    press(&mut q, &mut env, K::Down);
+    assert_eq!(q.view(&env, 0).focus, Some(Focus::Row(0)), "Down is back to the track");
+    press(&mut q, &mut env, K::Down);
+    assert_eq!(q.view(&env, 0).focus, Some(Focus::Row(1)), "and from the track Down goes on to the next tile");
+}
+
+#[test]
+fn a_temporary_dimming_pauses_the_auto_row_and_it_is_on_again_when_the_helper_lets_go() {
+    let (mut q, mut env) = rig(true);
+    following_the_room(&mut env);
+    q.open(&mut env, 10);
+    assert!(!q.rows(&env)[0].paused);
+    let topic = |temporary: Value| Input::Helper { topic: crate::autobright::TOPIC.into(), data: json!({"on": true, "active": true, "level": 5, "temporary": temporary}) };
+    env.update(&topic(json!({"level": 5, "until": 1_800_000_000})), 1);
+    let r = &q.rows(&env)[0];
+    assert!(r.on && r.paused, "Auto is on, and paused");
+    env.update(&topic(Value::Null), 2);
+    assert!(!q.rows(&env)[0].paused);
+}
+
+#[test]
+fn the_rooms_reading_needs_the_helpers_scale_and_shows_only_while_it_follows_the_room() {
+    let (mut q, mut env) = rig(true);
+    following_the_room(&mut env);
+    env.update(&Input::Helper { topic: crate::autobright::TOPIC.into(), data: json!({"on": true, "active": true, "level": 22, "lux": 7.0}) }, 1);
+    q.open(&mut env, 10);
+    assert_eq!(q.rows(&env)[0].room, None, "no ends, no percentage");
+    env.update(&Input::Helper { topic: crate::autobright::TOPIC.into(), data: json!({"on": true, "active": false, "lux": 7.0, "darkLux": 1.0, "brightLux": 30.0}) }, 2);
+    assert_eq!(q.rows(&env)[0].room, None, "not while Auto is not following the room");
+}
+
+#[test]
+fn a_pointer_click_on_the_track_sets_the_value_and_on_auto_switches_it_without_moving_the_stop_off_the_row() {
+    let (mut q, mut env) = rig(true);
+    env.theme = json!({"remote": {"quickPanelEdit": true}, "quickPanel": {"tiles": ["picture", "oled"]}});
+    q.open(&mut env, 10);
+    let out = q.click(Target::Row(1), Some(Hit::Track(65.0)), &mut env, 100);
+    let Effect::Luna { payload, .. } = &out.effects[0] else { panic!("{:?}", out.effects) };
+    assert_eq!(payload["settings"]["backlight"], "65");
+    assert_eq!(q.view(&env, 0).focus, Some(Focus::Row(1)));
+    let out = q.click(Target::Row(1), Some(Hit::Auto), &mut env, 101);
+    assert!(matches!(&out.effects[..], [Effect::Theme { patch, .. }] if patch["system"]["autoBrightness"] == true), "{:?}", out.effects);
+    assert_eq!(q.view(&env, 0).focus, Some(Focus::Auto(1)));
+    assert!(q.click(Target::Row(1), None, &mut env, 102).effects.is_empty(), "a click elsewhere on the row has nothing to do");
 }
 
 #[test]
@@ -748,7 +781,7 @@ fn a_click_focuses_and_acts_and_a_click_on_a_steppers_chevron_steps_it() {
     assert!(out.close);
     let (mut q, mut env) = rig(false);
     // a click on the right chevron of the picture mode steps it
-    let out = q.click(Target::Row(0), Some(1), &mut env, 100);
+    let out = q.click(Target::Row(0), Some(Hit::Step(1)), &mut env, 100);
     let Effect::Luna { payload, .. } = &out.effects[0] else { panic!() };
     assert_eq!(payload["settings"]["pictureMode"], "normal");
     // a click on a tile that cannot take the focus does nothing

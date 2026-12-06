@@ -11,7 +11,7 @@
 use super::quick::tiles::{Kind, Row};
 use super::quick::{DisplayInfo, PopupView, VideoInfo, View};
 use crate::kit::text::{role_style, width_of};
-use crate::kit::widgets::{Chip, Stepper, Toggle};
+use crate::kit::widgets::{Chip, Slider, Stepper, Toggle};
 use crate::kit::wrap;
 use crate::kit::{Kit, hint::Hint};
 use lumatv_tokens::TypeRole;
@@ -289,6 +289,92 @@ pub struct RowLayout {
     pub trail: Trail,
     pub trail_at: (f32, f32),
     pub below: Option<Below>,
+    pub level: Option<LevelLayout>,
+}
+
+/// Where the parts of a level row (a track, its number, the Auto control and the room's reading) are inside it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LevelLayout {
+    pub slider: Frame,
+    pub value: Frame,
+    /// The Auto pill.
+    pub auto: Frame,
+    /// The reading's place: its glyph at the left, its number after it.
+    pub room: Frame,
+    pub glyph: f32,
+}
+
+/// What the room's reading says.
+pub const ROOM_ICON: &str = "lightbulb";
+
+/// The pill's size: the Auto word as a control of the same height as a stepper.
+pub fn auto_pill(kit: &mut Kit) -> (f32, f32) {
+    let style = role_style(kit, TypeRole::Label, None, kit.ui.look.ink(), Align::Centre);
+    ((2.0 * kit.space(5) + width_of(kit, style, AUTO).ceil()).ceil(), (kit.line(TypeRole::Label) + 2.0 * kit.space(2)).ceil())
+}
+
+pub const AUTO: &str = "Auto";
+
+/// A level row: the tile and the name with the Auto pill at the right, then the track with its number at the left of the room's reading. When
+/// the name would not stay on one line beside the pill, or the track would be short (a large text size), the pill goes on a line of its own
+/// above the track, the reading at its right and the number beside the name; Auto stays above the track either way.
+fn level_layout(kit: &mut Kit, r: &Row, width: f32, d: Density) -> RowLayout {
+    let ink = kit.ui.look.ink();
+    let ink2 = kit.ui.look.ink2();
+    let (pad, gap, s2) = (kit.space(3), kit.space(4), kit.space(2));
+    let tile = (kit.tokens.target * 0.75).round();
+    let text_x = pad + tile + gap;
+    let w = width - text_x - pad;
+    let label_style = role_style(kit, TypeRole::Label, None, ink, Align::Left);
+    let (label_line, caption_line) = (kit.line(TypeRole::Label), kit.line(TypeRole::Caption));
+    let value_w = width_of(kit, role_style(kit, TypeRole::Label, None, ink, Align::Right), r.widest).ceil();
+    let glyph = (caption_line * 0.85).round();
+    let cap = role_style(kit, TypeRole::Caption, None, ink2, Align::Left);
+    let room_w = (glyph + kit.space(1) + width_of(kit, cap, "100%")).ceil();
+    let (pill_w, pill_h) = auto_pill(kit);
+    let slider_h = Slider::thumb_size(kit).max(label_line);
+    let col_w = value_w.max(room_w);
+    let beside = width_of(kit, label_style, &r.label) + pill_w + kit.space(3) <= w && w - col_w - gap >= 6.0 * Slider::thumb_size(kit);
+    let at = |y: f32, h: f32, band: f32| y + ((band - h) / 2.0).round();
+
+    let trail_w = if beside { pill_w } else { value_w };
+    let label = wrap::lines(kit, label_style, &r.label, (w - trail_w - kit.space(3)).max(1.0), 12);
+    let head_h = (label.len() as f32 * label_line).max(if beside { pill_h } else { label_line });
+    let y0 = d.vpad;
+    let sy = y0 + head_h + s2;
+    let (slider, value, auto, room, h);
+    if beside {
+        let line = slider_h.max(label_line);
+        slider = Frame::new(0.0, at(sy, slider_h, line), w - col_w - gap, slider_h);
+        value = Frame::new(w - col_w, at(sy, label_line, line), col_w, label_line);
+        room = Frame::new(w - room_w, sy + line, room_w, caption_line);
+        auto = Frame::new(w - pill_w, at(y0, pill_h, head_h), pill_w, pill_h);
+        h = sy + line + caption_line + d.vpad;
+    } else {
+        value = Frame::new(w - value_w, at(y0, label_line, head_h), value_w, label_line);
+        auto = Frame::new(0.0, sy, pill_w, pill_h);
+        room = Frame::new(w - room_w, at(sy, caption_line, pill_h), room_w, caption_line);
+        slider = Frame::new(0.0, sy + pill_h + s2, w, slider_h);
+        h = sy + pill_h + s2 + slider_h + d.vpad;
+    }
+    let shift = |f: Frame| Frame::new(f.x + text_x, f.y, f.w, f.h);
+    let words_h = label.len() as f32 * label_line;
+    RowLayout {
+        id: r.id.clone(),
+        kind: r.kind,
+        icon: r.icon.clone(),
+        h,
+        stacked: true,
+        beside: false,
+        tile: Frame::new(pad, d.vpad, tile, tile),
+        words: Frame::new(text_x, d.vpad + ((head_h - words_h) / 2.0).round(), (w - trail_w - kit.space(3)).max(1.0), words_h),
+        label,
+        detail: Vec::new(),
+        trail: Trail::None,
+        trail_at: (0.0, 0.0),
+        below: None,
+        level: Some(LevelLayout { slider: shift(slider), value: shift(value), auto: shift(auto), room: shift(room), glyph }),
+    }
 }
 
 impl RowLayout {
@@ -296,7 +382,7 @@ impl RowLayout {
     /// is not in it).
     pub fn signature(&self) -> String {
         format!(
-            "{}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+            "{}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
             self.id,
             self.kind,
             self.icon,
@@ -306,7 +392,8 @@ impl RowLayout {
             self.trail,
             self.below.as_ref().map(|b| (b.need, b.h, b.frame)),
             (self.stacked, self.beside),
-            self.words
+            self.words,
+            self.level
         )
     }
 }
@@ -399,6 +486,9 @@ pub fn stack_h(kit: &Kit, d: Density, head_h: f32, strip_h: f32, content: f32, f
 
 /// One row laid out for a column `width` wide (its own box; the caller places it).
 pub fn row_layout(kit: &mut Kit, r: &Row, width: f32, d: Density) -> RowLayout {
+    if r.kind == Kind::Level {
+        return level_layout(kit, r, width, d);
+    }
     let ink = kit.ui.look.ink();
     let ink2 = kit.ui.look.ink2();
     let pad = kit.space(3);
@@ -483,6 +573,7 @@ pub fn row_layout(kit: &mut Kit, r: &Row, width: f32, d: Density) -> RowLayout {
         trail_at: (width - pad - trail_w, ((h - trail_h) / 2.0).round()),
         trail,
         below,
+        level: None,
     }
 }
 
@@ -690,10 +781,7 @@ pub struct PopupLayout {
     pub frame: Frame,
     pub title: Vec<String>,
     pub title_w: f32,
-    pub value: Option<(String, f32)>,
     pub text: Vec<String>,
-    /// The slider's box and the places in it, or the option rows.
-    pub slider: Option<SliderLayout>,
     pub options: Vec<Frame>,
     pub body_y: f32,
     /// The options are taller than the room the card has (a long list at a large text size): the card is as tall as the screen allows and the
@@ -721,16 +809,6 @@ impl PopupLayout {
         let window = Frame::new(self.frame.x + first.x, self.frame.y + first.y, first.w, (self.frame.h - first.y - kit.space(5)).max(1.0));
         self.scroll = Some(PopupScroll { window, content_h, tops: self.options.iter().map(|o| o.y - first.y).collect() });
     }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct SliderLayout {
-    pub box_: Frame,
-    pub icon_l: Frame,
-    pub icon_r: Frame,
-    pub track: Frame,
-    pub marks: Frame,
-    pub mark_w: f32,
 }
 
 /// The card keeps this far from the top and bottom of the screen (the safe area).
@@ -771,58 +849,30 @@ fn popup_layout_with(kit: &mut Kit, p: &PopupView, text_max: usize) -> PopupLayo
     let ink = kit.ui.look.ink();
     let title_style = role_style(kit, TypeRole::Title, Some(ui::text::Weight::SemiBold), ink, Align::Left);
     let caption_style = role_style(kit, TypeRole::Caption, None, kit.ui.look.ink2(), Align::Left);
-    let (title_s, text_s) = match p {
-        PopupView::Slider { title, text, .. } | PopupView::Pick { title, text, .. } => (title.clone(), text.clone()),
-    };
-    let value = match p {
-        PopupView::Slider { value, .. } => Some(format!("{}", value.round() as i64)),
-        PopupView::Pick { .. } => None,
-    };
-    let value_w = value.as_ref().map_or(0.0, |v| width_of(kit, title_style, v));
-    let title_w = body_w - if value_w > 0.0 { value_w + kit.space(3) } else { 0.0 };
-    let title = wrap::lines(kit, title_style, &title_s, title_w, 1);
+    let PopupView::Pick { title: title_s, text: text_s, options: opts, .. } = p;
+    let title_w = body_w;
+    let title = wrap::lines(kit, title_style, title_s, title_w, 1);
     let title_h = kit.line(TypeRole::Title);
-    let text = if text_s.is_empty() { Vec::new() } else { wrap::lines(kit, caption_style, &text_s, body_w, text_max) };
+    let text = if text_s.is_empty() { Vec::new() } else { wrap::lines(kit, caption_style, text_s, body_w, text_max) };
     let gap = kit.space(3);
     let mut y = pad + title_h + gap;
     if !text.is_empty() {
         y += text.len() as f32 * kit.line(TypeRole::Caption) + gap;
     }
     let body_y = y;
-    let (mut slider, mut options) = (None, Vec::new());
-    match p {
-        PopupView::Slider { marks, .. } => {
-            let icon = 26.0;
-            let row_h = kit.tokens.target;
-            let in_x = kit.space(4);
-            let box_h = row_h + kit.line(TypeRole::Caption) + kit.space(5);
-            let box_ = Frame::new(pad, body_y, body_w, box_h);
-            let row_y = body_y + kit.space(3);
-            let track_x = pad + in_x + icon + gap;
-            let track_w = body_w - 2.0 * (in_x + icon + gap);
-            let icon_l = Frame::new(pad + in_x, row_y + ((row_h - icon) / 2.0).round(), icon, icon);
-            let icon_r = Frame::new(pad + body_w - in_x - icon, icon_l.y, icon, icon);
-            let track = Frame::new(track_x, row_y, track_w, row_h);
-            let marks_f = Frame::new(track_x, row_y + row_h, track_w, kit.line(TypeRole::Caption));
-            let _ = marks;
-            slider = Some(SliderLayout { box_, icon_l, icon_r, track, marks: marks_f, mark_w: track_w / 3.0 });
-            y = body_y + box_h;
-        }
-        PopupView::Pick { options: opts, .. } => {
-            let label_style = role_style(kit, TypeRole::Label, Some(ui::text::Weight::SemiBold), ink, Align::Left);
-            for o in opts {
-                let x = kit.space(4) + if o.icon.is_empty() { 0.0 } else { 28.0 + kit.space(4) };
-                let lines = wrap::lines(kit, label_style, &o.label, body_w - x - 120.0, 4);
-                let h = 72f32.max(lines.len() as f32 * kit.line(TypeRole::Label) + kit.space(4));
-                options.push(Frame::new(pad, y, body_w, h));
-                y += h + kit.space(1);
-            }
-            y -= if opts.is_empty() { 0.0 } else { kit.space(1) };
-        }
+    let label_style = role_style(kit, TypeRole::Label, Some(ui::text::Weight::SemiBold), ink, Align::Left);
+    let mut options = Vec::new();
+    for o in opts {
+        let x = kit.space(4) + if o.icon.is_empty() { 0.0 } else { 28.0 + kit.space(4) };
+        let lines = wrap::lines(kit, label_style, &o.label, body_w - x - 120.0, 4);
+        let h = 72f32.max(lines.len() as f32 * kit.line(TypeRole::Label) + kit.space(4));
+        options.push(Frame::new(pad, y, body_w, h));
+        y += h + kit.space(1);
     }
+    y -= if opts.is_empty() { 0.0 } else { kit.space(1) };
     let h = y + kit.space(5);
     let frame = Frame::new(popup_x(kit), popup_y(), w, h);
-    PopupLayout { frame, title, title_w, value: value.map(|v| (v, value_w)), text, slider, options, body_y, scroll: None }
+    PopupLayout { frame, title, title_w, text, options, body_y, scroll: None }
 }
 
 #[cfg(test)]
@@ -851,12 +901,12 @@ mod tests {
         r
     }
 
-    /// The owner's tiles (picture, receiver, sleep, do-not-disturb, OLED brightness, auto brightness) as the panel builds them.
+    /// The owner's tiles (picture, receiver, sleep, do-not-disturb, OLED brightness with Auto) as the panel builds them.
     fn owner_rows() -> Vec<Row> {
         let env = crate::panels::env::Env::new(serde_json::json!({}));
         let mut all = crate::panels::quick::tiles::tiles(&env);
         all.extend(crate::panels::quick::tiles::extras(&env));
-        ["picture", "receiver", "sleep", "dnd", "oled", "autobright"].iter().map(|id| all.iter().find(|r| r.id == *id).cloned().expect("a tile")).collect()
+        ["picture", "receiver", "sleep", "dnd", "oled"].iter().map(|id| all.iter().find(|r| r.id == *id).cloned().expect("a tile")).collect()
     }
 
     /// At 100 % text the owner's tiles, the strip, the header and the foot fit the sheet without scrolling, over an app and over Home (where the
@@ -1084,25 +1134,8 @@ mod tests {
     }
 
     #[test]
-    fn the_card_sits_48_px_from_the_sheet_and_is_as_tall_as_its_content() {
+    fn the_card_sits_48_px_from_the_sheet_and_is_as_tall_as_its_options() {
         let (_h, mut kit) = testkit::kit(1.0);
-        let slider = PopupView::Slider {
-            title: "OLED pixel brightness".into(),
-            text: "How bright the screen is.".into(),
-            from: 0.0,
-            to: 100.0,
-            step: 5.0,
-            value: 40.0,
-            marks: ["0", "50", "100"],
-            icons: ["sun-dim", "sun"],
-        };
-        let p = popup_layout(&mut kit, &slider);
-        assert_eq!((p.frame.x, p.frame.y, p.frame.w), (712.0, 137.0, 560.0));
-        assert_eq!(p.frame.x + p.frame.w + 48.0, sheet().x, "48 px from the sheet");
-        let s = p.slider.as_ref().unwrap();
-        assert_eq!(s.box_.w, 512.0);
-        assert!(s.track.w > 380.0 && s.track.w < 420.0, "{}", s.track.w);
-        assert!(p.value.is_some());
         let pick = PopupView::Pick {
             title: "Picture mode".into(),
             text: "How the picture looks.".into(),
@@ -1112,9 +1145,10 @@ mod tests {
             index: 1,
         };
         let q = popup_layout(&mut kit, &pick);
+        assert_eq!((q.frame.x, q.frame.y, q.frame.w), (712.0, 137.0, 560.0));
+        assert_eq!(q.frame.x + q.frame.w + 48.0, sheet().x, "48 px from the sheet");
         assert_eq!(q.options.len(), 7);
         assert!(q.options[0].h >= 72.0);
-        assert!(q.frame.h > p.frame.h, "seven rows are taller than a slider");
         assert!(q.frame.y + q.frame.h < 1080.0 - 48.0, "inside the screen: {}", q.frame.h);
     }
 

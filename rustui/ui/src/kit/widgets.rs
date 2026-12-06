@@ -572,6 +572,7 @@ pub struct Slider {
     frame: Frame,
     from: f64,
     to: f64,
+    focused: bool,
 }
 
 impl Slider {
@@ -588,16 +589,29 @@ impl Slider {
         let ty = frame.y + (frame.h - track_h) / 2.0;
         let track = kit.ui.scene.shape(tw as u32, track_h as u32, z, plate::solid(look.theme.materials.track_off, track_h / 2.0), Props::at(tx, ty));
         let fill = kit.ui.scene.shape(tw as u32, track_h as u32, z + 1, plate::solid(look.accent(), track_h / 2.0), Props::at(tx, ty));
-        let thumb = kit.ui.scene.shape(
-            t as u32,
-            t as u32,
-            z + 2,
-            Shape { corner_radius: t / 2.0, fill: Fill::Solid(look.ink()), border_width: 1.0, border: lit_edge(kit) },
-            Props::at(0.0, 0.0),
-        );
-        let mut s = Self { _track: track, fill, thumb, frame, from, to };
+        let thumb = kit.ui.scene.shape(t as u32, t as u32, z + 2, Self::thumb_shape(kit, false), Props::at(0.0, 0.0));
+        let mut s = Self { _track: track, fill, thumb, frame, from, to, focused: false };
         s.set(kit, value);
         s
+    }
+
+    /// The thumb: the ink with a lit edge, and a ring of the accent while the slider is the focus.
+    fn thumb_shape(kit: &Kit, focused: bool) -> Shape {
+        let look = &kit.ui.look;
+        let t = Self::thumb_size(kit);
+        Shape {
+            corner_radius: t / 2.0,
+            fill: Fill::Solid(look.ink()),
+            border_width: if focused { 3.0 } else { 1.0 },
+            border: if focused { look.accent() } else { lit_edge(kit) },
+        }
+    }
+
+    pub fn set_focused(&mut self, kit: &Kit, focused: bool) {
+        if self.focused != focused {
+            self.focused = focused;
+            self.thumb.reshape(Self::thumb_shape(kit, focused));
+        }
     }
 
     fn fraction(&self, value: f64) -> f32 {
@@ -618,6 +632,139 @@ impl Slider {
 
     pub fn layers(&self) -> usize {
         3
+    }
+
+    /// The value the pointer at `x` means on a slider laid in `frame`: along the track the thumb's centre travels, snapped to `step`.
+    pub fn value_at(kit: &Kit, frame: Frame, x: f32, from: f64, to: f64, step: f64) -> f64 {
+        let t = Self::thumb_size(kit);
+        let f = f64::from(((x - frame.x - t / 2.0) / (frame.w - t).max(1.0)).clamp(0.0, 1.0));
+        let v = from + f * (to - from);
+        if step > 0.0 { (from + ((v - from) / step).round() * step).clamp(from, to) } else { v }
+    }
+}
+
+/// A pill that says one word: on it is the accent, off a wash; the focus rings it in the ink. Paused (on, but not driving for now) is the
+/// wash with an accent edge. It is the switch of a row that has a track beside it (Auto beside the brightness).
+pub struct Pill {
+    img: ImageLayer,
+    text: Text,
+    frame: Frame,
+    state: PillState,
+}
+
+/// How a pill is drawn: whether it is on, whether it is paused, whether it has the focus.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PillState {
+    pub on: bool,
+    pub paused: bool,
+    pub focused: bool,
+}
+
+impl Pill {
+    fn solid(s: PillState) -> bool {
+        s.on && !s.paused
+    }
+
+    fn paint(kit: &Kit, px: &mut Px, s: PillState) {
+        px.clear();
+        let look = &kit.ui.look;
+        let (w, h) = (px.w as f32, px.h as f32);
+        let fill = if Self::solid(s) { look.accent() } else { selected_wash(kit) };
+        let edge = match (s.focused, s.paused) {
+            (true, _) => (look.ink(), 2.0),
+            (false, true) => (look.accent(), 2.0),
+            (false, false) => (edge(kit), 1.0),
+        };
+        px.round_rect(Frame::new(0.0, 0.0, w, h), kit.tokens.radius(Radius::Pill).min(h / 2.0), fill, Some(edge));
+    }
+
+    fn ink(kit: &Kit, s: PillState) -> Rgba {
+        if Self::solid(s) { kit.ui.look.accent_ink() } else { kit.ui.look.ink() }
+    }
+
+    pub fn new(kit: &mut Kit, frame: Frame, z: i32, word: &str, state: PillState) -> std::io::Result<Self> {
+        let mut px = Px::new(frame.w.round() as u32, frame.h.round() as u32);
+        Self::paint(kit, &mut px, state);
+        let img = px.layer(kit, z, Props::at(frame.x, frame.y))?;
+        let style = role_style(kit, TypeRole::Label, None, Self::ink(kit, state), Align::Centre);
+        let text = Text::line_at(kit, frame.x, frame.y + frame.h / 2.0, frame.w, z + 1, style, word)?;
+        Ok(Self { img, text, frame, state })
+    }
+
+    pub fn frame(&self) -> Frame {
+        self.frame
+    }
+
+    pub fn set(&mut self, kit: &mut Kit, state: PillState) {
+        if self.state == state {
+            return;
+        }
+        if Self::solid(self.state) != Self::solid(state) {
+            self.text.set_colour(kit, Self::ink(kit, state));
+        }
+        self.state = state;
+        let mut px = Px::new(self.img.width(), self.img.height());
+        Self::paint(kit, &mut px, state);
+        px.paint(&mut self.img);
+    }
+
+    pub fn layers(&self) -> usize {
+        2
+    }
+
+    pub fn feed_lint(&self, kit: &mut Kit, lint: &mut super::lint::Lint, name: &str, shift: (f32, f32), parent: usize) {
+        let fill = if Self::solid(self.state) { kit.ui.look.accent() } else { selected_wash(kit) };
+        let pill = lint.panel_on(&format!("{name} pill"), Frame::new(self.frame.x + shift.0, self.frame.y + shift.1, self.frame.w, self.frame.h), fill, false, parent);
+        let style = role_style(kit, TypeRole::Label, None, Self::ink(kit, self.state), Align::Centre);
+        let f = self.text.frame();
+        lint.word(kit, name, self.text.text(), Frame::new(f.x + shift.0, f.y + shift.1, f.w, f.h), style, Some(pill));
+    }
+}
+
+/// The room's light as a small glyph and a percentage in the quiet ink, drawn only while there is a reading.
+pub struct Reading {
+    glyph: ImageLayer,
+    at: (f32, f32),
+    text: Text,
+    shown: Option<u8>,
+}
+
+impl Reading {
+    pub fn new(kit: &mut Kit, frame: Frame, glyph: f32, z: i32, icon: &str, value: Option<u8>) -> std::io::Result<Self> {
+        let side = glyph.round() as u32;
+        let ink2 = kit.ui.look.ink2();
+        let mut px = Px::new(side, side);
+        if let Some(g) = kit.icons.draw(icon, side, ink2) {
+            px.lay(&g, side, side, 0, 0);
+        }
+        let at = (frame.x, frame.y + ((frame.h - glyph) / 2.0).round());
+        let img = px.layer(kit, z, Props { visible: value.is_some(), ..Props::at(at.0, at.1) })?;
+        let style = role_style(kit, TypeRole::Caption, None, ink2, Align::Left);
+        let tx = frame.x + glyph + kit.space(1);
+        let text = Text::new(kit, Frame::new(tx, frame.y, frame.w - glyph - kit.space(1), frame.h), z, style, &value.map_or(String::new(), |v| format!("{v}%")))?;
+        Ok(Self { glyph: img, at, text, shown: value })
+    }
+
+    pub fn set(&mut self, kit: &mut Kit, value: Option<u8>) {
+        if self.shown == value {
+            return;
+        }
+        self.shown = value;
+        self.glyph.set(Props { visible: value.is_some(), ..Props::at(self.at.0, self.at.1) });
+        self.text.set(kit, &value.map_or(String::new(), |v| format!("{v}%")));
+    }
+
+    pub fn layers(&self) -> usize {
+        2
+    }
+
+    pub fn feed_lint(&self, kit: &mut Kit, lint: &mut super::lint::Lint, name: &str, shift: (f32, f32), panel: Option<usize>) {
+        if self.shown.is_none() {
+            return;
+        }
+        let style = role_style(kit, TypeRole::Caption, None, kit.ui.look.ink2(), Align::Left);
+        let f = self.text.frame();
+        lint.word(kit, name, self.text.text(), Frame::new(f.x + shift.0, f.y + shift.1, f.w, f.h), style, panel);
     }
 }
 

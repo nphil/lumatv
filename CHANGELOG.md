@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Quick Settings has one OLED pixel brightness box with its own slider and an Auto pill, replacing the separate Auto brightness tile (saved arrangements show the brightness box where the old tile was). While Auto follows the room the slider follows the helper's level and a small bulb shows the room's light as a percentage of the helper's dark-to-lit scale. The pointer presses or drags the slider and presses Auto; the D-pad moves between the slider and Auto with Up and Down.
+
 UniFi no longer reports "multiple devices are using the same IP address" for the TV after a restart: the boot step limits ARP answers to the interface that owns each address before the network comes up, instead of when the helper's guard starts. LAN traffic now leaves through the wired interface with its address: while Wi-Fi shares the subnet, its connected route is kept 100 metric steps behind the wire's.
 
 After a restart the TV no longer opens the last HDMI input and wakes the device behind it while LumaTV loads: Home is the first thing on screen, unless an input was what was on screen before the restart.

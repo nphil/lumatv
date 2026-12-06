@@ -27,7 +27,7 @@ use crate::kit::focus::Id;
 use crate::kit::hint::{Action, Hint, Key};
 use crate::kit::screen::{Effect, Input};
 use serde_json::{Value, json};
-use tiles::{Act, Kind, Row, Slider};
+use tiles::{Act, Kind, Row};
 
 /// Where the keys are: the profiles' strip above the list, the list, or "All settings" under it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +96,17 @@ impl Target {
     }
 }
 
+/// Where on a row a click or a drag of the pointer landed, when that is not the row as a whole.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hit {
+    /// -1 or 1: the left or right chevron of a stepper or a nudge, which step the value as Left and Right do.
+    Step(i32),
+    /// A level row's Auto switch.
+    Auto,
+    /// A level row's track: the value the pointer is at (a multiple of the step).
+    Track(f64),
+}
+
 /// A value to an act: the index a stepper chose, the way a nudge was pushed, a switch's new state, a slider's value.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Val {
@@ -117,7 +128,6 @@ struct Edit {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Popup {
-    Slider { row: String, spec: Slider, shown: f64, key_at: u64 },
     Pick { row: String, act: Act, title: String, text: &'static str, icon: String, options: Vec<String>, index: usize },
     Add { items: Vec<(String, String, String)>, text: &'static str, index: usize },
 }
@@ -171,6 +181,8 @@ fn owner_active(env: &Env) -> bool {
 pub enum Focus {
     Strip(usize),
     Row(usize),
+    /// The Auto switch of a level row (the row's second stop).
+    Auto(usize),
     Foot,
     EditRow(usize),
     EditAdd,
@@ -197,7 +209,6 @@ pub struct OptionView {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PopupView {
-    Slider { title: String, text: String, from: f64, to: f64, step: f64, value: f64, marks: [&'static str; 3], icons: [&'static str; 2] },
     Pick { title: String, text: String, options: Vec<OptionView>, index: usize },
 }
 
@@ -237,6 +248,8 @@ pub struct Quick {
     zone: Zone,
     stop: Option<usize>,
     seg: usize,
+    /// The focus is on the Auto switch of a level row rather than on its track.
+    auto: bool,
     /// The picture choice last made: its slot, the mode it puts in force and the mode it left.
     pick: Option<(usize, String, String)>,
     touched: bool,
@@ -250,7 +263,6 @@ pub struct Quick {
     order: Option<Vec<String>>,
     persisted: Option<Vec<String>>,
     read_due: Option<u64>,
-    slider_due: Option<u64>,
     clock_due: Option<u64>,
     shot_due: Option<u64>,
     info_due: Option<u64>,
@@ -282,6 +294,7 @@ impl Quick {
             zone: Zone::List,
             stop: None,
             seg: 0,
+            auto: false,
             pick: None,
             touched: false,
             editing: false,
@@ -293,7 +306,6 @@ impl Quick {
             order: None,
             persisted: None,
             read_due: None,
-            slider_due: None,
             clock_due: None,
             shot_due: None,
             info_due: None,
@@ -350,6 +362,7 @@ impl Quick {
 
     fn enter(&mut self, rows: &[Row], i: Option<usize>) {
         self.stop = i;
+        self.auto = false;
         self.seg = match i.and_then(|i| rows.get(i)) {
             Some(r) if r.kind == Kind::Stepper => r.index.unwrap_or(0).min(r.options.len().saturating_sub(1)),
             _ => 0,
@@ -540,7 +553,7 @@ impl Quick {
                 out.asks.push(Ask::Settings((*page).to_string()));
                 out.close = true;
             }
-            (Act::Oled, Val::Delta(d)) => out.effects = Self::set_level(env, Self::level(env, 0.0) + f64::from(d) * 5.0, now),
+            (Act::Oled, Val::Delta(d)) => out.effects = Self::set_level(env, Self::level(env, 0.0) + f64::from(d) * tiles::LEVEL_STEP, now),
             (Act::Oled, Val::Num(n)) => out.effects = Self::set_level(env, n, now),
             (Act::AutoBright, Val::On(on)) => out.effects.push(Effect::Theme { tag: tags::THEME, patch: crate::autobright::patch(on) }),
             (Act::ScreenOff, _) => {
@@ -592,8 +605,8 @@ impl Quick {
     /// a value or an action is pressed, a nudge opens its page.
     fn activate(&mut self, rows: &[Row], i: usize, env: &mut Env, now: u64) -> Out {
         let Some(r) = rows.get(i).filter(|r| r.focusable()).cloned() else { return Out::default() };
-        if (r.slider.is_some() || r.kind == Kind::Stepper) && env.popups_on() {
-            self.open_popup(&r, env, now);
+        if r.kind == Kind::Stepper && env.popups_on() {
+            self.open_popup(&r);
             return Out::default();
         }
         match r.kind {
@@ -604,21 +617,16 @@ impl Quick {
         }
     }
 
-    fn open_popup(&mut self, r: &Row, env: &Env, now: u64) {
-        self.slider_due = Some(now + 400);
-        self.popup = Some(if let Some(spec) = &r.slider {
-            Popup::Slider { row: r.id.clone(), spec: spec.clone(), shown: Self::level(env, 0.0), key_at: 0 }
-        } else {
-            let x = tiles::pick_extras(&r.id);
-            Popup::Pick {
-                row: r.id.clone(),
-                act: r.act.clone(),
-                title: r.label.clone(),
-                text: x.text,
-                icon: x.icon.map_or_else(|| r.icon.clone(), str::to_string),
-                options: r.options.clone(),
-                index: r.index.filter(|&i| !matches!(&r.act, Act::Picture(values) if !values.get(i).is_some_and(|(_, active)| *active))).or_else(|| match &r.act { Act::Picture(values) => values.iter().position(|(_, active)| *active), _ => None }).unwrap_or(0),
-            }
+    fn open_popup(&mut self, r: &Row) {
+        let x = tiles::pick_extras(&r.id);
+        self.popup = Some(Popup::Pick {
+            row: r.id.clone(),
+            act: r.act.clone(),
+            title: r.label.clone(),
+            text: x.text,
+            icon: x.icon.map_or_else(|| r.icon.clone(), str::to_string),
+            options: r.options.clone(),
+            index: r.index.filter(|&i| !matches!(&r.act, Act::Picture(values) if !values.get(i).is_some_and(|(_, active)| *active))).or_else(|| match &r.act { Act::Picture(values) => values.iter().position(|(_, active)| *active), _ => None }).unwrap_or(0),
         });
     }
 
@@ -662,6 +670,9 @@ impl Quick {
             }
             Zone::Strip => self.strip_key(k, env, now),
             Zone::List => {
+                if let Some(out) = self.level_key(k, &rows, env, now) {
+                    return out;
+                }
                 // Down past the last tile lands on the button; the list itself stops at its last row
                 if k == K::Down && self.stop.is_some_and(|s| Self::step(&rows, s, 1).is_none()) {
                     self.zone = Zone::Foot;
@@ -678,6 +689,29 @@ impl Quick {
                 }
                 if k == K::Back { Out::close() } else { Out::default() }
             }
+        }
+    }
+
+    /// A level row's two stops, the track and the Auto switch: the switch is a step away from the track toward the side it sits on, OK on it
+    /// flips it and the track's Left and Right are the list's own. `None` is "not mine".
+    fn level_key(&mut self, k: K, rows: &[Row], env: &mut Env, now: u64) -> Option<Out> {
+        let r = self.stop.and_then(|s| rows.get(s)).filter(|r| r.kind == Kind::Level)?;
+        match (k, self.auto) {
+            (K::Up, false) => {
+                self.auto = true;
+                Some(Out::default())
+            }
+            (K::Down, true) => {
+                self.auto = false;
+                Some(Out::default())
+            }
+            (K::Ok, true) => Some(self.act(&Act::AutoBright, Val::On(!r.on), env, now)),
+            (K::Left | K::Right, true) => Some(Out::default()),
+            (K::Up, true) => {
+                self.auto = false;
+                None
+            }
+            _ => None,
         }
     }
 
@@ -704,7 +738,7 @@ impl Quick {
             K::Left | K::Right => {
                 let d = if k == K::Left { -1 } else { 1 };
                 match r.kind {
-                    Kind::Nudge => Some(self.act(&r.act.clone(), Val::Delta(d), env, now)),
+                    Kind::Nudge | Kind::Level => Some(self.act(&r.act.clone(), Val::Delta(d), env, now)),
                     Kind::Stepper => {
                         let from = if matches!(r.act, Act::Picture(_)) { r.index.unwrap_or(if d > 0 { r.options.len().saturating_sub(1) } else { 0 }) } else { self.seg };
                         if let Some(next) = r.step_index(from, d) {
@@ -717,7 +751,7 @@ impl Quick {
                     // Do Not Disturb's switch has a card of durations, as a stepper's choices open on OK: Right opens it
                     Kind::Toggle if matches!(r.act, Act::Dnd(_)) && d > 0 => {
                         let r = r.clone();
-                        self.open_popup(&r, env, now);
+                        self.open_popup(&r);
                         Some(Out::default())
                     }
                     _ => (d > 0).then(Out::default),
@@ -787,19 +821,6 @@ impl Quick {
         let Some(mut popup) = self.popup.take() else { return out };
         let mut close = false;
         match &mut popup {
-            Popup::Slider { row, spec, shown, key_at } => match k {
-                K::Left | K::Right => {
-                    let v = (*shown + if k == K::Left { -spec.step } else { spec.step }).clamp(spec.from, spec.to);
-                    if v != *shown {
-                        *shown = v;
-                        *key_at = now;
-                        let rows = tiles::everything(env);
-                        if let Some(r) = rows.iter().find(|r| r.id == *row) { out = self.act(&r.act, Val::Num(v), env, now); }
-                    }
-                }
-                K::Ok | K::Back => close = true,
-                _ => {}
-            },
             Popup::Pick { act, options, index, .. } => match k {
                 K::Up | K::Down => {
                     let enabled = |i| !matches!(&*act, Act::Picture(values) if !values.get(i).is_some_and(|(_, active)| *active));
@@ -940,9 +961,9 @@ impl Quick {
 
     // ---- the pointer
 
-    /// A click on `t`: it takes the focus as the D-pad would and is acted on. `side` is -1 or 1 for a click on a stepper's left or right
-    /// chevron (they step the value, as Left and Right do).
-    pub fn click(&mut self, t: Target, side: Option<i32>, env: &mut Env, now: u64) -> Out {
+    /// A click on `t`: it takes the focus as the D-pad would and is acted on. `hit` says where on a row it landed: a chevron of a stepper
+    /// (they step the value, as Left and Right do), a level row's track or its Auto switch.
+    pub fn click(&mut self, t: Target, hit: Option<Hit>, env: &mut Env, now: u64) -> Out {
         self.touched = true;
         if let Some(pin) = self.pin.as_mut() {
             return match t {
@@ -984,8 +1005,8 @@ impl Quick {
                 }
                 self.enter(&rows, Some(i));
                 self.sync_focus_id(&rows);
-                match (side, rows[i].kind) {
-                    (Some(d), Kind::Stepper) => {
+                match (hit, rows[i].kind) {
+                    (Some(Hit::Step(d)), Kind::Stepper) => {
                         let from = if matches!(rows[i].act, Act::Picture(_)) { rows[i].index.unwrap_or(if d > 0 { rows[i].options.len().saturating_sub(1) } else { 0 }) } else { self.seg };
                         if let Some(next) = rows[i].step_index(from, d) {
                             self.seg = next;
@@ -994,9 +1015,14 @@ impl Quick {
                         Out::default()
                     }
                     // the chevrons of a nudge push the value the way a key does
-                    (Some(d), Kind::Nudge) => {
+                    (Some(Hit::Step(d)), Kind::Nudge) => {
                         let act = rows[i].act.clone();
                         self.act(&act, Val::Delta(d), env, now)
+                    }
+                    (Some(Hit::Track(v)), Kind::Level) => self.act(&Act::Oled, Val::Num(v), env, now),
+                    (Some(Hit::Auto), Kind::Level) => {
+                        self.auto = true;
+                        self.act(&Act::AutoBright, Val::On(!rows[i].on), env, now)
                     }
                     _ => self.activate(&rows, i, env, now),
                 }
@@ -1074,16 +1100,6 @@ impl Quick {
             self.shot_due = None;
             out.effects.push(Effect::Request { tag: tags::CAPTURE_POST, method: "POST".into(), path: "/v1/capture/screenshot".into(), body: Some(json!({})) });
         }
-        if let Some(Popup::Slider { shown, key_at, .. }) = self.popup.as_mut() {
-            self.slider_due = Some(now + 400);
-            // the card follows what the TV says when it says something else (a remote's own key, a plugin), but not while a key is moving it
-            if now.saturating_sub(*key_at) >= 800 {
-                let v = Self::level(env, *shown);
-                if v != *shown {
-                    *shown = v;
-                }
-            }
-        }
         if self.hold.tick(now) {
             self.held(env);
         }
@@ -1091,8 +1107,7 @@ impl Quick {
     }
 
     pub fn due_at(&self) -> Option<u64> {
-        let slider = if matches!(self.popup, Some(Popup::Slider { .. })) { self.slider_due } else { None };
-        [self.read_due, self.clock_due, self.shot_due, self.info_due, slider, self.hold.due_at(), self.life.due_at()].into_iter().flatten().min()
+        [self.read_due, self.clock_due, self.shot_due, self.info_due, self.hold.due_at(), self.life.due_at()].into_iter().flatten().min()
     }
 
     /// What the helper answered to the panel's requests: the capture's state after a command, the profile switch (and its PIN).
@@ -1162,7 +1177,6 @@ impl Quick {
         let strip = people(env);
         let editing = self.editing;
         let popup = self.popup.as_ref().map(|p| match p {
-            Popup::Slider { spec, shown, .. } => PopupView::Slider { title: spec.title.into(), text: spec.text.into(), from: spec.from, to: spec.to, step: spec.step, value: *shown, marks: spec.marks, icons: spec.icons },
             Popup::Pick { row, act, title, text, icon, options, index } => {
                 let current = tiles::everything(env).into_iter().map(|r| self.with_pick(r, env)).find(|r| r.id == *row).and_then(|r| r.index);
                 let dnd = (row == "dnd").then(|| crate::dnd::Dnd::from_json(env.topic(crate::dnd::TOPIC).unwrap_or(&Value::Null)));
@@ -1206,7 +1220,7 @@ impl Quick {
             match self.zone {
                 Zone::Foot => Some(Focus::Foot),
                 Zone::Strip => Some(Focus::Strip(self.strip)),
-                Zone::List => self.stop.map(Focus::Row),
+                Zone::List => self.stop.map(|s| if self.auto { Focus::Auto(s) } else { Focus::Row(s) }),
             }
         };
         let (clock_text, head) = if editing {

@@ -9,8 +9,8 @@
 //! dots, the card's slider, the clock) is changed in place; what changes the layout builds the panel's content again under the same root.
 
 use super::life::Phase;
-use super::quick::tiles::Row;
-use super::quick::{EditView, Focus, PadView, Person, PopupView, Target, View};
+use super::quick::tiles::{self, Row};
+use super::quick::{EditView, Focus, Hit, PadView, Person, PopupView, Target, View};
 use super::quick_layout::{self as lay, ChipFace, PopupLayout, RowLayout, SignalLayout, Trail};
 use super::stage::{Stage, Touch};
 use super::ui::{Arrive, Line, Scroll, WordLine, Words, hints_width};
@@ -22,9 +22,9 @@ use crate::kit::icon;
 use crate::kit::lint::Lint;
 use crate::kit::pane::{Pane, PaneKind};
 use crate::kit::pointer::Sample;
-use crate::kit::text::{role_style, width_of};
+use crate::kit::text::{Text, role_style, width_of};
 use crate::kit::widgets::{
-    Chip, Hover, Lift, Plate, Px, Slider, Spot, Stepper, Toggle, edge as wash_edge, focus_wash, lit_edge, rotate_cw, selected_wash, tile,
+    Chip, Hover, Lift, Pill, PillState, Plate, Px, Reading, Slider, Spot, Stepper, Toggle, edge as wash_edge, focus_wash, lit_edge, rotate_cw, selected_wash, tile,
 };
 use crate::kit::viewport::Reach;
 use crate::kit::wrap;
@@ -74,6 +74,16 @@ enum Ctrl {
     Chip(#[allow(dead_code)] Chip),
     Value { _text: Option<Line>, _chevron: Option<ImageLayer> },
     Stepper(Stepper),
+    Level(Box<LevelCtrl>),
+}
+
+/// A level row's controls: the track and its number, the Auto pill and the room's reading.
+struct LevelCtrl {
+    slider: Slider,
+    value: Text,
+    pill: Pill,
+    room: Reading,
+    shown: String,
 }
 
 struct RowArt {
@@ -207,26 +217,16 @@ struct PickRow {
     _tick: Option<ImageLayer>,
 }
 
-// one card is up at a time: boxing the slider would only add an indirection to what is made and dropped with it
-#[allow(clippy::large_enum_variant)]
-enum PopupFace {
-    Slider { slider: Slider, value: Line, shown: f64 },
-    Pick { rows: Vec<PickRow> },
-}
-
 struct PopupBuilt {
     sig: String,
     _group: Option<Group>,
     _pane: Pane,
     _title: Words,
     _text: Option<Words>,
-    face: PopupFace,
+    rows: Vec<PickRow>,
     layout: PopupLayout,
     /// The options' window, when they are taller than the card can be.
     scroll: Option<Scroll>,
-    _box: Option<ShapeLayer>,
-    _marks: Vec<Words>,
-    _icons: Vec<ImageLayer>,
 }
 
 /// The rows as they were measured and wrapped, for the data and the kit they were measured with: the rows are laid out again only when one of those changes.
@@ -255,6 +255,8 @@ pub struct QuickSurface {
     popup_hover: Hover,
     popup_modal: bool,
     shake_due: Option<(u64, usize)>,
+    /// A drag on a level row's track: the row and the value last set.
+    drag: Option<(usize, f64)>,
     /// The signal line as last laid out, for the kit's generation, the text size and the chips it says: measured again only when one changes.
     signal_layout: Option<(SignalKey, SignalLayout)>,
     row_cache: Option<RowCache>,
@@ -267,7 +269,7 @@ fn person_who(p: &Person) -> Who {
 impl QuickSurface {
     /// `z` is the panels' band base.
     pub fn new(z: i32) -> Self {
-        Self { stage: Stage::new(z, SCOPE), built: None, popup: None, popup_hover: Hover::new(z + 24), popup_modal: false, shake_due: None, signal_layout: None, row_cache: None }
+        Self { stage: Stage::new(z, SCOPE), built: None, popup: None, popup_hover: Hover::new(z + 24), popup_modal: false, shake_due: None, drag: None, signal_layout: None, row_cache: None }
     }
 
     pub fn is_up(&self) -> bool {
@@ -321,7 +323,24 @@ impl QuickSurface {
         Plate::new(kit, engine, parent, Spot { id, screen: frame, local, region, scope, z }, lift, r)
     }
 
+    fn level_number(r: &Row) -> f64 {
+        r.value.parse().unwrap_or(0.0)
+    }
+
+    fn build_level(kit: &mut Kit, r: &Row, lv: &lay::LevelLayout, x: f32, y: f32, z: i32) -> std::io::Result<Ctrl> {
+        let at = |f: Frame| Frame::new(x + f.x, y + f.y, f.w, f.h);
+        let ink = kit.ui.look.ink();
+        let slider = Slider::new(kit, at(lv.slider), z, tiles::LEVEL_FROM, tiles::LEVEL_TO, Self::level_number(r));
+        let value = Text::new(kit, at(lv.value), z, role_style(kit, TypeRole::Label, None, ink, Align::Right), &r.value)?;
+        let pill = Pill::new(kit, at(lv.auto), z, lay::AUTO, PillState { on: r.on, paused: r.paused, focused: false })?;
+        let room = Reading::new(kit, at(lv.room), lv.glyph, z, lay::ROOM_ICON, r.room)?;
+        Ok(Ctrl::Level(Box::new(LevelCtrl { slider, value, pill, room, shown: r.value.clone() })))
+    }
+
     fn build_ctrl(kit: &mut Kit, r: &Row, l: &RowLayout, x: f32, y: f32, z: i32) -> std::io::Result<Ctrl> {
+        if let Some(lv) = &l.level {
+            return Self::build_level(kit, r, lv, x, y, z);
+        }
         let ink2 = kit.ui.look.ink2();
         Ok(match &l.trail {
             Trail::None => match &l.below {
@@ -715,19 +734,13 @@ impl QuickSurface {
     }
 
     fn popup_signature(kit: &Kit, p: &PopupView) -> String {
-        match p {
-            PopupView::Slider { title, text, from, to, step, marks, icons, .. } => {
-                format!("slider|{}|{}|{title}|{text}|{from}|{to}|{step}|{marks:?}|{icons:?}", kit.generation(), kit.text_scale)
-            }
-            PopupView::Pick { title, text, options, .. } => {
-                format!(
-                    "pick|{}|{}|{title}|{text}|{:?}",
-                    kit.generation(),
-                    kit.text_scale,
-                    options.iter().map(|o| (&o.label, &o.icon, &o.detail, o.current, o.enabled)).collect::<Vec<_>>()
-                )
-            }
-        }
+        let PopupView::Pick { title, text, options, .. } = p;
+        format!(
+            "pick|{}|{}|{title}|{text}|{:?}",
+            kit.generation(),
+            kit.text_scale,
+            options.iter().map(|o| (&o.label, &o.icon, &o.detail, o.current, o.enabled)).collect::<Vec<_>>()
+        )
     }
 
     fn build_popup(kit: &mut Kit, engine: &mut Engine, root_group: &Group, z: i32, p: &PopupView, sig: String) -> std::io::Result<PopupBuilt> {
@@ -737,7 +750,6 @@ impl QuickSurface {
         let group = scene.group(Some(root_group.id()), GroupPose::IDENTITY).map_err(other)?;
         let ink = kit.ui.look.ink();
         let ink2 = kit.ui.look.ink2();
-        let ink3 = kit.ui.look.ink3();
         let pad = kit.space(6);
         let f = layout.frame;
         let mut built = scene.adopting_view(&group, || -> std::io::Result<PopupBuilt> {
@@ -750,126 +762,78 @@ impl QuickSurface {
                 let lines: Vec<WordLine> = layout.text.iter().map(|t| WordLine::new(t, TypeRole::Caption, ink2)).collect();
                 Some(Words::new(kit, f.x + pad, f.y + pad + kit.line(TypeRole::Title) + kit.space(3), f.w - 2.0 * pad, z + 2, &lines)?)
             };
-            let (mut marks_words, mut icons, mut box_shape, mut scroll) = (Vec::new(), Vec::new(), None, None);
-            let face = match p {
-                PopupView::Slider { from, to, value, marks, icons: ends, .. } => {
-                    let s = layout.slider.clone().expect("a slider layout");
-                    let bx = Frame::new(f.x + s.box_.x, f.y + s.box_.y, s.box_.w, s.box_.h);
-                    box_shape = Some(plate::shape(
-                        &kit.ui,
-                        bx,
-                        z + 1,
-                        Shape { corner_radius: kit.tokens.radius(Radius::Row), fill: Fill::Solid(focus_wash(kit)), border_width: 1.0, border: lit_edge(kit) },
-                    ));
-                    for (k, m) in marks.iter().enumerate() {
-                        let al = if k == 0 {
-                            Align::Left
-                        } else if k == 2 {
-                            Align::Right
-                        } else {
-                            Align::Centre
-                        };
-                        // the thirds of the marks' width fall between pixels: the layer goes on a whole one (a run between pixels is sampled soft)
-                        marks_words.push(Words::new(
-                            kit,
-                            (f.x + s.marks.x + k as f32 * s.mark_w).round(),
-                            f.y + s.marks.y,
-                            s.mark_w.round(),
-                            z + 2,
-                            &[WordLine::new(m, TypeRole::Caption, ink3).aligned(al)],
-                        )?);
-                    }
-                    for (k, name) in ends.iter().enumerate() {
-                        let fr = if k == 0 { s.icon_l } else { s.icon_r };
-                        if let Some(i) = icon::layer(kit, name, 26, ink3, z + 2, Props::at(f.x + fr.x, f.y + fr.y))? {
-                            icons.push(i);
-                        }
-                    }
-                    let track = Frame::new(f.x + s.track.x, f.y + s.track.y, s.track.w, s.track.h);
-                    let slider = Slider::new(kit, track, z + 2, *from, *to, *value);
-                    let vstyle = role_style(kit, TypeRole::Title, Some(Weight::SemiBold), ink, Align::Right);
-                    let vw = layout.value.as_ref().map_or(80.0, |v| width_of(kit, vstyle, "100").max(v.1 + 2.0));
-                    let value_line = Line::new(
+            let PopupView::Pick { options, .. } = p;
+            let (rows, scroll) = {
+                // the options move in a window of the card when they are more than it can hold
+                let scroll = layout.scroll.as_ref().map(|sc| Scroll::new(kit, &group, sc.window, sc.content_h, Reach::lift(kit, Lift::Row, (sc.window.w, layout.options.iter().fold(0.0, |m: f32, o| m.max(o.h)))))).transpose()?;
+                let parent = scroll.as_ref().map_or(&group, |s| &s.inner);
+                let mut rows = Vec::new();
+                for (i, o) in options.iter().enumerate() {
+                    let option_ink = if o.enabled { ink } else { ink2 };
+                    let of = layout.options[i];
+                    let rf = Frame::new(f.x + of.x, f.y + of.y, of.w, of.h);
+                    let fits = match (&scroll, &layout.scroll) {
+                        (Some(s), Some(sc)) => s.fits(sc.tops[i], of.h, 0.0),
+                        _ => true,
+                    };
+                    let id = Target::Option(i).id();
+                    let plate_parts = Self::make_plate(
                         kit,
-                        Frame::new(f.x + f.w - pad - vw, f.y + pad, vw, kit.line(TypeRole::Title)),
-                        z + 2,
-                        vstyle,
-                        &format!("{}", value.round() as i64),
+                        engine,
+                        parent,
+                        id,
+                        if fits { rf } else { zero() },
+                        rf,
+                        REGION_POPUP,
+                        POPUP_SCOPE,
+                        z + 1,
+                        Lift::Row,
+                        Radius::Row,
                     )?;
-                    PopupFace::Slider { slider, value: value_line, shown: *value }
-                }
-                PopupView::Pick { options, .. } => {
-                    // the options move in a window of the card when they are more than it can hold
-                    scroll = layout.scroll.as_ref().map(|sc| Scroll::new(kit, &group, sc.window, sc.content_h, Reach::lift(kit, Lift::Row, (sc.window.w, layout.options.iter().fold(0.0, |m: f32, o| m.max(o.h)))))).transpose()?;
-                    let parent = scroll.as_ref().map_or(&group, |s| &s.inner);
-                    let mut rows = Vec::new();
-                    for (i, o) in options.iter().enumerate() {
-                        let option_ink = if o.enabled { ink } else { ink2 };
-                        let of = layout.options[i];
-                        let rf = Frame::new(f.x + of.x, f.y + of.y, of.w, of.h);
-                        let fits = match (&scroll, &layout.scroll) {
-                            (Some(s), Some(sc)) => s.fits(sc.tops[i], of.h, 0.0),
-                            _ => true,
+                    let x = kit.space(4) + if o.icon.is_empty() { 0.0 } else { 28.0 + kit.space(4) };
+                    let (icon_layer, words, detail, tick) = scene.adopting(parent, || -> std::io::Result<_> {
+                        let icon_layer = if o.icon.is_empty() {
+                            None
+                        } else {
+                            icon::layer(kit, &o.icon, 28, ink2, z + 2, Props::at(rf.x + kit.space(4), rf.y + ((rf.h - 28.0) / 2.0).round()))?
                         };
-                        let id = Target::Option(i).id();
-                        let plate_parts = Self::make_plate(
-                            kit,
-                            engine,
-                            parent,
-                            id,
-                            if fits { rf } else { zero() },
-                            rf,
-                            REGION_POPUP,
-                            POPUP_SCOPE,
-                            z + 1,
-                            Lift::Row,
-                            Radius::Row,
-                        )?;
-                        let x = kit.space(4) + if o.icon.is_empty() { 0.0 } else { 28.0 + kit.space(4) };
-                        let (icon_layer, words, detail, tick) = scene.adopting(parent, || -> std::io::Result<_> {
-                            let icon_layer = if o.icon.is_empty() {
-                                None
-                            } else {
-                                icon::layer(kit, &o.icon, 28, ink2, z + 2, Props::at(rf.x + kit.space(4), rf.y + ((rf.h - 28.0) / 2.0).round()))?
-                            };
-                            let option_style = role_style(kit, TypeRole::Label, Some(Weight::SemiBold), option_ink, Align::Left);
-                            let lines = wrap::lines(kit, option_style, &o.label, rf.w - x - 120.0, 4);
-                            let wl: Vec<WordLine> = lines.iter().map(|t| WordLine::new(t, TypeRole::Label, option_ink).weight(Weight::SemiBold)).collect();
-                            let wh = Words::height_of(kit, &wl);
-                            let words = Words::new(kit, rf.x + x, rf.y + ((rf.h - wh) / 2.0).round(), rf.w - x - 120.0, z + 2, &wl)?;
-                            let (detail, tick) = if o.current {
-                                (
-                                    None,
-                                    icon::layer(
-                                        kit,
-                                        "check",
-                                        28,
-                                        kit.ui.look.accent(),
-                                        z + 2,
-                                        Props::at(rf.x + rf.w - kit.space(4) - 28.0, rf.y + ((rf.h - 28.0) / 2.0).round()),
-                                    )?,
-                                )
-                            } else if !o.enabled || !o.detail.is_empty() {
-                                let detail = if o.enabled { o.detail.as_str() } else { "Not available" };
-                                let dw = width_of(kit, role_style(kit, TypeRole::Caption, None, ink2, Align::Right), detail) + 2.0;
-                                let w = Words::new(
+                        let option_style = role_style(kit, TypeRole::Label, Some(Weight::SemiBold), option_ink, Align::Left);
+                        let lines = wrap::lines(kit, option_style, &o.label, rf.w - x - 120.0, 4);
+                        let wl: Vec<WordLine> = lines.iter().map(|t| WordLine::new(t, TypeRole::Label, option_ink).weight(Weight::SemiBold)).collect();
+                        let wh = Words::height_of(kit, &wl);
+                        let words = Words::new(kit, rf.x + x, rf.y + ((rf.h - wh) / 2.0).round(), rf.w - x - 120.0, z + 2, &wl)?;
+                        let (detail, tick) = if o.current {
+                            (
+                                None,
+                                icon::layer(
                                     kit,
-                                    rf.x + rf.w - kit.space(4) - dw,
-                                    rf.y + ((rf.h - kit.line(TypeRole::Caption)) / 2.0).round(),
-                                    dw,
+                                    "check",
+                                    28,
+                                    kit.ui.look.accent(),
                                     z + 2,
-                                    &[WordLine::new(detail, TypeRole::Caption, ink2).aligned(Align::Right)],
-                                )?;
-                                (Some(w), None)
-                            } else {
-                                (None, None)
-                            };
-                            Ok((icon_layer, words, detail, tick))
-                        })?;
-                        rows.push(PickRow { plate: plate_parts, _icon: icon_layer, _words: words, _detail: detail, _tick: tick });
-                    }
-                    PopupFace::Pick { rows }
+                                    Props::at(rf.x + rf.w - kit.space(4) - 28.0, rf.y + ((rf.h - 28.0) / 2.0).round()),
+                                )?,
+                            )
+                        } else if !o.enabled || !o.detail.is_empty() {
+                            let detail = if o.enabled { o.detail.as_str() } else { "Not available" };
+                            let dw = width_of(kit, role_style(kit, TypeRole::Caption, None, ink2, Align::Right), detail) + 2.0;
+                            let w = Words::new(
+                                kit,
+                                rf.x + rf.w - kit.space(4) - dw,
+                                rf.y + ((rf.h - kit.line(TypeRole::Caption)) / 2.0).round(),
+                                dw,
+                                z + 2,
+                                &[WordLine::new(detail, TypeRole::Caption, ink2).aligned(Align::Right)],
+                            )?;
+                            (Some(w), None)
+                        } else {
+                            (None, None)
+                        };
+                        Ok((icon_layer, words, detail, tick))
+                    })?;
+                    rows.push(PickRow { plate: plate_parts, _icon: icon_layer, _words: words, _detail: detail, _tick: tick });
                 }
+                (rows, scroll)
             };
             Ok(PopupBuilt {
                 sig,
@@ -877,12 +841,9 @@ impl QuickSurface {
                 _pane: pane,
                 _title: title,
                 _text: text,
-                face,
+                rows,
                 layout: layout.clone(),
                 scroll,
-                _box: box_shape,
-                _marks: marks_words,
-                _icons: icons,
             })
         })?;
         built._group = Some(group);
@@ -893,10 +854,8 @@ impl QuickSurface {
 
     fn drop_popup(&mut self, engine: &mut Engine) {
         if let Some(p) = self.popup.take() {
-            if let PopupFace::Pick { rows } = p.face {
-                for r in rows {
-                    r.plate.destroy(engine);
-                }
+            for r in p.rows {
+                r.plate.destroy(engine);
             }
         }
         self.popup_hover.hide();
@@ -1092,14 +1051,6 @@ impl QuickSurface {
             self.popup_modal = true;
             self.stage.refocus();
         }
-        // the slider follows the value
-        if let (Some(PopupBuilt { face: PopupFace::Slider { slider, value, shown }, .. }), PopupView::Slider { value: v, .. }) = (self.popup.as_mut(), p)
-            && (*v - *shown).abs() > f64::EPSILON
-        {
-            slider.set(kit, *v);
-            value.text.set(kit, &format!("{}", v.round() as i64));
-            *shown = *v;
-        }
         Ok(())
     }
 
@@ -1159,7 +1110,7 @@ impl QuickSurface {
     fn focus_id(view: &View) -> Option<Id> {
         match view.focus.as_ref()? {
             Focus::Strip(i) => Some(Target::Strip(*i).id()),
-            Focus::Row(i) => Some(Target::Row(*i).id()),
+            Focus::Row(i) | Focus::Auto(i) => Some(Target::Row(*i).id()),
             Focus::Foot => Some(Target::Foot.id()),
             Focus::EditRow(i) => Some(Target::EditRow(*i).id()),
             Focus::EditAdd => Some(Target::EditAdd.id()),
@@ -1170,7 +1121,8 @@ impl QuickSurface {
 
     /// What changes without changing the layout, and the focus.
     fn update(&mut self, kit: &mut Kit, engine: &mut Engine, view: &View, now_ms: u64, now_ns: u64) -> std::io::Result<()> {
-        let focus_row = if let Some(Focus::Row(i)) = view.focus { Some(i) } else { None };
+        let focus_row = if let Some(Focus::Row(i) | Focus::Auto(i)) = view.focus { Some(i) } else { None };
+        let auto_focus = if let Some(Focus::Auto(i)) = view.focus { Some(i) } else { None };
         let disabled = kit.tokens.states.disabled_opacity;
         let z = self.stage.z();
         let mut shake = None;
@@ -1211,6 +1163,16 @@ impl QuickSurface {
                         Ctrl::Stepper(s) => {
                             if let Some(v) = lay::below_text(row) { s.set_value(kit, &v); }
                             s.set_focused(kit, focus_row == Some(i));
+                        }
+                        Ctrl::Level(c) => {
+                            if c.shown != row.value {
+                                c.shown.clone_from(&row.value);
+                                c.slider.set(kit, Self::level_number(row));
+                                c.value.set(kit, &row.value);
+                            }
+                            c.slider.set_focused(kit, focus_row == Some(i) && auto_focus != Some(i));
+                            c.pill.set(kit, PillState { on: row.on, paused: row.paused, focused: auto_focus == Some(i) });
+                            c.room.set(kit, row.room);
                         }
                         _ => {}
                     }
@@ -1395,22 +1357,36 @@ impl QuickSurface {
         }
     }
 
-    /// Which way a click on a stepper or a nudge steps it: -1 on the left half of the control, 1 on the right.
-    fn side_of(&self, engine: &Engine, t: Target, x: f32, y: f32) -> Option<i32> {
+    /// What of a row the pointer is on: the left or right half of a stepper's or a nudge's control (they step the value), a level row's Auto
+    /// pill or its track (the value at the pointer).
+    fn hit_of(&self, kit: &Kit, engine: &Engine, t: Target, x: f32, y: f32) -> Option<Hit> {
         let Target::Row(i) = t else { return None };
         let part = self.built.as_ref()?.list.as_ref()?.rows.get(i)?;
-        let b = part.layout.below.as_ref()?;
         let at = engine.focus.frame(part.id)?;
-        let (bx, by) = (at.x + b.frame.x, at.y + b.frame.y);
-        if x < bx || x >= bx + b.frame.w || y < by || y >= by + b.frame.h {
+        let inside = |f: Frame, grow: f32| x >= at.x + f.x && x < at.x + f.x + f.w && y >= at.y + f.y - grow && y < at.y + f.y + f.h + grow;
+        if let Some(lv) = &part.layout.level {
+            if inside(lv.auto, 0.0) {
+                return Some(Hit::Auto);
+            }
+            // a finger-sized band round the track, the thumb's height and a little more
+            return inside(lv.slider, kit.space(2)).then(|| Hit::Track(Self::track_value(kit, at, lv, x)));
+        }
+        let b = part.layout.below.as_ref()?;
+        if !inside(b.frame, 0.0) {
             return None;
         }
-        Some(if x < bx + b.frame.w / 2.0 { -1 } else { 1 })
+        Some(Hit::Step(if x < at.x + b.frame.x + b.frame.w / 2.0 { -1 } else { 1 }))
     }
 
-    /// A sample of the pointer: the hover cue follows it, a press shrinks "All settings", a click is the target to act on (with the side of
-    /// a stepper's control it was on).
-    pub fn pointer(&mut self, kit: &Kit, engine: &mut Engine, now_ns: u64, s: Sample) -> Option<(Target, Option<i32>)> {
+    fn track_value(kit: &Kit, at: Frame, lv: &lay::LevelLayout, x: f32) -> f64 {
+        let track = Frame::new(at.x + lv.slider.x, at.y + lv.slider.y, lv.slider.w, lv.slider.h);
+        Slider::value_at(kit, track, x, tiles::LEVEL_FROM, tiles::LEVEL_TO, tiles::LEVEL_STEP)
+    }
+
+    /// A sample of the pointer: the hover cue follows it, a press shrinks "All settings", a click is the target to act on (with what of the
+    /// row it was on). A press on a level row's track sets the value there and dragging it goes on setting it, each change once; the
+    /// click that ends the drag is not another.
+    pub fn pointer(&mut self, kit: &Kit, engine: &mut Engine, now_ns: u64, s: Sample) -> Option<(Target, Option<Hit>)> {
         if !self.stage.is_up() {
             return None;
         }
@@ -1424,6 +1400,7 @@ impl QuickSurface {
                 Touch::Press { .. } => None,
             }
         });
+        let mut set = None;
         for t in touches {
             match t {
                 Touch::Hover { from, to } => self.hover_cue(kit, engine, from, to),
@@ -1432,11 +1409,32 @@ impl QuickSurface {
                         f.button.set_pressed(kit, down);
                     }
                 }
+                Touch::Press { id, down: true } => {
+                    if let Some(t @ Target::Row(i)) = Target::from_id(id)
+                        && let Some(Hit::Track(v)) = self.hit_of(kit, engine, t, s.x, s.y)
+                    {
+                        self.drag = Some((i, v));
+                        set = Some((t, Some(Hit::Track(v))));
+                    }
+                }
                 Touch::Press { .. } => {}
             }
         }
-        let t = Target::from_id(click?)?;
-        Some((t, self.side_of(engine, t, s.x, s.y)))
+        if s.buttons & 1 == 0 || !s.visible {
+            let ended = self.drag.take().is_some();
+            return click.and_then(Target::from_id).filter(|_| !ended).map(|t| (t, self.hit_of(kit, engine, t, s.x, s.y)));
+        }
+        if set.is_none()
+            && let Some((i, last)) = self.drag
+            && let Some(lv) = self.built.as_ref().and_then(|b| b.list.as_ref()).and_then(|l| l.rows.get(i)).and_then(|r| r.layout.level.as_ref().zip(engine.focus.frame(r.id)))
+        {
+            let v = Self::track_value(kit, lv.1, lv.0, s.x);
+            if v != last {
+                self.drag = Some((i, v));
+                set = Some((Target::Row(i), Some(Hit::Track(v))));
+            }
+        }
+        set
     }
 
     // ---- what the tests, the lint and the harness read
@@ -1525,6 +1523,14 @@ impl QuickSurface {
                 match &art.ctrl {
                     Ctrl::Stepper(s) => s.feed_lint(kit, lint, &format!("row {} value", r.row_id), Some(sheet), shift),
                     Ctrl::Chip(c) => c.feed_lint(kit, lint, &format!("row {}", r.row_id), shift, sheet),
+                    Ctrl::Level(c) => {
+                        let name = format!("row {}", r.row_id);
+                        let f = c.value.frame();
+                        let style = role_style(kit, TypeRole::Label, None, kit.ui.look.ink(), Align::Right);
+                        lint.word(kit, &format!("{name} value"), c.value.text(), Frame::new(f.x + shift.0, f.y + shift.1, f.w, f.h), style, Some(sheet));
+                        c.pill.feed_lint(kit, lint, &name, shift, sheet);
+                        c.room.feed_lint(kit, lint, &format!("{name} room"), shift, Some(sheet));
+                    }
                     Ctrl::Value { _text: Some(t), .. } => t.feed_lint(kit, lint, &format!("row {} value", r.row_id), Some(sheet), shift),
                     _ => {}
                 }
@@ -1563,25 +1569,17 @@ impl QuickSurface {
             if let Some(t) = &p._text {
                 t.feed_lint(kit, lint, "card text", Some(card), (0.0, 0.0));
             }
-            for (i, m) in p._marks.iter().enumerate() {
-                m.feed_lint(kit, lint, &format!("card mark {i}"), Some(card), (0.0, 0.0));
-            }
-            match &p.face {
-                PopupFace::Slider { value, .. } => value.feed_lint(kit, lint, "card value", Some(card), (0.0, 0.0)),
-                PopupFace::Pick { rows } => {
-                    let offset = p.scroll.as_ref().map_or(0.0, Scroll::offset);
-                    for (i, r) in rows.iter().enumerate() {
-                        // an option the window shows only in part is cut, not crammed: only the ones it shows whole are read
-                        if let (Some(s), Some(sc)) = (&p.scroll, &p.layout.scroll)
-                            && !s.fits(sc.tops[i], p.layout.options[i].h, offset)
-                        {
-                            continue;
-                        }
-                        r._words.feed_lint(kit, lint, &format!("card option {i}"), Some(card), (0.0, -offset));
-                        if let Some(d) = &r._detail {
-                            d.feed_lint(kit, lint, &format!("card option {i} detail"), Some(card), (0.0, -offset));
-                        }
-                    }
+            let offset = p.scroll.as_ref().map_or(0.0, Scroll::offset);
+            for (i, r) in p.rows.iter().enumerate() {
+                // an option the window shows only in part is cut, not crammed: only the ones it shows whole are read
+                if let (Some(s), Some(sc)) = (&p.scroll, &p.layout.scroll)
+                    && !s.fits(sc.tops[i], p.layout.options[i].h, offset)
+                {
+                    continue;
+                }
+                r._words.feed_lint(kit, lint, &format!("card option {i}"), Some(card), (0.0, -offset));
+                if let Some(d) = &r._detail {
+                    d.feed_lint(kit, lint, &format!("card option {i} detail"), Some(card), (0.0, -offset));
                 }
             }
         }
@@ -1591,6 +1589,7 @@ impl QuickSurface {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kit::screen::Input;
     use crate::kit::hint::{Action, Hint, Key};
     use crate::kit::testkit;
     use crate::panels::K;
@@ -1948,19 +1947,53 @@ mod tests {
         assert!(heights[1] > heights[0], "a row grows with the text, as every row alike: {heights:?}");
     }
 
-    #[test]
-    fn the_oled_slider_card_follows_the_value_in_place() {
-        let mut u = Up::new(Mode::Dark, 1.0, true);
-        u.env.theme = json!({"remote": {"quickPanelEdit": true}, "quickPanel": {"tiles": ["oled", "picture"]}});
+    fn level_up(mode: Mode, scale: f32, auto: bool, paused: bool) -> Up {
+        let mut u = Up::new(mode, scale, true);
+        u.env.theme = json!({"remote": {"quickPanelEdit": true}, "quickPanel": {"tiles": ["oled", "picture"]}, "system": {"autoBrightness": auto}});
+        let temporary = paused.then(|| json!({"level": 10, "until": 1}));
+        let data = json!({"on": auto, "active": auto, "level": 33, "lux": 7.0, "darkLux": 1.0, "brightLux": 150.0, "temporary": temporary});
+        u.env.update(&Input::Helper { topic: crate::autobright::TOPIC.into(), data }, 0);
         u.q.open(&mut u.env, 10);
         u.apply();
-        u.key(K::Ok);
-        let layers = u.kit.room().layers;
-        assert!(u.s.popup.is_some());
-        u.key(K::Right);
-        u.key(K::Right);
-        assert_eq!(u.kit.room().layers, layers, "the thumb, the fill and the figure move; nothing is made");
-        assert!(u.lint().is_empty(), "{:?}", u.lint());
+        u
+    }
+
+    #[test]
+    fn the_oled_row_follows_the_value_and_the_room_in_place_and_reads_clean_at_both_sizes_and_materials() {
+        for mode in [Mode::Dark, Mode::Light] {
+            for scale in [1.0, 2.0] {
+                for (auto, paused) in [(false, false), (true, false), (true, true)] {
+                    let mut u = level_up(mode, scale, auto, paused);
+                    let layers = u.kit.room().layers;
+                    u.key(K::Right);
+                    u.key(K::Up);
+                    u.key(K::Down);
+                    assert_eq!(u.kit.room().layers, layers, "{mode:?} {scale} {auto} {paused}: the thumb, the fill, the figures and the pill change; nothing is made");
+                    assert!(u.lint().is_empty(), "{mode:?} {scale} {auto} {paused}: {:?}", u.lint());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_press_on_the_track_sets_the_value_a_drag_goes_on_setting_it_once_per_step_and_a_click_on_auto_switches_it() {
+        let mut u = level_up(Mode::Dark, 1.0, false, false);
+        let row = u.engine.focus.frame(Target::Row(0).id()).expect("the oled row");
+        let lv = u.s.built.as_ref().and_then(|b| b.list.as_ref()).and_then(|l| l.rows[0].layout.level.clone()).expect("a level row");
+        let at = |x: f32, y: f32, b: u32| Sample { x, y, buttons: b, visible: true };
+        let t = |n: u64| (6000 + n) * 1_000_000;
+        let (track_y, th) = (row.y + lv.slider.y + lv.slider.h / 2.0, Slider::thumb_size(&u.kit));
+        let x_at = |f: f32| row.x + lv.slider.x + th / 2.0 + f * (lv.slider.w - th);
+        assert!(u.s.pointer(&u.kit, &mut u.engine, t(0), at(x_at(0.5), track_y, 0)).is_none());
+        assert_eq!(u.s.pointer(&u.kit, &mut u.engine, t(10), at(x_at(0.5), track_y, 1)), Some((Target::Row(0), Some(Hit::Track(50.0)))));
+        assert_eq!(u.s.pointer(&u.kit, &mut u.engine, t(20), at(x_at(0.501), track_y + 12.0, 1)), None, "the same step is not set again, and the pointer may stray off the track");
+        assert_eq!(u.s.pointer(&u.kit, &mut u.engine, t(30), at(x_at(2.0), track_y, 1)), Some((Target::Row(0), Some(Hit::Track(100.0)))), "past the end is the end");
+        assert_eq!(u.s.pointer(&u.kit, &mut u.engine, t(40), at(x_at(2.0), track_y, 0)), None, "the click that ends a drag is not another");
+        // Auto
+        let (ax, ay) = (row.x + lv.auto.x + lv.auto.w / 2.0, row.y + lv.auto.y + lv.auto.h / 2.0);
+        u.s.pointer(&u.kit, &mut u.engine, t(50), at(ax, ay, 0));
+        assert_eq!(u.s.pointer(&u.kit, &mut u.engine, t(60), at(ax, ay, 1)), None);
+        assert_eq!(u.s.pointer(&u.kit, &mut u.engine, t(70), at(ax, ay, 0)), Some((Target::Row(0), Some(Hit::Auto))));
     }
 
     #[test]

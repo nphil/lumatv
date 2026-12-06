@@ -17,6 +17,9 @@ pub enum Kind {
     /// Left and Right nudge a value that is read back; OK opens the page that has more.
     Nudge,
     Toggle,
+    /// A value on a track beside a switch that lets the room set it (OLED pixel brightness and Auto): Left and Right move the value, the
+    /// switch is its own stop.
+    Level,
     /// OK presses it; a chip or a chevron at its right says it opens something.
     Value,
     /// OK presses it; a button's words at its right say what it does.
@@ -42,17 +45,10 @@ pub enum Act {
     Dnd(Vec<String>),
 }
 
-/// A value card with a track (OLED pixel brightness).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Slider {
-    pub title: &'static str,
-    pub text: &'static str,
-    pub from: f64,
-    pub to: f64,
-    pub step: f64,
-    pub marks: [&'static str; 3],
-    pub icons: [&'static str; 2],
-}
+/// The track of a level row: OLED pixel brightness, 0 to 100 in steps of 5 (the keys' step, and what a pointer's click or drag snaps to).
+pub const LEVEL_FROM: f64 = 0.0;
+pub const LEVEL_TO: f64 = 100.0;
+pub const LEVEL_STEP: f64 = 5.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
@@ -72,12 +68,15 @@ pub struct Row {
     /// The longest value its control takes, so a control beside the words does not change its mind as the value changes.
     pub widest: &'static str,
     pub on: bool,
+    /// A level's room light, 0-100, while the switch is following it.
+    pub room: Option<u8>,
+    /// A level's Auto is on but paused: the helper keeps a temporary dimming and does not learn from it.
+    pub paused: bool,
     pub button: String,
     pub chip: bool,
     pub tone: &'static str,
     pub chevron: bool,
     pub act: Act,
-    pub slider: Option<Slider>,
     /// A panel with no arrangement shows it.
     pub dflt: bool,
 }
@@ -98,12 +97,13 @@ impl Row {
             value: String::new(),
             widest: "Filmmaker",
             on: false,
+            room: None,
+            paused: false,
             button: String::new(),
             chip: false,
             tone: "",
             chevron: true,
             act,
-            slider: None,
             dflt: true,
         }
     }
@@ -125,15 +125,6 @@ pub const MODE_VALUES: [&str; 7] = ["filmMaker", "cinema", "normal", "vivid", "g
 /// The en dash a reading shows where the TV has not answered.
 pub const DASH: &str = "\u{2013}";
 
-pub const OLED: Slider = Slider {
-    title: "OLED pixel brightness",
-    text: "How bright the screen is.",
-    from: 0.0,
-    to: 100.0,
-    step: 5.0,
-    marks: ["0", "50", "100"],
-    icons: ["sun-dim", "sun"],
-};
 
 /// "Denon receiver": the first word of the receiver's model and "receiver", or just "Receiver".
 fn brand(rc: Option<&Value>) -> String {
@@ -274,23 +265,18 @@ pub fn extras(env: &Env) -> Vec<Row> {
     screenoff.button = "Screen off".into();
     screenoff.enabled = env.sio.usable("option.screenOff");
 
-    // auto brightness is a toggle of its own beside OLED pixel brightness: the nudge tile's OK opens the slider card, so a switch on it
-    // would take that press away
     let ab = crate::autobright::state(crate::autobright::switched_on(env.theme.pointer(crate::autobright::POINTER)), env.topic(crate::autobright::TOPIC));
-    let mut oled = Row::base("oled", Kind::Nudge, "sun", "OLED pixel brightness", Act::Oled);
+    let mut oled = Row::base("oled", Kind::Level, "sun", "OLED pixel brightness", Act::Oled);
     oled.enabled = env.sio.usable("picture.backlight");
     oled.value = match ab.level {
         Some(level) => format!("{}", level.round() as i64),
         None if env.sio.has("picture.backlight") => format!("{}", env.sio.num("picture.backlight", 0.0).round() as i64),
         None => DASH.into(),
     };
-    oled.detail = if ab.active { "Auto".into() } else { String::new() };
+    oled.on = ab.on;
+    oled.room = ab.room;
+    oled.paused = ab.paused;
     oled.widest = "100";
-    oled.slider = Some(OLED);
-
-    let mut auto = Row::base("autobright", Kind::Toggle, crate::autobright::ICON, crate::autobright::LABEL, Act::AutoBright);
-    auto.on = ab.on;
-    auto.detail = ab.detail.into();
 
     let mut pointer = Row::base("pointer", Kind::Toggle, "mouse-pointer-2", "Magic Remote pointer", Act::Pointer);
     pointer.enabled = env.sio.usable("general.remotePointer");
@@ -303,7 +289,7 @@ pub fn extras(env: &Env) -> Vec<Row> {
     let mut bluetooth = Row::base("bluetooth", Kind::Value, "headphones", "Bluetooth audio", Act::Settings("sound"));
     bluetooth.detail = "Speakers and headphones".into();
 
-    let mut out = vec![screenoff, oled, auto, pointer, eye, bluetooth];
+    let mut out = vec![screenoff, oled, pointer, eye, bluetooth];
     if env.capture.enabled {
         let mut shot = Row::base("shot", Kind::Action, "camera", "Screenshot", Act::Shot);
         shot.button = "Capture".into();
@@ -453,13 +439,12 @@ mod tests {
     fn the_more_tiles_follow_their_settings_and_capture_comes_only_when_the_helper_has_it_on() {
         let mut e = env();
         let ids = |e: &Env| extras(e).into_iter().map(|r| r.id).collect::<Vec<_>>();
-        assert_eq!(ids(&e), vec!["screenoff", "oled", "autobright", "pointer", "eye", "bluetooth"]);
+        assert_eq!(ids(&e), vec!["screenoff", "oled", "pointer", "eye", "bluetooth"]);
         e.update(&Input::Fetched { tag: crate::panels::env::tags::CAPTURE_READ, status: 200, data: json!({"capture": {"enabled": true, "available": true, "encoder": {"available": true}}}) }, 0);
-        assert_eq!(ids(&e), vec!["screenoff", "oled", "autobright", "pointer", "eye", "bluetooth", "shot", "record"]);
+        assert_eq!(ids(&e), vec!["screenoff", "oled", "pointer", "eye", "bluetooth", "shot", "record"]);
         assert!(extras(&e).iter().all(|r| !r.dflt), "none is on the panel until the owner adds it");
         let oled = &extras(&e)[1];
         assert_eq!((oled.value.as_str(), oled.enabled), (DASH, false));
-        assert_eq!(oled.slider.as_ref().map(|s| (s.from, s.to, s.step)), Some((0.0, 100.0, 5.0)));
     }
 
     #[test]
@@ -469,7 +454,6 @@ mod tests {
         e.update(&Input::Helper { topic: crate::autobright::TOPIC.into(), data: json!({"on": true, "active": true, "level": 42}) }, 0);
         let x = extras(&e);
         let by = |id: &str| x.iter().find(|r| r.id == id).unwrap();
-        assert_eq!((by("oled").value.as_str(), by("oled").detail.as_str()), ("42", "Auto"));
-        assert_eq!((by("autobright").kind, by("autobright").on), (Kind::Toggle, true));
+        assert_eq!((by("oled").value.as_str(), by("oled").kind, by("oled").on), ("42", Kind::Level, true));
     }
 }

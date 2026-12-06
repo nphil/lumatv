@@ -57,7 +57,11 @@ pub fn moved(order: &[String], id: &str, dir: i32) -> Vec<String> {
 
 /// Tiles that came after arrangements were first kept, each with the tile it goes after: an arrangement saved before one came shows it
 /// there (else last), until the owner next arranges the panel. Every arrangement written since lists them as `quickPanel.offered`.
-pub const ADDED: [(&str, &str); 2] = [("dnd", "sleep"), ("autobright", "oled")];
+pub const ADDED: [(&str, &str); 1] = [("dnd", "sleep")];
+
+/// Tiles that were folded into another: an arrangement saved with the old one shows the new one there (once), and one that has both shows the
+/// new one where it was.
+pub const FOLDED: [(&str, &str); 1] = [("autobright", "oled")];
 
 /// The theme patch that keeps an arrangement: the whole list every time (the host's patch merges one level deep).
 pub fn patch(order: &[String]) -> Value {
@@ -67,6 +71,15 @@ pub fn patch(order: &[String]) -> Value {
 /// The saved arrangement of a theme document, if it has one, with the tiles added since it was saved.
 pub fn saved(theme: &Value) -> Option<Vec<String>> {
     let mut out: Vec<String> = theme.pointer("/quickPanel/tiles").and_then(Value::as_array)?.iter().filter_map(Value::as_str).map(str::to_string).collect();
+    for (old, new) in FOLDED {
+        if let Some(at) = out.iter().position(|x| x == old) {
+            if out.iter().any(|x| x == new) {
+                out.remove(at);
+            } else {
+                out[at] = new.to_string();
+            }
+        }
+    }
     let offered = theme.pointer("/quickPanel/offered").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
     for (id, after) in ADDED {
         if !out.iter().any(|x| x == id) && !offered.iter().any(|x| x.as_str() == Some(id)) {
@@ -129,12 +142,19 @@ mod tests {
     }
 
     #[test]
+    fn an_arrangement_with_the_folded_auto_brightness_tile_shows_the_brightness_tile_once_where_it_was() {
+        assert_eq!(saved(&json!({"quickPanel": {"tiles": ["picture", "autobright", "ai"], "offered": ["dnd"]}})), Some(v(&["picture", "oled", "ai"])));
+        assert_eq!(saved(&json!({"quickPanel": {"tiles": ["autobright", "picture", "oled"], "offered": ["dnd"]}})), Some(v(&["picture", "oled"])));
+        assert_eq!(saved(&json!({"quickPanel": {"tiles": ["picture", "oled"], "offered": ["dnd", "autobright"]}})), Some(v(&["picture", "oled"])));
+    }
+
+    #[test]
     fn the_patch_carries_the_whole_list_and_the_theme_gives_it_back() {
         let p = patch(&v(&["a", "b"]));
-        assert_eq!(p, json!({"quickPanel": {"tiles": ["a", "b"], "offered": ["dnd", "autobright"]}}));
+        assert_eq!(p, json!({"quickPanel": {"tiles": ["a", "b"], "offered": ["dnd"]}}));
         assert_eq!(saved(&p), Some(v(&["a", "b"])), "the owner took Do Not Disturb off, or never had it: it stays off");
         assert_eq!(saved(&json!({})), None);
         // an arrangement from before the tiles came shows each after its neighbour
-        assert_eq!(saved(&json!({"quickPanel": {"tiles": ["picture", "sleep", "oled"]}})), Some(v(&["picture", "sleep", "dnd", "oled", "autobright"])));
+        assert_eq!(saved(&json!({"quickPanel": {"tiles": ["picture", "sleep", "oled"]}})), Some(v(&["picture", "sleep", "dnd", "oled"])));
     }
 }
