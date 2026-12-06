@@ -21,6 +21,8 @@ use ui::geometry::Frame;
 pub const CONFIRM_MS: u64 = 3000;
 /// How long it is shown while the control is on its way (the integration answers within 15 s).
 pub const AWAIT_MS: u64 = 17_000;
+/// How long an asked state stands over the reports that follow its own.
+pub const SETTLE_MS: u64 = 1000;
 /// A lamp that has no colour of its own shows a warm white: 3000 K.
 pub const WARM_WHITE: [u8; 3] = [255, 177, 110];
 /// How often a drag on a brightness bar sends its value (the colour sheet's pace).
@@ -57,6 +59,8 @@ struct Over {
     on: bool,
     asked: u64,
     until: u64,
+    /// The topic has said it: it stands only a moment more, over the reports that follow it.
+    settled: bool,
 }
 
 /// A thing the model is asked to do because of a key.
@@ -423,15 +427,22 @@ impl Smart {
             }
             !said
         });
-        self.over.retain(|o| match base.iter().find(|i| i.id == o.id) {
-            Some(i) if i.on != o.on => true,
-            Some(_) => {
+        // Govee, for one, says an item's state again as it was, then as it is, within a third of a second of the command: once the asked state
+        // is said it stands a moment more over what follows, and then the topic is the truth.
+        for o in &mut self.over {
+            if !o.settled && base.iter().any(|i| i.id == o.id && i.on == o.on) {
                 lags.insert(o.id.clone(), clock.saturating_sub(o.asked));
-                false
+                o.settled = true;
+                o.until = o.until.min(clock + SETTLE_MS);
             }
-            None => false,
-        });
-        self.levels.retain(|(id, v, _)| base.iter().find(|i| i.id == *id).is_some_and(|i| !(i.on && i.ctl.brightness.is_some_and(|b| b.abs_diff(*v) <= 1))));
+        }
+        self.over.retain(|o| base.iter().any(|i| i.id == o.id));
+        for (id, v, until) in &mut self.levels {
+            if base.iter().any(|i| i.id == *id && i.on && i.ctl.brightness.is_some_and(|b| b.abs_diff(*v) <= 1)) {
+                *until = (*until).min(clock + SETTLE_MS);
+            }
+        }
+        self.levels.retain(|(id, ..)| base.iter().any(|i| i.id == *id));
         self.base = base;
         self.rebuild();
         true
@@ -797,7 +808,7 @@ impl Smart {
     fn toggle(&mut self, item: &Item, now: u64) -> Out {
         let on = !item.on;
         self.over.retain(|o| o.id != item.id);
-        self.over.push(Over { id: item.id.clone(), on, asked: now, until: now + AWAIT_MS });
+        self.over.push(Over { id: item.id.clone(), on, asked: now, until: now + AWAIT_MS, settled: false });
         let out = self.act(item, item.power_verb(on), Value::Null, now);
         self.rebuild();
         out
@@ -806,6 +817,7 @@ impl Smart {
     /// The answer to the control `seq`: it was done (`error` none), or it was refused or failed, in words that Home says. A control that
     /// failed is taken back: the card shows what the topic says again.
     pub fn answered(&mut self, seq: u64, error: Option<&str>, now: u64) -> bool {
+        self.clock = now;
         let Some(at) = self.acts.iter().position(|(s, _)| *s == seq) else { return false };
         let (_, id) = self.acts.remove(at);
         match error {
@@ -1418,7 +1430,9 @@ mod tests {
         assert!(s.item("light.a").unwrap().on);
         s.set_topics(&json!({"tiles": [lamp("light.a", true)]}), &Value::Null);
         assert_eq!(s.item("light.a").unwrap().rgb, Some([255, 0, 128]), "the topic's own colour replaces the guess");
-        assert!(s.due_at().is_none(), "nothing is left to wait for");
+        assert_eq!(s.due_at(), Some(1200 + SETTLE_MS), "said: it stands a moment more over what follows");
+        s.tick(1200 + SETTLE_MS);
+        assert!(s.due_at().is_none(), "and then nothing is left to wait for");
         // and a topic that never says it: the card goes back to what is
         let mut s = smart(json!([lamp("light.a", false)]), Value::Null);
         s.enter();
@@ -1456,8 +1470,13 @@ mod tests {
         s.tick(2000);
         assert!(s.item("light.a").unwrap().on);
         topics(&mut s, vec![lamp("light.a", true)]);
+        // then Govee's own flicker: the old state again, then the new, a few tenths of a second apart
+        topics(&mut s, vec![lamp("light.a", false)]);
+        assert!(s.item("light.a").unwrap().on, "the report that follows the answer does not flip it back");
+        topics(&mut s, vec![lamp("light.a", true)]);
         assert!(s.item("light.a").unwrap().on);
-        assert!(s.due_at().is_none(), "answered: nothing left standing");
+        s.tick(2000 + SETTLE_MS);
+        assert!(s.item("light.a").unwrap().on && s.due_at().is_none(), "answered: nothing left standing");
     }
 
     #[test]
@@ -1487,7 +1506,9 @@ mod tests {
         s.answered(seq, None, 5100);
         topics(&mut s, vec![lamp("light.a", true)]);
         topics(&mut s, vec![lamp("light.a", false)]);
-        assert!(!s.item("light.a").unwrap().on, "the answer came, and a later change is drawn at once");
+        assert!(s.item("light.a").unwrap().on, "within a moment of the answer a report of the old state is taken for its echo");
+        s.tick(5100 + SETTLE_MS);
+        assert!(!s.item("light.a").unwrap().on, "and a change that stays is drawn");
     }
 
     /// A lamp that took 6 s to answer is given 12 s next time, not 3.
@@ -1516,6 +1537,7 @@ mod tests {
         let mut done = lamp("light.a", true);
         done["ctl"]["brightness"] = json!(80);
         topics(&mut s, vec![done]);
+        s.tick(1000 + SETTLE_MS);
         assert!(s.due_at().is_none());
     }
 

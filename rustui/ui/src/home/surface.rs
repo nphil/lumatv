@@ -3087,7 +3087,9 @@ mod tests {
         e += 100;
         s.apply(&mut kit, &mut engine, &mut home, e).expect("asked");
         for (level, on, shown) in [(35u8, true, "Off".to_owned()), (35, false, "Off".to_owned()), (50, true, "On \u{b7} 50%".to_owned())] {
-            e += 300;
+            // the state asked stands a moment over what follows it; a change after that is drawn in the first frame after its topic
+            e += if level == 50 { 1500 } else { 300 };
+            home.update(&Input::Tick, e);
             home.update(&Input::Helper { topic: "onhome".into(), data: said(level, on) }, e);
             s.apply(&mut kit, &mut engine, &mut home, e).expect("the topic drawn");
             assert_eq!(words(&s, "light.lamp"), Some(shown), "{on} {level}: the first frame after the topic");

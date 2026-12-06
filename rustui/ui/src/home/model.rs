@@ -5063,6 +5063,23 @@ mod tests {
     }
 
     #[test]
+    fn one_press_of_ok_makes_one_control_however_the_frames_and_answers_follow() {
+        let mut h = smart_home(json!([lamp(), thermostat(), sensor()]));
+        into_smart_card(&mut h);
+        let acts = |out: &[Effect]| out.iter().filter(|e| matches!(e, Effect::Request { path, .. } if path == "/v1/onhome/act")).count();
+        let mut out = press(&mut h, "ok", 2100);
+        assert_eq!(acts(&out), 1);
+        let tag = act_tag_of(&out).unwrap();
+        out.clear();
+        for t in (2150..2700).step_by(50) {
+            out.extend(h.update(&Input::Tick, t));
+        }
+        out.extend(h.update(&Input::Fetched { tag, status: 200, data: json!({"ok": true}) }, 2250));
+        out.extend(h.update(&Input::Tick, 2300));
+        assert_eq!(acts(&out), 0, "nothing sends the control again");
+    }
+
+    #[test]
     fn ok_on_a_camera_opens_the_cameras_viewer_and_a_held_ok_on_a_lamp_is_not_a_press() {
         let mut h = smart_home(json!([lamp()]));
         h.update(&Input::Helper { topic: "cameras".into(), data: json!({"cameras": [{"id": "front", "name": "Front door", "online": true}]}) }, 1100);
