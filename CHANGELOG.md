@@ -33,7 +33,7 @@ Inputs & devices keeps the receiver's devices through refreshes and lists them u
 
 Every profile can set its own theme, colours, glass, wallpaper, text size, screensaver style and clock, and keeps its own dock; a new profile starts from the owner's look. Picture, sound, network, plugins and panel-care timing stay with the owner, and the helper refuses those writes from other profiles.
 
-Home and video apps take their picture mode the moment they come to the front, while the app transition still covers the screen, instead of 0.2 s (Home) and 1 s (video apps) later; the veil over an arriving video card is held until the mode shows (400 ms at most); quick switches, a cancelled launch and a failed call end in the mode of the app in front. The helper's log collapses repeated identical kernel lines into one line with a count.
+Home and video apps take their picture mode the moment they come to the front, while the app transition still covers the screen, instead of 0.2 s (Home) and 1 s (video apps) later; the veil over an arriving video card is held until the mode shows, and Home dims after its return when the mode is still being switched (400 ms at most); quick switches, a cancelled launch and a failed call end in the mode of the app in front. The helper's log collapses repeated identical kernel lines into one line with a count.
 
 The Home dock sizes its icons to the card. A resized dock grows its tiles (and their padding and gaps in proportion) up to 1.5 times the layout's `tile`, in the balanced rows that show every app largest; the dock layout's `tile` stays the minimum and `tileMax` caps it (`tileMax` equal to `tile` keeps the fixed size). A card that cannot show every app at the minimum keeps its columns and scrolls by whole rows.
 

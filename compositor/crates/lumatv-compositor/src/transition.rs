@@ -41,9 +41,15 @@ pub const VEIL_SETTLE_MS: u32 = 150;
 /// The longest a veil is held after its card has arrived: an input with no signal, a player that never comes, ends in a dissolve to
 /// whatever the plane shows, not a veil that stays.
 pub const VEIL_CAP_MS: u32 = 1500;
-/// The longest a veil waits for the helper's picture-mode switch (`picture-wait` on the control socket): LG applies the mode in 60 to
-/// 280 ms measured while an app switches, so a helper that never says it is done does not keep the veil up for long.
+/// The longest a veil, or a Home that dims ([`COVER_FLOOR`]), waits for the helper's picture-mode switch (`picture-wait` on the control
+/// socket): LG applies the mode in 60 to 280 ms measured while an app switches, so a helper that never says it is done does not keep the
+/// screen covered for long.
 pub const PICTURE_WAIT_MS: u32 = 400;
+/// Home coming back while the picture mode is still being switched (a leave that outlasts its [`LEAVE_MS`]): Home dims to this share of its
+/// brightness over [`COVER_IN_MS`], so the change of tone lands on a dim picture, and comes back over [`COVER_OUT_MS`] once the mode shows.
+pub const COVER_FLOOR: f32 = 0.35;
+pub const COVER_IN_MS: u32 = 100;
+pub const COVER_OUT_MS: u32 = 120;
 /// How long after a leave has ended the picture's last pose is still handed out by [`Transitions::take_visual`] (a second Home press).
 pub const RECENT_MS: u32 = 600;
 /// The veil's colour, premultiplied RGB (the dark canvas of the active palette, `#191724`); it is opaque.
@@ -279,6 +285,31 @@ enum Veil {
     Fade { start_ns: u64 },
 }
 
+/// What a Home that comes back on a leave does about the picture mode (see [`COVER_FLOOR`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cover {
+    /// Not a Home that comes back.
+    None,
+    /// Home coming back: when its move is over and the mode is still being switched, it dims.
+    Armed,
+    /// Dimming, since `since_ns`, and held dim until the mode shows.
+    Dim { since_ns: u64 },
+    /// Coming back from `from` since `since_ns`.
+    Lift { since_ns: u64, from: f32 },
+}
+
+impl Cover {
+    /// The share of its brightness Home has at `now_ns`.
+    fn level(self, now_ns: u64) -> f32 {
+        let share = |since: u64, ms: u32| (now_ns.saturating_sub(since) as f32 / ns(ms) as f32).clamp(0.0, 1.0);
+        match self {
+            Cover::None | Cover::Armed => 1.0,
+            Cover::Dim { since_ns } => lerp(1.0, COVER_FLOOR, share(since_ns, COVER_IN_MS)),
+            Cover::Lift { since_ns, from } => lerp(from, 1.0, share(since_ns, COVER_OUT_MS)),
+        }
+    }
+}
+
 /// One window moving between two poses.
 #[derive(Clone, Debug)]
 pub struct Track {
@@ -304,6 +335,7 @@ pub struct Track {
     /// with is not drawn), the clock starts again at each frame, so the move is seen from its start, for [`WAIT_MS`] at most.
     created_ns: u64,
     settled: bool,
+    cover: Cover,
 }
 
 impl Track {
@@ -330,7 +362,7 @@ impl Track {
             clip: FRect::lerp(&self.from.clip, &self.to.clip, e),
             radius: lerp(self.from.radius, self.to.radius, e),
             alpha: lerp(self.from.alpha, self.to.alpha, a),
-            shade: lerp(self.from.shade, self.to.shade, e),
+            shade: lerp(self.from.shade, self.to.shade, e) * self.cover.level(now_ns),
         }
     }
 
@@ -424,8 +456,8 @@ pub struct Transitions {
     late_reported: u64,
     /// The windows whose veil was stepped with a hole in this frame (`veil`); [`Transitions::idle_veils`] steps the others.
     veil_seen: Vec<WindowId>,
-    /// When the helper said a picture-mode switch is in flight (`picture-wait on`): a veil is not let go while it is, for [`PICTURE_WAIT_MS`]
-    /// at most, so the picture changes while the screen is covered.
+    /// When the helper said a picture-mode switch is in flight (`picture-wait on`): a veil is not let go, and a Home that has come back stays
+    /// dim, while it is, for [`PICTURE_WAIT_MS`] at most, so the picture changes while the screen is covered.
     picture_wait: Option<u64>,
 }
 
@@ -454,7 +486,7 @@ impl Transitions {
 
     /// Whether a track is moving or fading at `now_ns` (a veil that only waits does not need a frame per refresh).
     pub fn animating(&self, now_ns: u64) -> bool {
-        self.tracks.iter().any(|t| t.moving(now_ns) || matches!(t.veil, Some(Veil::Fade { .. })))
+        self.tracks.iter().any(|t| t.moving(now_ns) || matches!(t.veil, Some(Veil::Fade { .. })) || matches!(t.cover, Cover::Dim { .. } | Cover::Lift { .. }))
     }
 
     pub fn tracks(&self) -> &[Track] {
@@ -555,6 +587,7 @@ impl Transitions {
                         veil: None,
                         created_ns: now_ns,
                         settled: false,
+                        cover: Cover::None,
                     });
                 }
                 self.stats.launches += 1;
@@ -589,6 +622,7 @@ impl Transitions {
                     created_ns: now_ns,
 
                     settled: false,
+                    cover: Cover::None,
                 });
                 self.arrive(to, kind, now_ns, false);
                 self.stats.switches += 1;
@@ -650,6 +684,7 @@ impl Transitions {
             created_ns: now_ns,
 
             settled: false,
+            cover: Cover::None,
         });
     }
 
@@ -687,6 +722,7 @@ impl Transitions {
                 created_ns: now_ns,
 
                 settled: false,
+                cover: Cover::None,
             });
             for (id, rect) in home {
                 let mut start = Pose::rest(*rect);
@@ -713,6 +749,7 @@ impl Transitions {
                     created_ns: now_ns,
 
                     settled: false,
+                    cover: Cover::Armed,
                 });
             }
             return;
@@ -748,6 +785,7 @@ impl Transitions {
             created_ns: now_ns,
 
             settled: false,
+            cover: Cover::None,
         });
         // Home comes back to its brightness behind the card (Home was dimmed behind the launch, or it is dimmed now as if it had been).
         for (id, rect) in home {
@@ -774,6 +812,7 @@ impl Transitions {
                 created_ns: now_ns,
 
                 settled: false,
+                cover: Cover::Armed,
             });
         }
     }
@@ -806,8 +845,24 @@ impl Transitions {
         }
         self.last_sample_ns = now_ns;
         self.last_animating = animating;
+        self.step_covers(now_ns);
         self.sweep(now_ns);
         !self.tracks.is_empty()
+    }
+
+    /// A Home that has come back dims while the helper is still switching the picture mode, and comes back once it shows (or after
+    /// [`PICTURE_WAIT_MS`]): the change of tone lands on a dim Home, not a bright one. Home's move is [`LEAVE_MS`] long, so a mode that shows
+    /// within it needs no cover.
+    fn step_covers(&mut self, now_ns: u64) {
+        let waiting = self.picture_waiting(now_ns);
+        for t in &mut self.tracks {
+            t.cover = match t.cover {
+                Cover::Armed if waiting && now_ns >= t.end_ns() => Cover::Dim { since_ns: now_ns },
+                Cover::Dim { since_ns } if !waiting => Cover::Lift { since_ns: now_ns, from: Cover::Dim { since_ns }.level(now_ns) },
+                Cover::Lift { since_ns, .. } if now_ns >= since_ns + ns(COVER_OUT_MS) => Cover::None,
+                c => c,
+            };
+        }
     }
 
     /// What is moving at `now_ns`, for the late-gap log.
@@ -842,7 +897,7 @@ impl Transitions {
     pub fn sweep(&mut self, now_ns: u64) {
         let mut ended: Vec<Recent> = Vec::new();
         self.tracks.retain(|t| {
-            let over = now_ns >= t.end_ns() && t.veil.is_none();
+            let over = now_ns >= t.end_ns() && t.veil.is_none() && matches!(t.cover, Cover::None | Cover::Armed);
             if over && t.ghost && t.kind == Kind::Leave && t.window_rect.w > 0.0 {
                 let p = t.to;
                 ended.push(Recent { window: t.window, visual: Visual { rect: p.rect.bounds(), alpha: p.alpha, radius: p.radius }, at_ns: now_ns });

@@ -270,6 +270,58 @@ fn a_helper_that_never_says_the_picture_is_shown_holds_the_veil_only_so_long() {
 }
 
 #[test]
+fn home_dims_when_the_picture_mode_outlasts_the_leave_and_lifts_once_it_shows() {
+    let mut t = on();
+    let home = WindowId(1);
+    t.begin(Kind::Leave, 0, None, Some(party(2, "youtube.leanback.v4", true)), &[(home, FULL)]);
+    t.set_picture_wait(true, 3 * MS);
+    let shade = |t: &Transitions, ms: u64| t.pose(home, ms * MS).unwrap().shade;
+    for ms in [0, 90, 179] {
+        t.frame(ms * MS);
+        assert!(near(shade(&t, ms), 1.0), "Home is whole while it comes back, at {ms} ms");
+    }
+    t.frame(180 * MS);
+    t.frame(230 * MS);
+    assert!(near(shade(&t, 230), 0.675), "half way down 50 ms after the move ended: {}", shade(&t, 230));
+    t.frame(300 * MS);
+    assert!(near(shade(&t, 300), COVER_FLOOR) && t.active() && t.animating(300 * MS), "held dim while the mode is not shown");
+    t.set_picture_wait(false, 310 * MS);
+    t.frame(310 * MS);
+    assert!(near(shade(&t, 370), 0.675), "back up over {COVER_OUT_MS} ms: {}", shade(&t, 370));
+    t.frame(430 * MS);
+    assert!(!t.active(), "whole again, nothing left in transition");
+}
+
+#[test]
+fn home_is_not_dimmed_when_the_picture_mode_shows_within_the_leave() {
+    let mut t = on();
+    let home = WindowId(1);
+    t.begin(Kind::Leave, 0, None, Some(party(2, "youtube.leanback.v4", true)), &[(home, FULL)]);
+    t.set_picture_wait(true, 3 * MS);
+    t.frame(100 * MS);
+    t.set_picture_wait(false, 120 * MS);
+    for ms in [150, 180, 181] {
+        t.frame(ms * MS);
+        assert!(t.pose(home, ms * MS).is_none_or(|p| near(p.shade, 1.0)), "at {ms} ms");
+    }
+    assert!(!t.active());
+}
+
+#[test]
+fn a_helper_that_never_says_the_picture_is_shown_dims_home_only_so_long() {
+    let mut t = on();
+    let home = WindowId(1);
+    t.begin(Kind::Leave, 0, None, Some(party(2, "youtube.leanback.v4", true)), &[(home, FULL)]);
+    t.set_picture_wait(true, 3 * MS);
+    t.frame(180 * MS);
+    t.frame(402 * MS);
+    assert!(near(t.pose(home, 402 * MS).unwrap().shade, COVER_FLOOR), "dim until 403 ms");
+    t.frame(403 * MS);
+    t.frame(524 * MS);
+    assert!(!t.active(), "back up and done {COVER_OUT_MS} ms after the cap");
+}
+
+#[test]
 fn a_veil_is_not_held_for_ever() {
     let mut t = on();
     t.begin(Kind::Launch, 0, Some(party(2, "com.webos.app.hdmi3", true)), None, &[(WindowId(1), FULL)]);
