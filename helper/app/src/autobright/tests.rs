@@ -404,6 +404,43 @@ fn a_run_of_hand_changes_is_one_correction_taken_once_it_is_left_alone() {
 }
 
 #[test]
+fn a_correction_made_as_the_room_changes_is_learned_at_the_light_it_answered() {
+    let tv = Tv::new("eco", 75, None);
+    tv.0.lock().lux = 1.0;
+    let t0 = Instant::now();
+    let mut e = engine(&tv, Journal::default(), None, t0);
+    let mut now = run(&mut e, &on(), t0, 400);
+    let until_behind = |e: &mut Engine, mut now: Instant| {
+        for _ in 0..20 {
+            if e.ambient.behind() {
+                break;
+            }
+            e.tick(now, &on());
+            now += Duration::from_millis(500);
+        }
+        assert!(e.ambient.behind(), "the reading is past the accepted light's band");
+        now
+    };
+    // all the lights come on and the owner raises the level before the filter has accepted them
+    tv.0.lock().lux = 107.0;
+    now = until_behind(&mut e, now);
+    assert!(e.ambient.lux().unwrap() < 2.0, "the filter is still in the dark room");
+    e.by_hand(now, 75, &on()).unwrap();
+    now = run(&mut e, &on(), now, 30);
+    assert_eq!((e.status()["learned"].as_u64(), e.status()["lux"].as_f64(), tv.value("eco")), (Some(1), Some(107.0), 75), "kept, learned once the light is accepted");
+    assert!(level(&e.learner, ECO, 107.0, T0) > 0.95 && level(&e.learner, ECO, 1.0, T0) < 0.6, "the dark room's level is untouched");
+
+    // and the lights go off, the level lowered before the filter has accepted that
+    tv.0.lock().lux = 1.0;
+    now = until_behind(&mut e, now);
+    assert!(e.ambient.lux().unwrap() > 100.0, "the filter is still in the lit room");
+    e.by_hand(now, 20, &on()).unwrap();
+    run(&mut e, &on(), now, 60);
+    assert_eq!((e.status()["learned"].as_u64(), tv.value("eco")), (Some(2), 20));
+    assert!(level(&e.learner, ECO, 1.0, T0) < 0.4 && level(&e.learner, ECO, 107.0, T0) > 0.9, "{} at 1 lux, {} at 107", level(&e.learner, ECO, 1.0, T0), level(&e.learner, ECO, 107.0, T0));
+}
+
+#[test]
 fn a_deliberate_raise_lifts_only_the_profile_limit_and_a_lit_room_can_learn_a_lower_preference() {
     let tv = Tv::new("eco", 80, None);
     tv.0.lock().lux = 7.0;

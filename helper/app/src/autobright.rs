@@ -14,7 +14,9 @@
 //! - **The owner's level is the ceiling.** The mode's manual LG setting is the shared limit. A person can explicitly raise their
 //!   own limit with the slider, but that does not raise it for another profile. A value chosen in any light is a preference within
 //!   the limit, not a new shared limit. A run of changes (20, 25, 30, 25, 20 in 19 s) is one correction, taken once the value has
-//!   been left alone for [`SETTLE`]; nothing is written over the value meanwhile.
+//!   been left alone for [`SETTLE`]; nothing is written over the value meanwhile. A change made while the accepted light is behind
+//!   the room (a lamp just on or off, [`Ambient::behind`]) answers the light the filter has yet to accept: it is learned at that
+//!   light once accepted, and dropped if the room does not settle within [`CATCH_UP`].
 //! - **The ramp.** One unit a write toward the target, never more: a unit is the smallest step the panel takes, 2% of a level of 50,
 //!   so what keeps a step unseen is the time between steps. A drift goes at most [`DARKEN_RATE`] (down) or [`BRIGHTEN_RATE`] (up) of
 //!   the level a second, never closer than [`MIN_GAP`], and starts only for a target [`START_DEADBAND`] units away. A sudden shift (a
@@ -111,6 +113,9 @@ pub const DARK_LUX: f64 = 1.0;
 pub const BRIGHT_LUX: f64 = 30.0;
 /// How long a hand-set value is left alone before it counts as a correction (a slider's run of steps is one).
 pub const SETTLE: Duration = Duration::from_secs(5);
+/// How long after [`SETTLE`] a correction made while the room's light was changing waits for the accepted light to catch up before it
+/// is dropped: the darkening debounce is the longest the filter takes.
+pub const CATCH_UP: Duration = DARKEN_DEBOUNCE;
 /// A hand change this soon after the scene in front changed is probably a reaction to the scene before.
 pub const SWITCH_GRACE: Duration = Duration::from_secs(3);
 /// The look interval while that is in doubt.
@@ -242,6 +247,14 @@ impl Ambient {
         }
         let tail: Vec<f64> = self.samples.iter().skip(len - n).map(|s| s.1).collect();
         tail.iter().all(|l| past(*l)).then(|| tail.iter().sum::<f64>() / n as f64)
+    }
+
+    /// Whether the newest reading is past a band around the accepted light: the room has changed and the filter has not accepted it
+    /// yet (it needs two readings for a lamp, the debounce for a drift).
+    pub fn behind(&self) -> bool {
+        let Some(lux) = self.lux else { return false };
+        let (up, down) = Ambient::bands(lux);
+        self.last().is_some_and(|l| l >= up || l <= down)
     }
 
     /// Moves the accepted light when the room has changed for long enough, or at once when it changed by a lot and stayed so.
@@ -495,8 +508,11 @@ struct Pending {
     key: String,
     /// The value the run has reached.
     value: u32,
-    /// The conditions at the latest change, not at the end of the settle window.
+    /// The conditions at the latest change, not at the end of the settle window; a change made while the accepted light was behind
+    /// the room takes the light it caught up to.
     lux: f64,
+    /// The accepted light was behind the room at the latest change, so it is a reaction to the light the filter has not accepted yet.
+    behind: bool,
     minute: Option<u32>,
     epoch: u64,
     /// The latest change.
@@ -793,6 +809,11 @@ impl Engine {
                 self.next_turn = p.at + SETTLE;
                 return Ok(());
             }
+            if p.behind && self.ambient.behind() && now < p.at + SETTLE + CATCH_UP {
+                // nothing is written over the value, and the point waits for the light it answers
+                self.next_turn = now + SAMPLE;
+                return Ok(());
+            }
             self.settle(now, &inputs, here.value);
         }
         if self.held.as_ref().is_some_and(|h| h.key != key || h.scene != *scene || h.lux != lux || now >= h.until) {
@@ -871,7 +892,7 @@ impl Engine {
     fn hand(&mut self, now: Instant, inputs: &Inputs, value: u32) {
         let suspect = self.watching(now) && self.pending.as_ref().is_none_or(|p| p.suspect);
         self.pending = Some(Pending {
-            key: inputs.mode.to_owned(), value, at: now, scene: inputs.scene.clone(), lux: inputs.lux, minute: inputs.minute, epoch: inputs.epoch, suspect,
+            key: inputs.mode.to_owned(), value, at: now, scene: inputs.scene.clone(), lux: inputs.lux, behind: self.ambient.behind(), minute: inputs.minute, epoch: inputs.epoch, suspect,
         });
         self.held = None;
         self.remember(now, value);
@@ -881,9 +902,16 @@ impl Engine {
     }
 
     fn settle(&mut self, now: Instant, inputs: &Inputs, observed: u32) {
-        let Some(p) = self.pending.take_if(|p| now >= p.at + SETTLE) else { return };
+        let Some(mut p) = self.pending.take_if(|p| now >= p.at + SETTLE) else { return };
         if p.suspect || p.key != inputs.mode || p.scene != *inputs.scene || p.value != observed {
             return;
+        }
+        if p.behind {
+            // the room never settled: which light the change answered is unknown
+            if self.ambient.behind() {
+                return;
+            }
+            p.lux = inputs.lux;
         }
         let Some(entry) = self.journal.modes.get(&p.key) else { return };
         let revision = self.journal.revision(&p.key);
