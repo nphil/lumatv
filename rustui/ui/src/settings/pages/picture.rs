@@ -43,7 +43,7 @@ fn reads(c: &Ctx) -> Vec<Read> {
         Read::lg("picture", &["dynamicContrast", "peakBrightness", "gamma", "nearBlackDetail", "motionEyeCare", "colorTemperature", "colorGamut", "dynamicColor", "blackLevel"]),
         Read::lg("picture", &["superResolution", "noiseReduction", "mpegNoiseReduction", "smoothGradation", "realCinema", "dolbyPrecisionDetail"]),
         Read::lg("picture", &["truMotionJudder", "truMotionBlur", "motionPro", "filmMakerMode", "hdrDynamicToneMapping", "expressionEnhancer", "applyToAllInput"]),
-        Read::lg("aiPicture", &["ai_Picture", "ai_Genre", "ai_Brightness"]),
+        Read::lg("aiPicture", &["ai_Picture", "ai_Genre"]),
         Read::lg("other", &["colorimetry"]),
         super::ambient::read(),
     ];
@@ -116,7 +116,7 @@ fn rows(c: &Ctx) -> Vec<Row> {
     });
     rows.push(mode_row);
     if let Some(topic) = topic {
-        rows.extend(slot_rows(c, topic, &current));
+        rows.extend(slot_rows(c, topic));
     }
     let dv_room = c.theme_at(DV_ROOM).and_then(Value::as_bool).unwrap_or(true);
     rows.push(
@@ -188,7 +188,6 @@ fn rows(c: &Ctx) -> Vec<Row> {
     rows.push(c.seg_tv(Spec::new("picture.hdrDynamicToneMapping").tab(4).icon("sun-medium").label("Dynamic Tone Mapping").names(names::TONE_MAPPING).help("Adjusts the contrast of HDR pictures scene by scene.")));
     rows.push(c.seg_tv(Spec::new("picture.expressionEnhancer").tab(4).icon("sparkles").label("Expression Enhancer").names(names::EXPRESSION)));
     rows.push(c.toggle(Spec::new("aiPicture.ai_Genre").tab(4).icon("wand-sparkles").label("AI genre selection").help("Picks a look for sport, film or news by what is playing.")));
-    rows.push(c.toggle(Spec::new("aiPicture.ai_Brightness").tab(4).icon("sun-medium").label("AI brightness").help("Follows the room light and the scene.")));
     let mut signalling = Row::link("signalling").tab(4).icon("cable").label(names::plain("signalling")).help(&names::help("signalling", "What the TV is told an HDMI picture is: colorimetry, EOTF and the HDR values. AUTO is the source's own.")).does(go("signalling"));
     signalling.visible = c.lg.shown("other.colorimetry");
     rows.push(signalling);
@@ -277,8 +276,8 @@ fn brightness_rows(c: &Ctx) -> [Row; 3] {
     [oled, switch, learning]
 }
 
-/// The switch for separate LumaTV and video modes, the two modes, and putting back a mode a preset changed.
-fn slot_rows(c: &Ctx, topic: &Value, current: &str) -> Vec<Row> {
+/// The switch for separate LumaTV and video modes, and the two modes.
+fn slot_rows(c: &Ctx, topic: &Value) -> Vec<Row> {
     let mut rows = Vec::new();
     let on = c.theme_at("system.separatePicture").and_then(Value::as_bool).unwrap_or(true);
     rows.push(
@@ -313,18 +312,6 @@ fn slot_rows(c: &Ctx, topic: &Value, current: &str) -> Vec<Row> {
     };
     rows.push(slot("ui", "LumaTV & apps", "layout-grid", "The mode for LumaTV, Home and the apps' menus."));
     rows.push(slot("video", "Videos", "clapperboard", "The mode while an SDR video plays full screen in an app."));
-    if topic.get("changed").and_then(Value::as_array).is_some_and(|m| m.iter().any(|m| m.as_str() == Some(current))) {
-        let name = names::picture_mode(current);
-        rows.push(Row::action("restorepreset", "Restore").tab(0).icon("rotate-ccw").label(&format!("{name} as LG set it")).help("Puts back every value a LumaTV preset replaced in this mode.").does(ask(
-            "rotate-ccw",
-            &format!("Restore {name}?"),
-            "The values a LumaTV preset replaced in this mode come back.",
-            "Restore",
-            "Cancel",
-            false,
-            vec![preset_send("/v1/picture/restore", json!({"mode": current})), Op::RefreshIn(1_500)],
-        )));
-    }
     rows
 }
 
@@ -889,7 +876,7 @@ mod tests {
     fn presets_follow_lgs_modes_and_the_slots_and_the_switch_go_to_the_helper() {
         let mut w = World::new(lg_with(&[("picture", json!({"settings": {"pictureMode": "eco"}, "dimension": {"input": "default", "pictureMode": "eco", "dynamicRange": "sdr"}}))], &[]));
         let topic = |input: &str| {
-            json!({"separate": true, "ui": {"mode": "eco", "preset": "lumaVivid"}, "video": {"mode": "filmMaker", "preset": null}, "changed": ["eco"],
+            json!({"separate": true, "ui": {"mode": "eco", "preset": "lumaVivid"}, "video": {"mode": "filmMaker", "preset": null},
                 "context": {"mode": "eco", "input": input, "range": "sdr"}, "presets": [
                 {"id": "rtings", "name": "RTINGS Accurate", "mode": "expert2", "applied": false},
                 {"id": "rtingsRich", "name": "RTINGS Richer Color", "mode": "expert1", "applied": false},
@@ -909,8 +896,8 @@ mod tests {
         let [Op::Pick(spec)] = &(ui.act.as_ref().unwrap())(Arg::Press)[..] else { panic!() };
         assert_eq!((spec.current.as_str(), spec.options.len()), ("lumaVivid", 11));
         assert!(matches!(&(spec.write)("cinema")[0], Op::Send { path, body: Some(b), .. } if path == "/v1/picture/slot" && b["slot"] == "ui" && b["choice"] == "cinema"));
-        let [Op::Ask(a)] = &(by_id(&r, "restorepreset").act.as_ref().unwrap())(Arg::Press)[..] else { panic!() };
-        assert!(matches!(&a.answers[1].then[0], Op::Send { body: Some(b), .. } if b["mode"] == "eco"));
+        assert!(r.iter().all(|x| x.id != "restorepreset"), "LumaTV keeps no copy of what a preset replaced");
+        assert!(r.iter().all(|x| x.id != "aiPicture.ai_Brightness"), "LG's AI brightness is held off by the helper, not offered");
 
         // an HDMI input's picture is LG's: no presets; the switch off hides the slots
         w.topics.set_helper("picture", topic("hdmi2"));

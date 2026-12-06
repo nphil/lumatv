@@ -294,6 +294,7 @@ impl Service {
         threads.push(("preload-service", preload::spawn_service_watch(&ctx, lgchannels.clone())?));
         threads.push(("updateblock", crate::updateblock::spawn(&ctx)?));
         threads.push(("paneldim", crate::paneldim::spawn(&ctx)?));
+        threads.push(("lgai", crate::lgai::spawn(&ctx)?));
         let picture = Arc::new(crate::picture::Remote::default());
         threads.push(("picture", crate::picture::spawn(&ctx, picture.clone())?));
         // Local profiles: the first open makes Nitin and Isabel from the working copy in theme/; the thread carries edits back to their profile.

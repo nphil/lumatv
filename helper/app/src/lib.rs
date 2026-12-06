@@ -102,6 +102,7 @@ pub mod channels;
 pub mod lgchannels;
 pub mod log;
 pub mod luna;
+pub mod lgai;
 pub mod lsbridge;
 pub mod logging;
 pub mod logging_native;

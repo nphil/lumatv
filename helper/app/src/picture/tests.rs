@@ -246,7 +246,7 @@ fn turning_separate_off_puts_the_video_mode_back() {
 }
 
 #[test]
-fn a_preset_is_journalled_and_restored_exactly() {
+fn a_preset_writes_only_the_keys_its_mode_has_and_becomes_the_slots_choice() {
     let mut r = Rig::new("eco", Some("filmMaker"), Some("filmMaker"));
     let eco: BTreeMap<String, String> =
         [("backlight", "77"), ("contrast", "100"), ("energySaving", "off"), ("color", "60"), ("colorGamut", "dynamic"), ("gamma", "medium")]
@@ -261,16 +261,8 @@ fn a_preset_is_journalled_and_restored_exactly() {
         assert_eq!((now["backlight"].as_str(), now["contrast"].as_str(), now["energySaving"].as_str()), ("75", "85", "auto"));
         assert_eq!(now.len(), eco.len(), "keys the mode lacks are not written");
     }
-    // a second preset write keeps the first originals
-    r.e.command(r.at(2_000), Cmd::Preset("lumaVivid".into())).unwrap();
-    let journal = &r.e.saved().journal["eco"];
-    assert_eq!(journal.len(), eco.len());
-    assert_eq!(journal["backlight"], "77");
     assert_eq!(r.e.saved().applied["eco"], "lumaVivid");
     assert_eq!(r.e.saved().ui.as_deref(), Some("eco"), "a preset becomes the slot in force's choice");
-    r.e.command(r.at(3_000), Cmd::Restore("eco".into())).unwrap();
-    assert_eq!(r.tv.0.lock().values["eco"], eco);
-    assert!(r.e.saved().journal.is_empty() && r.e.saved().applied.is_empty());
 }
 
 #[test]

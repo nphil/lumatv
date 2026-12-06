@@ -58,7 +58,7 @@ Not on the TV: nothing above has run on the set.
 | Page | Row | Where |
 |---|---|---|
 | Picture | mode, OLED pixel brightness, Filmmaker ambient light, Eye comfort, contrast, brightness, colour, tint, sharpness, TruMotion, energy saving | `picture.pictureMode backlight filmmakerAmbientLight eyeComfortMode contrast brightness color tint sharpness truMotionMode energySaving` |
-| Picture | AI Picture Pro, AI genre, AI brightness | `aiPicture.ai_Picture ai_Genre ai_Brightness` |
+| Picture | AI Picture Pro, AI genre | `aiPicture.ai_Picture ai_Genre` |
 | Picture | Aspect ratio (16:9, Original, 4:3), for the input in front | `aspectRatio.arcPerApp` with `app_id` |
 | Sound | digital sound output, match screen and sound, balance, automatic volume, TV speakers too | `sound.soundOutputDigital audioBalance autoVolume`, the delay key of the way out (`avSyncSpdif` for eARC and optical, `avSyncSpeaker`, `avSyncWisa`, `avSyncBtSurround`), `soundOutput` (external_arc or tv_speaker_external_arc) |
 | Sound | sound mode (dimmed while the receiver plays): AI Sound Pro, Standard, Cinema, Clear voice, Sports, Music, Game | `sound.soundMode` aiSoundPlus standard movie news sports music game |

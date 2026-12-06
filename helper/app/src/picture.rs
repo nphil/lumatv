@@ -14,11 +14,10 @@
 //! (LG's menu, Quick Settings, Settings) becomes that slot's.
 //!
 //! A preset is a mode and the keys LumaTV writes into it ([`PRESETS`]); each preset has a mode of its own, so a switch is one
-//! `pictureMode` write and keys the owner changes later stay. Every value a preset replaces is journalled in `picture.json` of
-//! the data directory before the write and put back exactly by `restore`. White balance and colour management are never written.
+//! `pictureMode` write and keys the owner changes later stay. White balance and colour management are never written.
 //!
 //! The switch is `system.separatePicture` of theme.json (on unless `false`); off puts the `video` slot's mode back as the one mode.
-//! Topic `picture`, routes `GET /v1/picture`, `POST /v1/picture/{preset,slot,restore}`.
+//! Topic `picture`, routes `GET /v1/picture`, `POST /v1/picture/{preset,slot}`.
 
 use crate::ctx::Ctx;
 use crate::paneldim::Settings;
@@ -215,8 +214,6 @@ impl Slot {
 pub struct Saved {
     pub ui: Option<String>,
     pub video: Option<String>,
-    /// Mode, key, and the value LumaTV replaced: the first one, kept until it is put back.
-    pub journal: BTreeMap<String, BTreeMap<String, Value>>,
     /// The preset last written into a mode.
     pub applied: BTreeMap<String, String>,
 }
@@ -313,8 +310,6 @@ pub enum Cmd {
     Preset(String),
     /// A slot's choice: an LG mode or a preset.
     Slot(Slot, String),
-    /// Put back what presets replaced in a mode.
-    Restore(String),
 }
 
 /// A mode write waiting to show in the subscription.
@@ -769,7 +764,7 @@ impl Engine {
         }
     }
 
-    /// Writes a preset's keys into its mode, journalling each replaced value first. The mode is the preset's.
+    /// Writes a preset's keys into its mode. The mode is the preset's.
     fn write_preset(&mut self, id: &str) -> Result<&'static str, String> {
         let p = preset(id).ok_or_else(|| format!("no preset {id}"))?;
         let dimension = json!({"pictureMode": p.mode, "input": APPS_INPUT});
@@ -778,17 +773,13 @@ impl Engine {
         let now = self.tv.call(READ_URI, &read)?;
         // a read names the keys the mode lacks in `errorKey` and answers `returnValue: false` with the rest
         let have = now.get("settings").and_then(Value::as_object).ok_or_else(|| format!("the TV did not answer for {}", p.mode))?;
-        let journal = self.saved.journal.entry(p.mode.to_owned()).or_default();
         let mut write = Map::new();
         for (key, value) in p.settings {
             let Some(current) = have.get(*key) else { continue };
-            journal.entry((*key).to_owned()).or_insert_with(|| current.clone());
             if text(current) != *value {
                 write.insert((*key).to_owned(), json!(value));
             }
         }
-        // the journal is on disk before anything it covers is written
-        self.persist();
         if !write.is_empty() {
             let r = self.tv.call(WRITE_URI, &json!({"category": "picture", "settings": write, "dimension": dimension}))?;
             if r.get("returnValue").and_then(Value::as_bool) == Some(false) {
@@ -803,29 +794,6 @@ impl Engine {
         self.persist();
         crate::log_info!("picture: {} written into {} ({} keys changed)", p.name, p.mode, write.len());
         Ok(p.mode)
-    }
-
-    /// Puts back every value presets replaced in `mode`.
-    fn restore(&mut self, mode: &str) -> Result<(), String> {
-        let Some(journal) = self.saved.journal.get(mode).filter(|j| !j.is_empty()) else {
-            return Err(format!("LumaTV has not changed {mode}"));
-        };
-        let dimension = json!({"pictureMode": mode, "input": APPS_INPUT});
-        let settings: Map<String, Value> = journal.iter().map(|(k, v)| (k.clone(), json!(text(v)))).collect();
-        let r = self.tv.call(WRITE_URI, &json!({"category": "picture", "settings": settings, "dimension": dimension}))?;
-        if r.get("returnValue").and_then(Value::as_bool) == Some(false) {
-            return Err(format!("the TV refused: {}", r.get("errorText").and_then(Value::as_str).unwrap_or("refused")));
-        }
-        let keys: Vec<&String> = settings.keys().collect();
-        let back = self.tv.call(READ_URI, &json!({"category": "picture", "keys": keys, "dimension": dimension}))?;
-        if let Some((key, _)) = settings.iter().find(|(k, v)| back.pointer(&format!("/settings/{k}")).map(text) != v.as_str().map(str::to_owned)) {
-            return Err(format!("the TV kept LumaTV's {key} in {mode}"));
-        }
-        self.saved.journal.remove(mode);
-        self.saved.applied.remove(mode);
-        self.persist();
-        crate::log_info!("picture: {mode} has its own settings back");
-        Ok(())
     }
 
     pub fn command(&mut self, now: Instant, cmd: Cmd) -> Result<Value, String> {
@@ -843,7 +811,6 @@ impl Engine {
                 };
                 self.choose(now, slot, &mode);
             }
-            Cmd::Restore(mode) => self.restore(&mode)?,
         }
         Ok(self.status())
     }
@@ -899,7 +866,6 @@ impl Engine {
             "ui": slot(Slot::Ui),
             "video": slot(Slot::Video),
             "presets": PRESETS.iter().map(|p| json!({"id": p.id, "name": p.name, "mode": p.mode, "applied": self.saved.applied.get(p.mode).is_some_and(|a| a == p.id)})).collect::<Vec<_>>(),
-            "changed": self.saved.journal.iter().filter(|(_, j)| !j.is_empty()).map(|(m, _)| m.clone()).collect::<Vec<_>>(),
             "context": self.ctx.as_ref().map(|c| json!({"mode": c.mode, "input": c.input, "range": c.range})),
             "playing": self.playing.as_ref().map(|v| json!({"app": v.app, "hdr": v.hdr, "full": v.full})),
             "front": self.front.as_deref().map(|a| json!({"app": a, "video": self.front_video.is_some_and(|(v, _)| v)})),

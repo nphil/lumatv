@@ -150,7 +150,7 @@ Most often used first: captions and Accessibility, Time & power (timers, auto of
 | LG item | Setting or luna method | TV answers | LumaTV | Status |
 |---|---|---|---|---|
 | AI Picture Pro | aiPicture.ai_Picture | on, off | Picture › Mode | covered |
-| AI Brightness Settings | aiPicture.ai_Brightness | on, off | Picture › Expert | covered — named AI brightness |
+| AI Brightness Settings | aiPicture.ai_Brightness | on, off | - | cannot: the helper holds it off in every mode (`helper/app/src/lgai.rs`); no row |
 | AI Genre Selection | aiPicture.ai_Genre | on, off | Picture › Expert | covered — named AI genre selection |
 
 ### Hidden: HDMI Signalling Override (a key sequence on Select Mode)

@@ -146,10 +146,9 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "/v1/gamemode",
         "game mode for the app in front: {\"on\": true, \"appId\"} counts 30 s and is renewed by asking again; {\"on\": false, \"appId\"} ends it until the app leaves the front",
     ),
-    ("GET", "/v1/picture", "picture modes: the LumaTV and video slots, the presets and which modes LumaTV has changed"),
+    ("GET", "/v1/picture", "picture modes: the LumaTV and video slots, the presets"),
     ("POST", "/v1/picture/preset", "owner only: write a preset into its mode and use it for what is on screen: {\"id\"}"),
     ("POST", "/v1/picture/slot", "owner only: a slot's mode: {\"slot\": \"ui\" or \"video\", \"choice\": an SDR mode or a preset id}"),
-    ("POST", "/v1/picture/restore", "owner only: put back the values presets replaced in a mode: {\"mode\"}"),
     ("GET", "/v1/autobright", "auto brightness: the room's light, the level, its target and the owner's level"),
     ("POST", "/v1/autobright/level", "OLED pixel brightness set by hand: {\"value\": 0 to 100}, learned as the level wanted in this light while auto brightness is on"),
     ("POST", "/v1/autobright/reset", "forget only the active profile's learned OLED pixel brightness choices"),
@@ -668,7 +667,6 @@ impl Api {
         let cmd = match action {
             "preset" => s("id").map(Cmd::Preset),
             "slot" => s("slot").as_deref().and_then(Slot::parse).zip(s("choice")).map(|(slot, c)| Cmd::Slot(slot, c)),
-            "restore" => s("mode").map(Cmd::Restore),
             _ => return error_response(404, "not_found", "no such picture action"),
         };
         let Some(cmd) = cmd else {
