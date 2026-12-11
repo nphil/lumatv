@@ -20,8 +20,10 @@
 //! wake from standby: the panel is not left on a picture overnight, and it is not lit again by the saver). **Sound** keeps the TV on: while
 //! the media server lists a pipeline of an app that holds an audio decoder or a sound output (`getActivePipelines`, asked every
 //! [`SOUND_MS`] while the saver is up, the same test as the helper's `app_priority`) the saver stays but the countdown starts again, so
-//! that music behind the saver is not cut. A paused player that keeps its decoder loaded counts as sound; an answer that does not come or
-//! is not a list is no information, and the countdown runs as if nothing sounded.
+//! that music behind the saver is not cut. Not an app that the media server says is paused (`getForegroundAppInfo`, asked with it, as the
+//! compositor reads it for the panel): a player left paused keeps its decoder loaded and would otherwise hold the TV on for good. An app it
+//! does not list (it names the foreground app's pipelines only) counts as before. An answer that does not come or is not a list is no
+//! information, and the countdown runs as if nothing sounded.
 //!
 //! **A hold of Up or Down** while it is up is not a key that wakes it: it changes the pace of the glide for as long as it is held (faster for
 //! Up, slower for Down), and the pace stays where it was left until the saver ends. A tap of either, and any other key, wakes it as always.
@@ -40,7 +42,9 @@ const TAG_SUB: [u64; 2] = [0x5359_0010, 0x5359_0011];
 const TAG_WAKE: u64 = 0x5359_0020;
 const TAG_STANDBY: u64 = 0x5359_0021;
 const TAG_SOUND: u64 = 0x5359_0022;
+const TAG_MEDIA: u64 = 0x5359_0023;
 const PIPELINES: &str = "luna://com.webos.media/getActivePipelines";
+const MEDIA: &str = "luna://com.webos.media/getForegroundAppInfo";
 /// How often the media server is asked whether an app holds sound while the saver is up and a standby is waiting.
 pub const SOUND_MS: u64 = 30_000;
 /// The answers to tvpower's questions: one tag each, in a ring.
@@ -161,10 +165,14 @@ pub struct Saver {
     rng: Rng,
     look_at: u64,
     standby_sent: bool,
-    /// When the media server last listed an app holding sound while the saver was up; the standby countdown runs from it.
+    /// When the media server last listed an app holding sound that it does not say is paused, while the saver was up; the standby countdown runs
+    /// from it.
     sound_at: Option<u64>,
     /// When the media server is next asked.
     sound_poll_at: u64,
+    /// What this poll's two questions have answered: the apps holding sound, and the apps whose pipelines are all paused.
+    sound_holders: Option<Vec<String>>,
+    sound_still: Option<Vec<String>>,
     screen: (f32, f32),
     block: (f32, f32),
     pointer: Option<(f32, f32)>,
@@ -181,15 +189,38 @@ pub struct Saver {
     level: f32,
 }
 
-/// Whether the media server's `getActivePipelines` lists an app holding an audio decoder (`ADEC`) or a sound output (`MAIN_SOUND`, `SUB_SOUND`):
-/// the helper's test for a perceptible app (`app_priority/lg.rs` `playing`). `None` when the answer is not a list (the call was refused).
-fn holds_sound(reply: &Value) -> Option<bool> {
-    Some(reply.as_array()?.iter().any(|p| {
-        p.get("currentAppId").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
-            && p.get("resource").and_then(Value::as_array).is_some_and(|rs| {
+/// The apps the media server's `getActivePipelines` lists holding an audio decoder (`ADEC`) or a sound output (`MAIN_SOUND`, `SUB_SOUND`): the
+/// helper's test for a perceptible app (`app_priority/lg.rs` `playing`). Empty when the answer is not a list (the call was refused).
+fn sound_holders(reply: &Value) -> Vec<String> {
+    let Some(list) = reply.as_array() else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter(|p| {
+            p.get("resource").and_then(Value::as_array).is_some_and(|rs| {
                 rs.iter().filter_map(|r| r.get("resource")?.as_str()).any(|r| r == "ADEC" || r.ends_with("_SOUND"))
             })
-    }))
+        })
+        .filter_map(|p| p.get("currentAppId")?.as_str().filter(|id| !id.is_empty()).map(str::to_string))
+        .collect()
+}
+
+/// The apps the media server's `getForegroundAppInfo` lists with every media pipeline paused, loaded without being started or unloaded: what the
+/// compositor reads for the panel (`vwin::Media`; TV 2026-12-10, Marquee). Any other state, or one not known, is playing. Empty when the answer has
+/// no list (the call was refused), and for an app it does not list (it lists the foreground app's pipelines only).
+fn still_apps(reply: &Value) -> Vec<String> {
+    let Some(list) = reply.get("foregroundAppInfo").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let media = || list.iter().filter(|e| e.get("type").and_then(Value::as_str) == Some("media")).filter_map(|e| Some((e.get("appId")?.as_str()?, e)));
+    let moving = |e: &Value| !matches!(e.get("playState").and_then(Value::as_str), Some("paused" | "loaded" | "unloaded"));
+    let mut still: Vec<String> = Vec::new();
+    for (app, _) in media() {
+        if !still.iter().any(|s| s == app) && media().filter(|(a, _)| *a == app).all(|(_, e)| !moving(e)) {
+            still.push(app.to_string());
+        }
+    }
+    still
 }
 
 impl Saver {
@@ -223,6 +254,8 @@ impl Saver {
             standby_sent: false,
             sound_at: None,
             sound_poll_at: 0,
+            sound_holders: None,
+            sound_still: None,
             screen: (1920.0, 1080.0),
             block: (900.0, 540.0),
             pointer: None,
@@ -559,8 +592,15 @@ impl Saver {
 
     /// An answer of tvpower: to a subscription (live, or refused), or a question on it (it has a timestamp); or the media server's pipelines.
     fn heard(&mut self, tag: u64, payload: &Value, now: u64, out: &mut Vec<Effect>) {
-        if tag == TAG_SOUND {
-            if holds_sound(payload) == Some(true) {
+        if tag == TAG_SOUND || tag == TAG_MEDIA {
+            if tag == TAG_SOUND {
+                self.sound_holders = Some(sound_holders(payload));
+            } else {
+                self.sound_still = Some(still_apps(payload));
+            }
+            if let (Some(holders), Some(still)) = (&self.sound_holders, &self.sound_still)
+                && holders.iter().any(|app| !still.contains(app))
+            {
                 self.sound_at = Some(now);
             }
             return;
@@ -637,6 +677,15 @@ impl Saver {
         };
         if self.standby_waits() && now >= self.sound_poll_at {
             self.sound_poll_at = now + SOUND_MS;
+            // The foreground list of the last poll never came: its apps count as sound, as they did before it was asked.
+            if let (Some(holders), None) = (&self.sound_holders, &self.sound_still)
+                && !holders.is_empty()
+            {
+                self.sound_at = Some(now);
+            }
+            // Both answers belong to this poll: one of an earlier poll could name an app as paused that plays again.
+            (self.sound_holders, self.sound_still) = (None, None);
+            out.push(Effect::Luna { tag: TAG_MEDIA, uri: MEDIA.into(), payload: json!({}), subscribe: false });
             out.push(Effect::Luna { tag: TAG_SOUND, uri: PIPELINES.into(), payload: json!({}), subscribe: false });
         }
         if self.standby_waits() && now.saturating_sub(self.quiet_since(since)) >= self.cfg.standby_ms {
@@ -1112,7 +1161,7 @@ mod tests {
         let mut sent = 0;
         while now < NOW + 2 * 3_600_000 {
             now = s.due_at().unwrap().max(now);
-            for c in luna_calls(&s.update(&Input::Tick, now)).into_iter().filter(|c| c.0 != TAG_SOUND) {
+            for c in luna_calls(&s.update(&Input::Tick, now)).into_iter().filter(|c| !matches!(c.0, TAG_SOUND | TAG_MEDIA)) {
                 assert_eq!((c.1.as_str(), c.2.clone()), ("luna://com.webos.service.tvpower/power/powerOff", json!({"reason": "remoteKey"})));
                 assert!(now >= NOW + 3_600_000, "not before the hour");
                 sent += 1;
@@ -1145,7 +1194,10 @@ mod tests {
         while now < stops + 2 * HOUR && standby_at.is_none() {
             now = s.due_at().unwrap().max(now);
             for c in luna_calls(&s.update(&Input::Tick, now)) {
-                if c.0 == TAG_SOUND {
+                if c.0 == TAG_MEDIA {
+                    assert_eq!(c.1, "luna://com.webos.media/getForegroundAppInfo");
+                    s.update(&Input::Luna { tag: TAG_MEDIA, payload: json!({"returnValue": true, "foregroundAppInfo": []}) }, now);
+                } else if c.0 == TAG_SOUND {
                     polls += 1;
                     assert_eq!(c.1, "luna://com.webos.media/getActivePipelines");
                     s.update(&Input::Luna { tag: TAG_SOUND, payload: if now < stops { music.clone() } else { silence.clone() } }, now);
@@ -1159,8 +1211,87 @@ mod tests {
         assert!(at > stops + HOUR - SOUND_MS - 2 && at <= stops + HOUR + 1, "an hour of nothing after the sound, not after the saver came up: {}", at - NOW);
         assert!(polls > 100 && s.up(), "the saver stayed up and the media server was asked about every {SOUND_MS} ms");
         // an answer that is not a list says nothing about sound
-        assert_eq!(holds_sound(&json!({"returnValue": false, "errorCode": -1})), None);
-        assert_eq!(holds_sound(&silence), Some(false));
+        assert!(sound_holders(&json!({"returnValue": false, "errorCode": -1})).is_empty());
+        assert!(sound_holders(&silence).is_empty());
+    }
+
+    /// The media server's answer for an app with one pipeline in `state`.
+    fn media(app: &str, state: &str) -> Value {
+        json!({"returnValue": true, "foregroundAppInfo": [{"appId": app, "playState": state, "type": "media", "mediaId": "_m", "windowId": "_w"}]})
+    }
+
+    /// The saver up from `NOW` with the standby at an hour; each poll's pipelines answer is `pipelines` and its foreground list is `listed(now)`
+    /// (`None`: no answer). When the standby went out, or `None` if it did not before `until`.
+    fn standby_with(pipelines: &Value, listed: impl Fn(u64) -> Option<Value>, until: u64) -> Option<u64> {
+        let mut s = Saver::new(Config::from_theme(&json!({"screensaver": {"standbyHours": 1}}), false), "c", 3);
+        home(&mut s, NOW);
+        for tag in TAG_SUB {
+            s.update(&Input::Luna { tag, payload: json!({"returnValue": true}) }, NOW);
+        }
+        s.update(&helper("screen", json!({"state": "Screen Saver"})), NOW);
+        let mut now = NOW;
+        while now < until {
+            now = s.due_at().unwrap().max(now);
+            for c in luna_calls(&s.update(&Input::Tick, now)) {
+                match c.0 {
+                    TAG_MEDIA => {
+                        assert_eq!(c.1, "luna://com.webos.media/getForegroundAppInfo");
+                        if let Some(payload) = listed(now) {
+                            s.update(&Input::Luna { tag: TAG_MEDIA, payload }, now);
+                        }
+                    }
+                    TAG_SOUND => {
+                        s.update(&Input::Luna { tag: TAG_SOUND, payload: pipelines.clone() }, now);
+                    }
+                    _ => return Some(now),
+                }
+            }
+            now += 1;
+        }
+        None
+    }
+
+    #[test]
+    fn an_app_the_media_server_says_is_paused_does_not_hold_the_standby_but_one_playing_again_does() {
+        const HOUR: u64 = 3_600_000;
+        let app = "com.beb.plxnative";
+        let holds = json!([{"currentAppId": app, "resource": [{"index": 1, "resource": "ADEC"}, {"index": 0, "resource": "VDEC"}]}]);
+        // paused all along: the hour counts from when the saver came up
+        let at = standby_with(&holds, |_| Some(media(app, "paused")), NOW + 3 * HOUR).expect("standby for a paused app");
+        assert!((NOW + HOUR..=NOW + HOUR + 1).contains(&at), "{}", at - NOW);
+        // playing from half an hour to an hour and a half, paused after: the hour counts from the last poll that found it playing
+        let (from, to) = (NOW + 30 * 60_000, NOW + 90 * 60_000);
+        let state = |now: u64| Some(media(app, if (from..to).contains(&now) { "playing" } else { "paused" }));
+        let at = standby_with(&holds, state, NOW + 4 * HOUR).expect("standby once it paused");
+        assert!(at > to + HOUR - SOUND_MS - 2 && at <= to + HOUR + 1, "{}", at - NOW);
+        // no state named is playing, an app it does not list counts as before, so does a refused call and one that never answers
+        let unnamed = json!({"foregroundAppInfo": [{"appId": app, "type": "media"}]});
+        let other = media("com.webos.app.home", "paused");
+        let refused = json!({"returnValue": false, "errorCode": -1});
+        for answer in [Some(unnamed), Some(other), Some(refused), None] {
+            assert_eq!(standby_with(&holds, |_| answer.clone(), NOW + 3 * HOUR), None, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn the_two_answers_name_the_apps_that_hold_sound_and_the_apps_that_are_paused() {
+        assert!(sound_holders(&json!({"returnValue": false})).is_empty());
+        let pipelines = json!([
+            {"currentAppId": "a", "resource": [{"resource": "MAIN_SOUND"}]},
+            {"currentAppId": "", "resource": [{"resource": "ADEC"}]},
+            {"currentAppId": "b", "resource": [{"resource": "MAIN_SCALER"}]},
+        ]);
+        assert_eq!(sound_holders(&pipelines), ["a"]);
+        let list = json!({"foregroundAppInfo": [
+            {"appId": "yt", "playState": "paused", "type": "media"},
+            {"appId": "yt", "playState": "playing", "type": "media"},
+            {"appId": "m", "playState": "loaded", "type": "media"},
+            {"appId": "m", "playState": "unloaded", "type": "media"},
+            {"appId": "s", "playState": "starting", "type": "media"},
+            {"appId": "h", "playState": "paused", "type": "avconnector"},
+        ]});
+        assert_eq!(still_apps(&list), ["m"], "all of an app's pipelines paused, media only");
+        assert!(still_apps(&json!({"returnValue": false})).is_empty());
     }
 
     #[test]
