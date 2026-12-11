@@ -4,8 +4,10 @@
 //! **When it is up.** `active` is the owner's saver not being off and either a preview (`forced`), LG's power state `Screen Saver` (LG's saver
 //! was started anyway, before the vote was taken: this one is drawn above it) or `owned`: tvpower asked whether LG's saver may start, the
 //! answer was no (the power state stays `Active`, LG's saver is never started) and nothing on the screen forbids drawing (`can_draw`: a video
-//! of any app, LumaTV's live view, a cover over Home). It is up over Home and over any app alike. Ownership ends on a key, a pointer that moves
-//! more than a few pixels, another app (or Home) coming to the front, a video starting, the TV switched off or the owner turning the saver off.
+//! that plays in any app, LumaTV's live view, a cover over Home). A video that is paused is a picture that stays still and does not forbid it: an
+//! app left paused gets the saver at the next question, and the first key ends it with the app still on its paused frame. It is up over Home and
+//! over any app alike. Ownership ends on a key, a pointer that moves more than a few pixels, another app (or Home) coming to the front, a video
+//! starting (or a paused one playing again), the TV switched off or the owner turning the saver off.
 //!
 //! **The vote.** While the shell runs, the model is on tvpower's two screen-saver lists, `/power2` and `/power`, with
 //! `registerScreenSaverRequest {clientName, subscribe: true}`, asks again when a list has not taken it (3 s, five times, then once a minute)
@@ -130,7 +132,8 @@ pub struct Saver {
     front: String,
     /// Something full screen is over Home (the `covered` of the foreground topic; with an app in front it is always true).
     covered: bool,
-    /// A video is on the display (the compositor's `playing` topic: an app's pipeline, a sink of `videooutputd`, one of LumaTV's own windows).
+    /// A video is moving on the display (the compositor's `playing` topic: an app's pipeline the media server says plays, a sink of `videooutputd` of
+    /// an app it does not list, one of LumaTV's own windows). A paused one is not: it is a picture that stays still, and the saver covers it.
     video: bool,
     /// The shell's own live view is up (the Cameras viewer, the camera pop-up): its picture is not the compositor's to see.
     live_view: bool,
@@ -269,7 +272,7 @@ impl Saver {
         !self.cfg.off
     }
 
-    /// Whether this saver may draw over what is on the screen: not over a video of any app or of LumaTV's, not over a live view of LumaTV's,
+    /// Whether this saver may draw over what is on the screen: not over a video that plays (of any app or of LumaTV's), not over a live view of LumaTV's,
     /// and not over Home under a cover. tvpower's question is answered no there all the same; nothing takes the screen. LG's confirmed
     /// `Screen Saver` state is drawn whatever this says.
     fn can_draw(&self) -> bool {
@@ -1477,5 +1480,29 @@ mod tests {
         s.update(&topic("playing", json!({"video": true})), NOW);
         s.update(&helper("screen", json!({"on": true, "state": "Screen Saver"})), NOW + 1);
         assert!(s.up(), "LG's confirmed saver is LG's decision");
+    }
+
+    #[test]
+    fn an_app_left_paused_gets_the_saver_at_the_next_question_and_the_first_key_ends_it_for_the_app_to_stay_paused() {
+        let mut s = saver();
+        s.update(&topic("foreground", json!({"app": "com.beb.plxnative", "home": false, "covered": true})), NOW);
+        s.update(&helper("screen", json!({"on": true, "state": "Active"})), NOW + 1);
+        // it plays: the compositor says a video moves, the question is answered no and nothing is drawn
+        s.update(&topic("playing", json!({"video": true})), NOW + 2);
+        question(&mut s, 0, 7, NOW + 3);
+        assert!(!s.up());
+        // it is paused (the media server's word, told as no video): the saver comes when tvpower asks next
+        s.update(&topic("playing", json!({"video": false})), NOW + 4);
+        assert!(!s.up(), "nothing is drawn until the idle timer asks");
+        let calls = luna_calls(&question(&mut s, 0, 8, NOW + 5));
+        assert_eq!(calls[0].2["ack"], false);
+        assert!(s.up() && s.wants_keys(), "the saver holds the keys: they are not the app's");
+        // the first key ends it and does nothing else, so the app is still on its paused frame
+        let fx = key(&mut s, "ok", true, false, NOW + 6);
+        assert!(!s.up() && !s.wants_keys() && luna_calls(&fx).is_empty());
+        // it plays on, or is paused again: the answer follows what is on the screen
+        s.update(&topic("playing", json!({"video": true})), NOW + 7);
+        question(&mut s, 0, 9, NOW + 8);
+        assert!(!s.up(), "a video that plays is never covered");
     }
 }

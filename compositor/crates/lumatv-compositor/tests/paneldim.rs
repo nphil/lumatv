@@ -366,6 +366,65 @@ fn a_sink_of_videooutputd_that_is_not_lumatvs_keeps_the_panel_bright_with_the_vw
     }
 }
 
+/// The media server's push for `app`'s one pipeline, delivered as the loop does (TV 2026-12-10, Marquee).
+fn pipeline(s: &mut State, app: &str, play_state: &str) {
+    let token = s.vwin.media_token.expect("the media list is subscribed to");
+    let payload = json!({"subscribed": true, "returnValue": true, "foregroundAppInfo": [
+        {"appId": app, "playState": play_state, "type": "media", "mediaId": "_LK4qo039kMgLXp", "windowId": "_Window_Id_3"}]});
+    s.luna_event(Event { token, payload });
+}
+
+/// An app left paused on its video is a picture that stays still: the panel's care takes it as it takes any other (a dim after the wait), and
+/// the video that plays puts the light back, whether the app's picture is an exported element (a hole) or only a sink of videooutputd.
+#[test]
+fn the_panel_dims_over_a_paused_app_video_and_not_while_it_plays() {
+    let app = "com.beb.plxnative";
+    let sinks = json!({"video": [{"sink": "MAIN", "connected": true, "context": "_LK4qo039kMgLXp", "appId": app, "zOrder": 0}]});
+    for hole in [false, true] {
+        let tv = Stand::new(80);
+        let mut server = quiet_server(&tv);
+        home(&mut server);
+        let asked = tv.clone();
+        server.eval(move |s| {
+            s.luna_register();
+            assert!(asked.0.lock().sent.iter().any(|(u, _)| u.ends_with("getForegroundAppInfo")), "the pipelines' state is read");
+        });
+        let _shown = hole.then(|| {
+            let mut client = Client::connect(&mut server);
+            let win = client.card_as("_WEBOS_WINDOW_TYPE_CARD", "Video", app);
+            let buf = client.shm_buffer(1920, 1080, 0xff00_00ff);
+            client.present(&win.surface, &buf);
+            client.roundtrip();
+            Shown { _client: client, _win: win, _buf: buf }
+        });
+        let sinks = sinks.clone();
+        server.eval(move |s| {
+            if !hole {
+                let id = s.scene.create_window(lumatv_compositor::surface::SurfaceId(4242));
+                s.scene.window_mut(id).unwrap().props.insert("appId".into(), app.into());
+                s.scene.raise(id);
+            }
+            s.vwin_status(&sinks);
+            pipeline(s, app, "playing");
+            let t = run(s, monotonic_ns(), 500);
+            if hole {
+                let surface = s.scene.windows().next().unwrap().surface;
+                s.scene.holes.push(Hole { surface, rect: Rect::new(160, 90, 1280, 720) });
+            }
+            s.panel_want_ctl = Some(0.5);
+            let t = run(s, t, 100_000);
+            assert_eq!(s.panel.status()["dimmed"], false, "hole {hole}: it plays, and not a unit is taken off the light");
+            pipeline(s, app, "paused");
+            let t = run(s, t, 100_000);
+            assert_eq!(s.panel.status()["written"], 40, "hole {hole}: paused, the care goes on as for a still picture");
+            pipeline(s, app, "playing");
+            run(s, t, 5_000);
+            assert_eq!(s.panel.status()["dimmed"], false, "hole {hole}: it plays again and the light is back");
+        });
+        assert_eq!(tv.value(), 80, "hole {hole}");
+    }
+}
+
 #[test]
 fn the_rust_shells_saver_is_dimmed_at_its_own_level_when_it_says_it_does_not_draw_that_dim() {
     let tv = Stand::new(80);

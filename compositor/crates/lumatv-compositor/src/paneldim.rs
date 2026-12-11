@@ -723,9 +723,9 @@ impl State {
         if self.shell_rust.answers("saver") {
             let carry = self.panel.carries();
             self.shell_rust.push_if_changed("paneldim", json!({"carry": carry}));
-            // The saver does not draw over a video: told apart from the foreground topic, which an app's own video context fills, and without
-            // the panel's staleness (`State::video_on_screen`).
-            let shown = self.video_on_screen();
+            // The saver does not draw over a video that plays: told apart from the foreground topic, which an app's own video context fills, and
+            // without the panel's staleness (`State::video_moving`). A paused video is a still picture: the saver takes the screen.
+            let shown = self.video_moving();
             self.shell_rust.push_if_changed("playing", json!({"video": shown}));
         }
         for line in self.panel.take_events() {

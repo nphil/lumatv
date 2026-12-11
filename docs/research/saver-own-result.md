@@ -14,6 +14,22 @@ Proof: `/data/home/tmp/lumatv-saver-idle-20261102/wake/`; previous partial attem
 
 Built, host-tested, and run on the set (TvRound11, 2026-10-26 04:50-05:57, `round9/r11-2026-10-26/saver-own-*`): steps 1–4, 7 and 8 of the TV check passed. The idle question arrived about 176 seconds after the last key and every 180 seconds thereafter, received a refusal on both client lists, and a key restored Home within 0.3 seconds. These are earlier QML observations, not native acceptance.
 
+## An app paused on its video — 2026-12-10
+
+Incident: Marquee left paused (`timeline paused`) for many minutes kept LumaTV bright; the idle timer expired every 5 minutes and LG's screen manager answered that its saver may start, but the shell answered tvpower's question no each time, because the compositor's `playing` topic said a video was on the display. Any foreign `videooutputd` sink of the foreground app, and any exported video hole, counted as a playing video whether its pipeline played or was paused (the panel dim was held by the same rule for up to 45 minutes).
+
+Now the compositor subscribes to `luna://com.webos.media/getForegroundAppInfo {subscribe: true}`, the list LG's screen manager reads as its media info. It pushes within about 50 ms of an app's pause: `foregroundAppInfo: [{appId, playState, type: "media", mediaId, windowId}]` with `playState` one of `starting`, `loaded`, `playing`, `paused`, `unloaded`. For the foreground app, `paused`, `loaded` and `unloaded` pipelines are a picture that stays still; anything else listed plays (`vwin::Media`). Three questions use it:
+
+| Question | Paused app | Playing app | App the list does not name (HDMI, live TV, no push heard, subscription refused) |
+|---|---|---|---|
+| `State::video_moving` (the `playing` topic; the saver covers only when false) | false | true, for as long as it plays | the sink's veto, as before |
+| `State::video_playing` (the panel dim's `Block::Video`) | false | true, never stale | the sink's veto, off after 45 minutes without a key or a status change |
+| `State::video_on_screen` (the frame pacer's guard) | true: the video plane still holds the picture, its rate is kept | true | as before |
+
+LumaTV's own windows (`alloc.granted()`) count as playing always. The wait is unchanged: the idle timer asks again every `screensaver.afterMin` (5 minutes by default) from the last key while the answer was no, so the saver covers a paused app within one wait of the pause or of the last key, whichever is later; a key ends it and goes to no one, so the app is still paused. The subscription is made again every 600 s like the timers (`subwatch::What::Media`). An app sends nothing: the state comes from the media server, so it holds for any app that plays through it (Marquee, YouTube, Netflix, Plex).
+
+Open: while the saver is up, the standby countdown still counts a paused player that holds its decoder as sound (`getActivePipelines`), so a paused app can keep the TV on under a black saver (OLED-safe, the saver's dim marks keep moving). Not changed. Unit and host-integration checks pass; not yet checked on the TV (whether the compositor's identity may call `com.webos.media/getForegroundAppInfo` is unverified; a refusal is retried and leaves the old behaviour).
+
 ## Resume here
 
 Built (counts under "Checks run"):

@@ -299,7 +299,14 @@ impl State {
         self.luna_state.nooperation.token = Some(token);
         let payload = json!({"subscribe": true});
         self.luna_state.watches.push(crate::subwatch::Watch::new(crate::subwatch::What::Timers, crate::nooperation::TIMER_INFO.into(), payload.clone(), token, now));
-        self.luna.send(ToBridge::Outbound(Outbound { token, uri: crate::nooperation::TIMER_INFO.into(), payload, subscribe: true }));
+        self.luna.send(ToBridge::Outbound(Outbound { token, uri: crate::nooperation::TIMER_INFO.into(), payload: payload.clone(), subscribe: true }));
+        // is the foreground app's video playing or paused: the same list LG's screenmanager reads for its own saver policy
+        let token = self.luna_token();
+        self.vwin.media_token = Some(token);
+        self.vwin.media = crate::vwin::Media::default();
+        let uri = crate::vwin::MEDIA_URI;
+        self.luna_state.watches.push(crate::subwatch::Watch::new(crate::subwatch::What::Media, uri.into(), payload.clone(), token, now));
+        self.luna.send(ToBridge::Outbound(Outbound { token, uri: uri.into(), payload, subscribe: true }));
         self.lg_guide_subscribe();
     }
 
@@ -318,6 +325,7 @@ impl State {
                     if let Some(entry) = self.luna_state.power_tokens.iter_mut().find(|(t, _)| *t == old) { *entry = (token, round); }
                 }
                 crate::subwatch::What::Timers => self.luna_state.nooperation.token = Some(token),
+                crate::subwatch::What::Media => self.vwin.media_token = Some(token),
             }
             self.luna.send(ToBridge::Cancel { token: old });
             if restarts <= 3 || restarts % 20 == 0 {
@@ -357,6 +365,10 @@ impl State {
         }
         if let Some(line) = self.luna_state.video_answer(ev.token, &ev.payload) {
             self.journal(line);
+            return;
+        }
+        if Some(ev.token) == self.vwin.media_token {
+            self.vwin_media(&ev.payload);
             return;
         }
         if Some(ev.token) == self.vwin.status_token {

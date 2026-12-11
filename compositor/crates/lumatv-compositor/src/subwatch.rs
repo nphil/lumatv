@@ -1,11 +1,12 @@
 //! The compositor's standing subscriptions to LG's services, kept alive.
 //!
-//! The idle timers (`nop/getTimerInfo`) and tvpower's four (prepare off, prepare on, power-off logo, power state) are made once at the
+//! The idle timers (`nop/getTimerInfo`), the media server's foreground list (`getForegroundAppInfo`: is the app's video playing or paused) and
+//! tvpower's four (prepare off, prepare on, power-off logo, power state) are made once at the
 //! start. A refusal there (the service not up yet at a cold boot, or restarted later) used to end the subscription for good, with no sound:
 //! no timer snapshot meant the saver and LG's standby timers never ran, and no tvpower registration meant the standby handshake went
 //! unanswered. A subscription that answers `returnValue: false` is made again after 1, 2, 4 ... 30 s; one that has not answered at all in
-//! [`ANSWER_WAIT`] is made again too, and the timers' is made again every [`REFRESH`] in case a service dropped it unannounced. Time is passed
-//! in so a test drives it with a fake clock.
+//! [`ANSWER_WAIT`] is made again too, and the timers' and the media list's are made again every [`REFRESH`] in case a service dropped them
+//! unannounced (a media server that restarted would leave a pause believed for good). Time is passed in so a test drives it with a fake clock.
 
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,8 @@ use serde_json::{Value, json};
 pub const ANSWER_WAIT: Duration = Duration::from_secs(10);
 /// The longest wait between two tries after a refusal.
 const RETRY_MAX: Duration = Duration::from_secs(30);
-/// How often the idle timers' subscription is made anew while it answers: a snapshot is the whole list, so a second one changes nothing.
+/// How often the idle timers' and the media list's subscription is made anew while it answers: a snapshot is the whole list, so a second one
+/// changes nothing.
 pub const REFRESH: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +26,8 @@ pub enum What {
     Power(&'static str),
     /// The idle timers.
     Timers,
+    /// The media server's foreground list.
+    Media,
 }
 
 #[derive(Debug)]
@@ -43,7 +47,7 @@ pub struct Watch {
 
 impl Watch {
     pub fn new(what: What, uri: String, payload: Value, token: u64, now: Instant) -> Watch {
-        Watch { what, uri, payload, token, sent: now, answered: false, retry_at: None, attempts: 0, refresh: what == What::Timers, restarts: 0 }
+        Watch { what, uri, payload, token, sent: now, answered: false, retry_at: None, attempts: 0, refresh: matches!(what, What::Timers | What::Media), restarts: 0 }
     }
 
     /// An answer on this subscription's token (not consumed: the handlers go on to act on it). True when it was this one's.
@@ -86,6 +90,7 @@ impl Watch {
         let what = match self.what {
             What::Power(round) => round,
             What::Timers => "timers",
+            What::Media => "media",
         };
         json!({"what": what, "answered": self.answered, "attempts": self.attempts, "restarts": self.restarts})
     }

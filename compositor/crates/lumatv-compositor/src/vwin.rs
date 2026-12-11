@@ -823,15 +823,19 @@ impl Sinks {
     }
 
     /// What the connected sinks that are not LumaTV's own (the wallpaper's, the saver's, a camera's, Home's) say of a picture on the display: an app, an
-    /// input or LG's own service has one. The sink holds it while the pipeline is loaded, playing or paused alike, so it cannot tell paused from playing
-    /// and a sink that outlives its app (a crash, a wallpaper whose `appId` is not LumaTV's) would keep the screen's care off for good. A sink counts only
-    /// while its app is the foreground card (`front`) and its status or the user has moved within [`SINK_STALE_NS`] (`idle_ns`).
-    pub fn veto(&self, front: &str, idle_ns: u64) -> Veto<'_> {
+    /// input or LG's own service has one. The sink holds it while the pipeline is loaded, playing or paused alike, so the sink alone cannot tell paused
+    /// from playing: `pipeline` is what the media server says of the foreground app's pipelines ([`Media::of`]). All paused or not started: the sink holds
+    /// nothing. Playing: it holds for as long as it plays. Not listed (an HDMI input, an app the server does not know): a sink that outlives its app
+    /// (a crash, a wallpaper whose `appId` is not LumaTV's) would keep the screen's care off for good, so it counts only while its app is the
+    /// foreground card (`front`) and its status or the user has moved within [`SINK_STALE_NS`] (`idle_ns`).
+    pub fn veto(&self, front: &str, idle_ns: u64, pipeline: Pipeline) -> Veto<'_> {
         let mut waived = None;
         for s in self.video.iter().filter(|s| s.connected && !is_own_app(&s.app)) {
             if s.app != front {
                 waived.get_or_insert((Waive::Background, s.app.as_str()));
-            } else if idle_ns >= SINK_STALE_NS {
+            } else if pipeline == Pipeline::Still {
+                waived = Some((Waive::Paused, s.app.as_str()));
+            } else if pipeline == Pipeline::Unknown && idle_ns >= SINK_STALE_NS {
                 waived = Some((Waive::Stale, s.app.as_str()));
             } else {
                 return Veto::Holds;
@@ -868,6 +872,8 @@ pub enum Veto<'a> {
 pub enum Waive {
     /// The sink's app is not the foreground card.
     Background,
+    /// The media server says every pipeline of the sink's app is paused or not started.
+    Paused,
     /// The sink's status has not changed for [`SINK_STALE_NS`] and nobody touched the remote.
     Stale,
 }
@@ -876,14 +882,69 @@ impl Waive {
     fn why(self) -> &'static str {
         match self {
             Waive::Background => "its app is not in the foreground",
+            Waive::Paused => "the media server says its video is paused",
             Waive::Stale => "its status did not change and nobody pressed a key for 45 min",
         }
     }
 }
 
-/// How long a foreign sink with an unchanged status and no input keeps the panel dim off a video. A paused video looks the same as a
-/// stale sink, so this is how long a pause may last before the screen is cared for again.
+/// How long a foreign sink with an unchanged status and no input keeps the panel dim off a video the media server does not list (an HDMI
+/// input, an app whose pipeline it does not know): such a pause looks the same as a stale sink, so this is how long it may last before the
+/// screen is cared for again.
 pub const SINK_STALE_NS: u64 = 45 * 60 * 1_000_000_000;
+
+/// The media server's `getForegroundAppInfo` (what LG's screenmanager reads for its own saver policy): one entry per media pipeline of the
+/// foreground app, with its `playState` (`starting`, `loaded`, `playing`, `paused`, `unloaded`; TV 2026-12-10, Marquee, which pushes within 50 ms of
+/// the app's pause). A push comes at every change, the first answer is the state as it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Media {
+    /// The pipelines of type `media`: the app, and whether it is not playing (`paused`, `loaded` or `unloaded`). A state this does not know counts as playing.
+    entries: Vec<(String, bool)>,
+}
+
+/// What the media server says of an app's pipelines (`Media::of`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pipeline {
+    /// It lists none for the app: an input, an app it does not know, or nothing was heard.
+    Unknown,
+    /// One of them is playing or starting.
+    Playing,
+    /// All are paused, loaded and not started, or unloaded: a picture on the display stays still.
+    Still,
+}
+
+/// The media server's call; the payload is `{"subscribe": true}`.
+pub const MEDIA_URI: &str = "luna://com.webos.media/getForegroundAppInfo";
+
+impl Media {
+    /// The list of a push; `None` for an answer that has none.
+    pub fn parse(payload: &Value) -> Option<Media> {
+        let list = payload.get("foregroundAppInfo")?.as_array()?;
+        let entries = list
+            .iter()
+            .filter(|e| e.get("type").and_then(Value::as_str) == Some("media"))
+            .map(|e| {
+                let app = e.get("appId").and_then(Value::as_str).unwrap_or("").to_string();
+                let still = matches!(e.get("playState").and_then(Value::as_str), Some("paused" | "loaded" | "unloaded"));
+                (app, still)
+            })
+            .collect();
+        Some(Media { entries })
+    }
+
+    pub fn of(&self, app: &str) -> Pipeline {
+        let (mut any, mut all_still) = (false, true);
+        for (_, still) in self.entries.iter().filter(|(a, _)| !app.is_empty() && a == app) {
+            any = true;
+            all_still &= *still;
+        }
+        match (any, all_still) {
+            (false, _) => Pipeline::Unknown,
+            (true, true) => Pipeline::Still,
+            (true, false) => Pipeline::Playing,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
@@ -902,6 +963,10 @@ pub struct Vwin {
     pub sinks: Sinks,
     /// The token of the status subscription, once it is made.
     pub status_token: Option<u64>,
+    /// What the media server says of the foreground app's pipelines (`Media`), and the token of its subscription. Empty until it answers and again when it
+    /// is refused or the bridge starts over: an app it does not list keeps the veto of its sink until it goes stale (`SINK_STALE_NS`).
+    pub media: Media,
+    pub media_token: Option<u64>,
     /// When the sinks last changed, and when the user last pressed or moved something (monotonic nanoseconds): the age of a foreign sink's veto.
     sinks_changed_ns: u64,
     input_ns: u64,
@@ -930,6 +995,8 @@ impl Vwin {
             alloc: Allocator::new(policy),
             sinks: Sinks::default(),
             status_token: None,
+            media: Media::default(),
+            media_token: None,
             sinks_changed_ns: 0,
             input_ns: 0,
             waived: None,
@@ -1509,13 +1576,15 @@ impl crate::State {
 
     /// Whether a video is on the display that the screen's care must not dim: an app that exported a video element (a pipeline of its own in the
     /// plan), one of LumaTV's own windows playing (a claim of the camera pop-up, the full view or a picture-in-picture), or a sink `videooutputd`
-    /// reports connected that is not LumaTV's wallpaper or saver, while its app is in the foreground and it is not stale (`Sinks::veto`). A paused
-    /// video keeps its pipeline and so counts, for [`SINK_STALE_NS`] at most. `now_ns` is the monotonic clock.
+    /// reports connected that is not LumaTV's wallpaper or saver, while its app is in the foreground (`Sinks::veto`). An app's video counts only
+    /// while the media server says its pipeline plays: a paused one is a picture that stays still, and the care goes on as for any other. An app the
+    /// server does not list (an HDMI input) keeps its sink's veto for [`SINK_STALE_NS`] at most. `now_ns` is the monotonic clock.
     pub fn video_playing(&mut self, now_ns: u64) -> bool {
-        let own = self.own_video();
         let front = self.foreground_app();
+        let pipeline = self.vwin.media.of(&front);
+        let own = self.own_video(pipeline);
         let idle = now_ns.saturating_sub(self.vwin.sinks_changed_ns.max(self.vwin.input_ns));
-        let (holds, waived) = match self.vwin.sinks.veto(&front, idle) {
+        let (holds, waived) = match self.vwin.sinks.veto(&front, idle, pipeline) {
             Veto::Holds => (true, None),
             Veto::Waived(why, app) => (false, Some((why, app.to_string()))),
             Veto::None => (false, None),
@@ -1531,14 +1600,32 @@ impl crate::State {
     }
 
     /// Whether a video is on the display that LumaTV's saver must not cover: [`State::video_playing`] without the staleness. A film from an HDMI
-    /// player or one watched for an hour without a key is still a film; the panel care, not the saver, looks after a picture that stays still.
-    pub fn video_on_screen(&self) -> bool {
-        self.own_video() || self.vwin.sinks.veto(&self.foreground_app(), 0) == Veto::Holds
+    /// player or one watched for an hour without a key is still a film; a paused one (the media server's word) is not, and the saver takes the screen.
+    pub fn video_moving(&self) -> bool {
+        let front = self.foreground_app();
+        let pipeline = self.vwin.media.of(&front);
+        self.own_video(pipeline) || self.vwin.sinks.veto(&front, 0, pipeline) == Veto::Holds
     }
 
-    fn own_video(&self) -> bool {
+    /// Whether a video is on the display, playing or paused: the pacer guard (`refresh.rs`) leaves a pacer at a video's own rate alone.
+    pub fn video_on_screen(&self) -> bool {
+        self.own_video(Pipeline::Playing) || self.vwin.sinks.veto(&self.foreground_app(), 0, Pipeline::Playing) == Veto::Holds
+    }
+
+    /// An app's element on the plan (exported for its video) and one of LumaTV's own windows playing. The element of an app whose pipelines do not
+    /// play (`pipeline`) is a still picture, not a video.
+    fn own_video(&self, pipeline: Pipeline) -> bool {
         let plan = self.scene.last_plan();
-        plan.video || !plan.holes.is_empty() || self.vwin.alloc.granted().next().is_some()
+        ((plan.video || !plan.holes.is_empty()) && pipeline != Pipeline::Still) || self.vwin.alloc.granted().next().is_some()
+    }
+
+    /// A push of the media server's `getForegroundAppInfo`; an answer it refused leaves nothing known.
+    pub fn vwin_media(&mut self, payload: &Value) {
+        if payload.get("returnValue").and_then(Value::as_bool) == Some(false) {
+            self.vwin.media = Media::default();
+        } else if let Some(media) = Media::parse(payload) {
+            self.vwin.media = media;
+        }
     }
 
     /// A key or the pointer moved: a foreign sink's veto starts its [`SINK_STALE_NS`] again.
@@ -1725,21 +1812,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_foreign_sink_vetoes_only_for_its_foreground_app_and_for_45_minutes_without_a_change_or_a_key() {
+    fn a_foreign_sink_vetoes_only_for_its_foreground_app_and_for_45_minutes_without_a_change_or_a_key_when_the_media_server_does_not_know_it() {
         let sink = |app: &str, connected: bool| Sink { name: "MAIN".into(), connected, app: app.into(), ..Sink::default() };
         let sinks = |video: Vec<Sink>| Sinks { video };
         let min = 60 * 1_000_000_000;
         let netflix = || vec![sink("com.netflix.ninja", true)];
-        assert_eq!(sinks(netflix()).veto("com.netflix.ninja", 0), Veto::Holds);
-        assert_eq!(sinks(netflix()).veto("com.netflix.ninja", 45 * min - 1), Veto::Holds);
-        assert_eq!(sinks(netflix()).veto("com.netflix.ninja", 45 * min), Veto::Waived(Waive::Stale, "com.netflix.ninja"));
-        assert_eq!(sinks(netflix()).veto("com.webos.app.home", 0), Veto::Waived(Waive::Background, "com.netflix.ninja"));
-        assert_eq!(sinks(netflix()).veto("", 0), Veto::Waived(Waive::Background, "com.netflix.ninja"), "no foreground card at all");
+        let unknown = Pipeline::Unknown;
+        assert_eq!(sinks(netflix()).veto("com.netflix.ninja", 0, unknown), Veto::Holds);
+        assert_eq!(sinks(netflix()).veto("com.netflix.ninja", 45 * min - 1, unknown), Veto::Holds);
+        assert_eq!(sinks(netflix()).veto("com.netflix.ninja", 45 * min, unknown), Veto::Waived(Waive::Stale, "com.netflix.ninja"));
+        assert_eq!(sinks(netflix()).veto("com.webos.app.home", 0, unknown), Veto::Waived(Waive::Background, "com.netflix.ninja"));
+        assert_eq!(sinks(netflix()).veto("", 0, unknown), Veto::Waived(Waive::Background, "com.netflix.ninja"), "no foreground card at all");
         // LumaTV's own sinks and a sink nothing is connected to are not this rule's
-        assert_eq!(sinks(vec![sink("org.nphil.lumatv.vplane", true), sink("com.netflix.ninja", false)]).veto("com.netflix.ninja", 0), Veto::None);
+        assert_eq!(sinks(vec![sink("org.nphil.lumatv.vplane", true), sink("com.netflix.ninja", false)]).veto("com.netflix.ninja", 0, unknown), Veto::None);
         // one live sink of the foreground app holds, whatever the others are
         let two = vec![sink("com.webos.app.livetv", true), sink("com.netflix.ninja", true)];
-        assert_eq!(sinks(two).veto("com.netflix.ninja", 0), Veto::Holds);
+        assert_eq!(sinks(two).veto("com.netflix.ninja", 0, unknown), Veto::Holds);
+    }
+
+    #[test]
+    fn a_sink_of_a_pipeline_the_media_server_says_is_paused_holds_nothing_and_one_it_says_plays_holds_for_as_long_as_it_plays() {
+        let sinks = Sinks { video: vec![Sink { name: "MAIN".into(), connected: true, app: "com.beb.plxnative".into(), ..Sink::default() }] };
+        let hours = 3 * 60 * 60 * 1_000_000_000;
+        assert_eq!(sinks.veto("com.beb.plxnative", 0, Pipeline::Still), Veto::Waived(Waive::Paused, "com.beb.plxnative"));
+        assert_eq!(sinks.veto("com.beb.plxnative", hours, Pipeline::Playing), Veto::Holds, "a film is not stale");
+        assert_eq!(sinks.veto("com.webos.app.home", 0, Pipeline::Still), Veto::Waived(Waive::Background, "com.beb.plxnative"));
+    }
+
+    #[test]
+    fn the_media_servers_list_says_whether_an_apps_pipelines_play() {
+        // TV 2026-12-10: Marquee's pipeline, from its load to its pause
+        let list = |state: &str| json!({"subscribed": true, "returnValue": true, "foregroundAppInfo": [
+            {"appId": "com.beb.plxnative", "playState": state, "type": "media", "mediaId": "_LK4qo039kMgLXp", "windowId": "_Window_Id_3"}]});
+        let of = |payload: Value| Media::parse(&payload).unwrap().of("com.beb.plxnative");
+        for (state, want) in [
+            ("starting", Pipeline::Playing),
+            ("playing", Pipeline::Playing),
+            ("paused", Pipeline::Still),
+            ("loaded", Pipeline::Still),
+            ("unloaded", Pipeline::Still),
+            ("a state a later firmware adds", Pipeline::Playing),
+        ] {
+            assert_eq!(of(list(state)), want, "{state}");
+        }
+        let media = Media::parse(&list("paused")).unwrap();
+        assert_eq!(media.of("com.netflix.ninja"), Pipeline::Unknown, "another app's pipelines say nothing of this one");
+        assert_eq!(media.of(""), Pipeline::Unknown);
+        assert_eq!(Media::parse(&json!({"returnValue": true, "foregroundAppInfo": []})).unwrap().of("com.beb.plxnative"), Pipeline::Unknown);
+        let both = json!({"foregroundAppInfo": [
+            {"appId": "youtube.leanback.v4", "playState": "paused", "type": "media"},
+            {"appId": "youtube.leanback.v4", "playState": "playing", "type": "media"},
+            {"appId": "com.webos.app.hdmi1", "playState": "playing", "type": "avconnector"}]});
+        let media = Media::parse(&both).unwrap();
+        assert_eq!(media.of("youtube.leanback.v4"), Pipeline::Playing, "one playing pipeline is enough");
+        assert_eq!(media.of("com.webos.app.hdmi1"), Pipeline::Unknown, "only media pipelines are listed");
+        assert!(Media::parse(&json!({"returnValue": false, "errorText": "denied"})).is_none());
     }
 
     fn policy(mode: Mode) -> Policy {

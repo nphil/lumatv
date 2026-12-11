@@ -1781,7 +1781,7 @@ mod tests {
         state.vwin_status_at(&sink("com.netflix.ninja"), t0);
         assert!(state.video_playing(t0 + 44 * min));
         assert!(!state.video_playing(t0 + 45 * min));
-        assert!(state.video_on_screen(), "the saver still does not cover it");
+        assert!(state.video_moving(), "the saver still does not cover it");
         assert!(state.journal.iter().any(|l| l.contains("com.netflix.ninja") && l.contains("nobody pressed a key for 45 min")), "{:?}", state.journal);
         // a key starts the 45 minutes again
         state.vwin_input(t0 + 50 * min);
@@ -1808,6 +1808,60 @@ mod tests {
         assert_eq!(state.journal.len(), said, "said once");
         front_card(&mut state, 3, "com.netflix.ninja");
         assert!(state.video_playing(t0 + 2));
+    }
+
+    /// The media server's list as it pushed it for `app` (TV 2026-12-10, Marquee).
+    fn media(app: &str, play_state: &str) -> Value {
+        json!({"subscribed": true, "returnValue": true, "foregroundAppInfo": [
+            {"appId": app, "playState": play_state, "type": "media", "mediaId": "_LK4qo039kMgLXp", "windowId": "_Window_Id_3"}]})
+    }
+
+    #[test]
+    fn a_paused_video_is_a_still_picture_the_saver_may_cover_and_a_playing_one_never_is() {
+        let (mut state, _dir) = state_with("saver");
+        state.shell_rust_handle(Msg::Connected);
+        let app = "com.beb.plxnative";
+        front_card(&mut state, 1, app);
+        let t0 = 1_000 * 1_000_000_000;
+        let min = 60 * 1_000_000_000;
+        let told = |state: &State| state.shell_rust.topic("playing").unwrap()["video"].clone();
+        state.vwin_status_at(&sink(app), t0);
+        state.vwin_media(&media(app, "playing"));
+        state.panel_dim_tick(t0);
+        assert_eq!(told(&state), true, "playing: the saver does not cover it");
+        // three hours of film and no key: it is not stale, the panel stays bright
+        assert!(state.video_playing(t0 + 180 * min) && state.video_moving());
+        // the pause: the saver and the panel's care take the screen again, the pacer guard still sees a video
+        state.vwin_media(&media(app, "paused"));
+        state.panel_dim_tick(t0 + 181 * min);
+        assert_eq!(told(&state), false, "paused: the saver covers it");
+        assert!(!state.video_playing(t0 + 181 * min) && !state.video_moving());
+        assert!(state.video_on_screen(), "a paused picture is still the video plane's: the pacer keeps its rate");
+        assert!(state.journal.iter().any(|l| l.contains(app) && l.contains("paused")), "{:?}", state.journal);
+        // it plays again, with or without a key: the saver never covers it
+        state.vwin_media(&media(app, "playing"));
+        state.panel_dim_tick(t0 + 182 * min);
+        assert_eq!(told(&state), true);
+        // a media server that refuses leaves nothing known: the sink holds as it did before
+        state.vwin_media(&media(app, "paused"));
+        state.vwin_media(&json!({"returnValue": false, "errorText": "denied"}));
+        state.vwin_input(t0 + 183 * min);
+        assert!(state.video_moving() && state.video_playing(t0 + 183 * min));
+    }
+
+    #[test]
+    fn only_the_foreground_apps_pipelines_say_whether_its_video_is_paused() {
+        let (mut state, _dir) = state_with("saver");
+        front_card(&mut state, 1, "youtube.leanback.v4");
+        let t0 = 1_000 * 1_000_000_000;
+        state.vwin_status_at(&sink("youtube.leanback.v4"), t0);
+        state.vwin_media(&media("com.beb.plxnative", "paused"));
+        assert!(state.video_moving(), "another app's pause says nothing of this one");
+        state.vwin_media(&media("youtube.leanback.v4", "loaded"));
+        assert!(!state.video_moving(), "loaded and not started is no picture in motion");
+        // an app that is not in front is not the sink's veto at all
+        front_card(&mut state, 2, "com.webos.app.settings");
+        assert!(!state.video_moving() && !state.video_playing(t0));
     }
 
     #[test]
